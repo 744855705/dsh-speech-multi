@@ -19,6 +19,7 @@ import { GpuProvider, gpuProviderInfo } from './gpu/provider.ts'
 import { runnableGpuModels } from './gpu/spec.ts'
 import { shutdownGpu } from './gpu/registry.ts'
 import { onRuntimeAvailable } from './gpu/build.ts'
+import { cleanupOrphans } from './gpu/ledger.ts'
 import { loadManifest, type AssetManifest } from './runtime/assets.ts'
 
 export { Config } from './config.ts'
@@ -65,6 +66,13 @@ export function apply(ctx: Context, config: Config): void {
       transcribe: async (input, signal) => await provider.transcribe(input, signal),
     }))
     for (const provider of gpu) provider.inspect()
+    // A killed DSH leaves its server holding the card; take that memory back before starting more.
+    // Detached because activation is synchronous: the cleanup only signals processes it verified.
+    void cleanupOrphans(config.dataRoot).then((orphans) => {
+      if (orphans.length > 0) ctx.logger.warn(`speech-multi stopped ${orphans.length} leftover runtime process(es)`)
+    }, (error: unknown) => {
+      ctx.logger.warn(`speech-multi could not clean up a previous runtime: ${String(error)}`)
+    })
     // One provider builds the shared runtime; the rest must notice it is there.
     const stopWatching = onRuntimeAvailable(() => {
       for (const provider of gpu) provider.refresh()

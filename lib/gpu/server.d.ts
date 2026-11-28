@@ -34,6 +34,8 @@ export declare class LlamaServer {
     constructor(options: ServerOptions);
     /** @returns the port it listens on, when running. */
     get port(): number | undefined;
+    /** @returns the process id, when running. */
+    get pid(): number | undefined;
     /** @returns true while the process is alive. */
     get running(): boolean;
     /**

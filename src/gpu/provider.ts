@@ -25,7 +25,7 @@ import type { GpuDevice } from './backend.ts'
 import { installedGpuFiles, resolveGpuFiles, type GpuFilePaths } from './files.ts'
 import { transcribeWithLlama } from './run.ts'
 import { LlamaServer } from './server.ts'
-import { acquireGpu, touchGpu } from './registry.ts'
+import { reserveGpu, touchGpu } from './registry.ts'
 import type { GpuModelSpec } from './spec.ts'
 import type { AssetManifest } from '../runtime/assets.ts'
 
@@ -205,19 +205,23 @@ export class GpuProvider implements SpeechPreparation {
     signal: AbortSignal): Promise<{ text: string; inferenceSeconds: number }> {
     const started = Date.now()
     try {
-      const server = await acquireGpu(this.config.dataRoot, this.spec.id, () => new LlamaServer({
+      const lease = await reserveGpu(this.config.dataRoot, this.spec.id, () => new LlamaServer({
         binary,
         files,
         threads: this.config.threads,
         hotwords: this.config.hotwordsEnabled ? mergeHotwords(this.config.hotwords) : [],
         onLog: (line) => this.ctx.logger.debug?.(`speech-multi ${this.spec.id}: ${line}`),
       }), this.config.idleTimeoutMs)
-      if (!server.running) await server.start(signal)
-      touchGpu(this.config.dataRoot, this.config.idleTimeoutMs)
-      // The completion endpoint returns the model's own framing, including the language tag, so the
-      // transcript is cleaned here exactly as the batch path cleans its stdout.
-      const text = sanitize(await server.transcribe(input.audio, signal))
-      return { text, inferenceSeconds: (Date.now() - started) / 1000 }
+      try {
+        if (!lease.server.running) await lease.server.start(signal)
+        touchGpu(this.config.dataRoot, this.config.idleTimeoutMs)
+        // The completion endpoint returns the model's own framing, including the language tag, so
+        // the transcript is cleaned here exactly as the batch path cleans its stdout.
+        const text = sanitize(await lease.server.transcribe(input.audio, signal))
+        return { text, inferenceSeconds: (Date.now() - started) / 1000 }
+      } finally {
+        lease.release()
+      }
     } catch (error) {
       if (signal.aborted) throw error
       this.ctx.logger.warn(`speech-multi ${this.spec.id} resident server unavailable, transcribing in batch: ${String(error)}`)

@@ -126,6 +126,11 @@ export class LlamaServer {
     return this.portNumber
   }
 
+  /** @returns the process id, when running. */
+  get pid(): number | undefined {
+    return this.child?.pid
+  }
+
   /** @returns true while the process is alive. */
   get running(): boolean {
     return this.child !== undefined && this.child.exitCode === null && this.child.signalCode === null

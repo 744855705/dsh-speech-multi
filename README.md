@@ -34,6 +34,14 @@ used, even when their shared memory would appear large enough.
 The GPU runtime is compiled on the machine during preparation, from the source pinned beside the
 models. That takes a while once; afterwards every transcription runs against the local build.
 
+Exactly one GPU model is resident at a time. Choosing another stops the previous process first, and
+using a CPU model stops the GPU runtime outright. A model releases the device after two idle hours
+(`idleTimeoutMs`). Two rules keep that from costing a request: a model serving a transcription is
+never stopped underneath it, and a switch waits for that transcription to finish before unloading.
+A process the plugin started is written to `gpu/servers.json`, so if DSH is killed outright the
+next start finds the leftover runtime by its command line and stops it instead of loading a second
+copy beside it.
+
 ## Install from GitHub
 
 This package is not published to npm, but it installs straight from the repository. In

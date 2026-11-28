@@ -8,7 +8,8 @@ import { builtBinary, discardOtherVersions, isUsableBinary, llamaVersion, notify
 import { progressState } from '../src/gpu/provider.ts'
 import { audioPrompt } from '../src/gpu/server.ts'
 import { BUILTIN_HOTWORDS, HOTWORD_CONFIG_LIMIT, mergeHotwords } from '../src/hotwords.ts'
-import { acquireGpu, activeGpu, noteCpuUse } from '../src/gpu/registry.ts'
+import { acquireGpu, activeGpu, noteCpuUse, reserveGpu } from '../src/gpu/registry.ts'
+import { cleanupOrphans, ledgerPath, looksLikeOurServer, readLedger, writeLedger } from '../src/gpu/ledger.ts'
 import { gpuModelRoot, installedGpuFiles, resolveGpuFiles } from '../src/gpu/files.ts'
 import { parseTranscript } from '../src/gpu/run.ts'
 import { CONTEXT_LONG, CONTEXT_SHORT, GPU_MODELS, contextFor, runnableGpuModels } from '../src/gpu/spec.ts'
@@ -535,5 +536,111 @@ describe('hotword limits', () => {
   it('rejects more than four hundred in configuration', () => {
     const terms = Array.from({ length: HOTWORD_CONFIG_LIMIT + 1 }, (_, index) => `词${index}`)
     expect(() => Config({ hotwords: terms })).toThrow()
+  })
+})
+
+describe('server ledger', () => {
+  const created: string[] = []
+
+  afterEach(async () => {
+    for (const directory of created.splice(0)) await rm(directory, { recursive: true, force: true })
+  })
+
+  it('round-trips the servers it recorded', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'ledger-'))
+    created.push(root)
+    await mkdir(join(root, 'gpu'), { recursive: true })
+    await writeLedger(root, [{ pid: 4321, port: 31000, providerId: 'multi-gpu-qwen3-06b-q8' }])
+    const records = await readLedger(root)
+    expect(records).toHaveLength(1)
+    expect(records[0]?.pid).toBe(4321)
+    expect(records[0]?.providerId).toBe('multi-gpu-qwen3-06b-q8')
+  })
+
+  it('starts clean when the file is missing or damaged', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'ledger-'))
+    created.push(root)
+    await mkdir(join(root, 'gpu'), { recursive: true })
+    expect(await readLedger(root)).toEqual([])
+    await writeFile(join(root, 'gpu', 'servers.json'), '{not json')
+    expect(await readLedger(root)).toEqual([])
+    await writeFile(join(root, 'gpu', 'servers.json'), '{"servers":[{"pid":"x","port":1}]}')
+    expect(await readLedger(root)).toEqual([])
+  })
+
+  it('does not signal a process whose command line is not our runtime', async () => {
+    // A recycled process id must not take an unrelated process down with it.
+    const ours = { pid: process.pid, port: 31000, providerId: 'multi-gpu-qwen3-06b-q8' }
+    expect(looksLikeOurServer(ours, '/tmp/root')).toBe(false)
+  })
+
+  it('ignores a record whose process is already gone', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'ledger-'))
+    created.push(root)
+    await mkdir(join(root, 'gpu'), { recursive: true })
+    await writeLedger(root, [{ pid: 2_147_483_600, port: 31000, providerId: 'gone' }])
+    expect(await cleanupOrphans(root)).toEqual([])
+    expect(await readLedger(root)).toEqual([])
+  })
+})
+
+describe('request reservation', () => {
+  const created: string[] = []
+
+  afterEach(async () => {
+    for (const directory of created.splice(0)) await rm(directory, { recursive: true, force: true })
+  })
+
+  function stub(log: string[], id: string): never {
+    return {
+      async start(): Promise<number> {
+        log.push(`start:${id}`)
+        return 1
+      },
+      async stop(): Promise<void> {
+        log.push(`stop:${id}`)
+      },
+      async transcribe(): Promise<string> {
+        return ''
+      },
+      get running(): boolean {
+        return true
+      },
+      get pid(): number {
+        return 1
+      },
+      get port(): number {
+        return 1
+      },
+    } as never
+  }
+
+  it('keeps the model while a request holds it', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'lease-'))
+    created.push(root)
+    const log: string[] = []
+    const lease = await reserveGpu(root, 'gpu-a', () => stub(log, 'a'), 5)
+    // The idle period expires while the request is in flight: the model must survive.
+    await new Promise((resolve) => setTimeout(resolve, 40))
+    expect(activeGpu(root)).toBe('gpu-a')
+    expect(log).toEqual([])
+    lease.release()
+    await new Promise((resolve) => setTimeout(resolve, 40))
+    expect(log).toEqual(['stop:a'])
+  })
+
+  it('waits for the request instead of cutting the process off', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'lease-'))
+    created.push(root)
+    const log: string[] = []
+    const lease = await reserveGpu(root, 'gpu-a', () => stub(log, 'a'), 0)
+    const switching = acquireGpu(root, 'gpu-b', () => stub(log, 'b'), 0)
+    await new Promise((resolve) => setTimeout(resolve, 50))
+    // Still serving, so nothing has been stopped yet.
+    expect(log).toEqual([])
+    lease.release()
+    await switching
+    expect(log).toEqual(['stop:a'])
+    expect(activeGpu(root)).toBe('gpu-b')
   })
 })

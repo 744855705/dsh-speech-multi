@@ -10,6 +10,8 @@
  * asked to transcribe is the one that stays, and the others are stopped before the new one starts.
  */
 import type { LlamaServer } from './server.ts';
+/** How long a switch waits for the current request before giving up. */
+export declare const SWITCH_WAIT_MS = 60000;
 /** How long a model may sit unused before its memory is released. */
 export declare const DEFAULT_IDLE_TIMEOUT_MS: number;
 /** A server the registry can stop without knowing which model it belongs to. */
@@ -43,6 +45,25 @@ export declare function noteCpuUse(dataRoot: string): Promise<void>;
  * @returns the resident server.
  */
 export declare function acquireGpu(dataRoot: string, id: string, create: () => LlamaServer, idleTimeoutMs: number): Promise<LlamaServer>;
+/** A reserved model, released when the request finishes. */
+export interface ServerLease {
+    /** The resident server to talk to. */
+    readonly server: LlamaServer;
+    /** Marks the request finished; idempotent. */
+    release(): void;
+}
+/**
+ * Reserve the resident model for one request.
+ *
+ * While reserved, the idle reclaimer leaves the model alone and a switch waits for it: stopping a
+ * server mid-transcription turns a normal sentence into an error for whoever asked.
+ * @param dataRoot - plugin data directory.
+ * @param id - provider id of the model being used.
+ * @param create - builds the server for that model.
+ * @param idleTimeoutMs - how long it may stay unused once released.
+ * @returns the lease.
+ */
+export declare function reserveGpu(dataRoot: string, id: string, create: () => LlamaServer, idleTimeoutMs: number): Promise<ServerLease>;
 /**
  * Restart the idle countdown for the model in use.
  * @param dataRoot - plugin data directory.
