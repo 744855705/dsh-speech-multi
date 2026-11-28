@@ -29,7 +29,12 @@ preparation state and idle reclaimer.
 
 On macOS the backend is Metal, which ships with the system. An Intel Mac offers only its discrete
 card, since the integrated part is excluded like everywhere else; an Apple Silicon Mac has one GPU
-whose memory is system memory, and it is offered with a conservative share of the total.
+whose memory is system memory and is treated the same way.
+
+The largest card decides what is offered, at ninety percent of its nominal memory: a tenth is left
+for what the driver keeps regardless. It is an estimate, not a measurement, and it is generous on
+purpose — a card that drives no display has almost all of its memory free. Which model to run is
+the user's decision, and a card that cannot hold one says so when the model is loaded.
 
 The GPU providers are offered by what the card can hold, and the choice between them is yours:
 every combination that fits is listed rather than auto-selected. Integrated graphics are never
@@ -122,6 +127,7 @@ plugin in your own profile patch, remember to remove that line when you uninstal
 | `gpuBackend` | — | Preferred `metal`, `hip`, `cuda` or `vulkan`; ignored when this machine cannot build it |
 | `gpuVramOverrideBytes` | — | Device memory to assume instead of the detected figure |
 | `downloadSegments` | `8` | Parallel range requests for a large archive |
+| `buildJobs` | cores, capped by memory | Compiler processes for the GPU runtime, about one per two gigabytes |
 
 `releaseBaseUrl` must be set to your own release before any download can succeed; the shipped
 value is a placeholder and startup rejects it.

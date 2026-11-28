@@ -112,3 +112,16 @@ export declare function ensureLlamaBinary(input: BuildInput): Promise<string>;
  * @returns the entries removed.
  */
 export declare function discardOtherVersions(config: Config): Promise<string[]>;
+/**
+ * Move the unpacked source tree to the directory the build expects.
+ *
+ * The archive wraps its contents in one directory whose name carries the version, and a plain rename
+ * is not safe here: if the destination already exists the rename degrades into copying the source
+ * *inside* it, which leaves no CMakeLists.txt at the top and turns a recoverable install into a
+ * confusing build error. So the directory that actually holds CMakeLists.txt is found first, its
+ * contents are copied to the destination, and the unpacked tree is removed.
+ * @param root - directory the archive was expanded into.
+ * @param source - destination the build will use.
+ * @throws when no directory in the archive contains CMakeLists.txt.
+ */
+export declare function adoptSource(root: string, source: string): Promise<void>;

@@ -44,14 +44,15 @@ export declare function pickDiscreteDevice(devices: readonly RawDevice[]): RawDe
  */
 export declare function parseMacMemory(value: unknown): number | undefined;
 /**
- * Share of the nominal figure a Metal model may actually use.
+ * Share of the nominal figure a Metal model may use.
  *
- * The driver keeps headroom for the window server and for its own allocations, so a card advertised
- * at four gigabytes cannot hold a three-gigabyte model. The ratio is a first-run estimate; the
- * runtime prints its own working-set figure on start, which is where an exact number would come
- * from.
+ * Ten percent is left for what the driver and the window server keep regardless, which is small
+ * enough that a card's own size still decides what fits. The estimate is deliberately not tighter:
+ * on a Mac whose discrete card drives no display, the system reports almost the whole device as
+ * available, and a conservative fraction would hide models the card can hold. The choice of model
+ * is the user's either way.
  */
-export declare const METAL_USABLE_RATIO = 0.7;
+export declare const METAL_USABLE_RATIO = 0.9;
 /**
  * GPUs as macOS reports them.
  *

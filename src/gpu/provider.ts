@@ -26,6 +26,7 @@ import { installedGpuFiles, resolveGpuFiles, type GpuFilePaths } from './files.t
 import { transcribeWithLlama } from './run.ts'
 import { LlamaServer } from './server.ts'
 import { reserveGpu, touchGpu } from './registry.ts'
+import { recordFailure } from './failures.ts'
 import type { GpuModelSpec } from './spec.ts'
 import type { AssetManifest } from '../runtime/assets.ts'
 
@@ -292,11 +293,17 @@ export class GpuProvider implements SpeechPreparation {
       this.ctx.logger.info(`speech-multi gpu ${this.spec.id} ready on ${this.device.backend} (${this.device.name})`)
     } catch (error) {
       if (signal.aborted) {
+        // Say so: a silent cancel looks identical to a hang when the report is read afterwards.
+        this.ctx.logger.info(`speech-multi gpu ${this.spec.id} preparation cancelled`)
         this.publish({ phase: 'cancelled' })
         return
       }
-      this.publish({ phase: 'failed', message: String(error) })
-      this.ctx.logger.warn(`speech-multi gpu ${this.spec.id} preparation failed: ${String(error)}`)
+      const message = String(error)
+      this.publish({ phase: 'failed', message })
+      this.ctx.logger.warn(`speech-multi gpu ${this.spec.id} preparation failed: ${message}`)
+      // The UI line is gone as soon as the panel closes, which turns a definite failure into an
+      // unexplained one. Keep the last reason on disk beside the models.
+      await recordFailure(this.config.dataRoot, this.spec.id, message)
     }
   }
 

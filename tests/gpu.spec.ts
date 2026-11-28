@@ -1,15 +1,18 @@
+import { existsSync, readFileSync } from 'node:fs'
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import { Config } from '../src/config.ts'
 import { METAL_USABLE_RATIO, detectGpu, isIntegratedName, kernelVramBytes, parseMacDevices, parseMacMemory, pickDiscreteDevice } from '../src/gpu/backend.ts'
-import { builtBinary, discardOtherVersions, isUsableBinary, llamaVersion, notifyRuntimeAvailable, onRuntimeAvailable, sharedBuild, sourceDirectory } from '../src/gpu/build.ts'
+import { adoptSource, builtBinary, discardOtherVersions, isUsableBinary, llamaVersion, notifyRuntimeAvailable, onRuntimeAvailable, sharedBuild, sourceDirectory } from '../src/gpu/build.ts'
 import { progressState } from '../src/gpu/provider.ts'
 import { audioPrompt } from '../src/gpu/server.ts'
 import { BUILTIN_HOTWORDS, HOTWORD_CONFIG_LIMIT, mergeHotwords } from '../src/hotwords.ts'
 import { acquireGpu, activeGpu, noteCpuUse, reserveGpu } from '../src/gpu/registry.ts'
 import { cleanupOrphans, ledgerPath, looksLikeOurServer, readLedger, writeLedger } from '../src/gpu/ledger.ts'
+import { failurePath, recordFailure } from '../src/gpu/failures.ts'
+import { defaultBuildJobs } from '../src/config.ts'
 import { gpuModelRoot, installedGpuFiles, resolveGpuFiles } from '../src/gpu/files.ts'
 import { parseTranscript } from '../src/gpu/run.ts'
 import { CONTEXT_LONG, CONTEXT_SHORT, GPU_MODELS, contextFor, runnableGpuModels } from '../src/gpu/spec.ts'
@@ -708,13 +711,14 @@ describe('macOS detection', () => {
     expect(chosen?.name).toBe('AMD Radeon Pro 5500M')
     // Four gigabytes nominal, minus the headroom the driver keeps.
     expect(chosen?.vramBytes).toBe(Math.floor(4 * 1024 ** 3 * METAL_USABLE_RATIO))
+    expect(METAL_USABLE_RATIO).toBe(0.9)
   })
 
-  it('offers only the smaller models on a four gigabyte card', () => {
+  it('offers what a four gigabyte card can hold, leaving a tenth aside', () => {
     const chosen = pickDiscreteDevice(parseMacDevices(intelMac, false) ?? [])
     const offered = runnableGpuModels(chosen?.vramBytes ?? 0).map((spec) => spec.id)
-    // A nominal four gigabytes would wrongly admit the 1.7B Q8, which needs 3.12 GB of the card.
-    expect(offered).toEqual(['multi-gpu-qwen3-06b-bf16', 'multi-gpu-qwen3-06b-q8'])
+    // 4 GiB minus a tenth is 3.87 GB, which clears the 1.7B Q8 (3.12 GB) but not the BF16 tower.
+    expect(offered).toEqual(['multi-gpu-qwen3-1.7b-q8', 'multi-gpu-qwen3-06b-bf16', 'multi-gpu-qwen3-06b-q8'])
   })
 
   it('keeps the GPU on Apple Silicon, where sharing memory is the design', () => {
@@ -726,5 +730,91 @@ describe('macOS detection', () => {
     const chosen = pickDiscreteDevice(devices ?? [])
     expect(chosen?.name).toBe('Apple M3 Pro')
     expect(chosen?.vramBytes).toBeGreaterThan(0)
+  })
+})
+
+describe('source adoption', () => {
+  const created: string[] = []
+
+  afterEach(async () => {
+    for (const directory of created.splice(0)) await rm(directory, { recursive: true, force: true })
+  })
+
+  it('keeps the tree when the archive unpacks straight into the destination', async () => {
+    // The regression: the zip's top directory is named after the version, so it is also the
+    // destination. Deleting "the old tree" deleted the tree that had just been extracted, and the
+    // preparation failed with ENOENT before compiling anything.
+    const root = await mkdtemp(join(tmpdir(), 'adopt-flat-'))
+    created.push(root)
+    const source = join(root, 'llama.cpp-1.1.0')
+    await mkdir(source, { recursive: true })
+    await writeFile(join(source, 'CMakeLists.txt'), 'project(llama)')
+
+    await adoptSource(root, source)
+
+    expect(existsSync(join(source, 'CMakeLists.txt'))).toBe(true)
+  })
+
+  it('still moves a differently named archive directory into place', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'adopt-nested-'))
+    created.push(root)
+    const archiveDir = join(root, 'llama.cpp-1.1.0-6f5a2c1')
+    await mkdir(archiveDir, { recursive: true })
+    await writeFile(join(archiveDir, 'CMakeLists.txt'), 'project(llama)')
+
+    const source = join(root, 'llama.cpp-1.1.0')
+    await adoptSource(root, source)
+
+    expect(existsSync(join(source, 'CMakeLists.txt'))).toBe(true)
+    // The unpacked copy is gone, so the data root does not keep two trees.
+    expect(existsSync(archiveDir)).toBe(false)
+  })
+
+  it('refuses an archive it cannot make sense of', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'adopt-none-'))
+    created.push(root)
+    await mkdir(join(root, 'something'), { recursive: true })
+    await expect(adoptSource(root, join(root, 'llama.cpp-1.1.0'))).rejects.toThrow(/CMakeLists/u)
+  })
+
+  it('refuses an archive holding two source trees instead of picking one', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'adopt-two-'))
+    created.push(root)
+    for (const name of ['a', 'b']) {
+      await mkdir(join(root, name), { recursive: true })
+      await writeFile(join(root, name, 'CMakeLists.txt'), 'project(llama)')
+    }
+    await expect(adoptSource(root, join(root, 'llama.cpp-1.1.0'))).rejects.toThrow(/several/u)
+  })
+})
+
+describe('build job defaults', () => {
+  it('does not ask a small machine for more compilers than its memory supports', () => {
+    // Sixteen cores with sixteen gigabytes spends the build swapping.
+    expect(defaultBuildJobs(16, 16 * 1024 ** 3)).toBe(8)
+    expect(defaultBuildJobs(16, 8 * 1024 ** 3)).toBe(4)
+  })
+
+  it('keeps every core busy when memory allows it', () => {
+    expect(defaultBuildJobs(16, 91 * 1024 ** 3)).toBe(16)
+    expect(defaultBuildJobs(4, 64 * 1024 ** 3)).toBe(4)
+  })
+})
+
+describe('failure record', () => {
+  const created: string[] = []
+
+  afterEach(async () => {
+    for (const directory of created.splice(0)) await rm(directory, { recursive: true, force: true })
+  })
+
+  it('writes the reason where a later report can find it', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'failure-'))
+    created.push(root)
+    await recordFailure(root, 'multi-gpu-qwen3-06b-q8', 'boom')
+    const written: unknown = JSON.parse(readFileSync(failurePath(root), 'utf8'))
+    expect((written as { providerId: string }).providerId).toBe('multi-gpu-qwen3-06b-q8')
+    expect((written as { message: string }).message).toBe('boom')
+    expect(typeof (written as { at: string }).at).toBe('string')
   })
 })

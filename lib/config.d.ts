@@ -115,6 +115,17 @@ export interface Config {
      */
     gpuBackend?: GpuBackend | undefined;
 }
+/**
+ * Compiler processes to use by default.
+ *
+ * One compiler per two gigabytes of memory, capped by the core count. A sixteen-core machine with
+ * sixteen gigabytes spends its build swapping instead of compiling and finishes later than one
+ * running eight at a time; a machine with ample memory keeps every core busy.
+ * @param cores - available cores.
+ * @param memoryBytes - total memory.
+ * @returns a job count between one and the core count.
+ */
+export declare function defaultBuildJobs(cores?: number, memoryBytes?: number): number;
 /** Schema validated at plugin activation. */
 export declare const Config: z<Partial<Config>, Config>;
 /**

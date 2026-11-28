@@ -8,7 +8,7 @@
  */
 import { execFileSync, spawn } from 'node:child_process'
 import { access, constants, mkdir, readdir, rm, stat } from 'node:fs/promises'
-import { join } from 'node:path'
+import { basename, join } from 'node:path'
 import type { Config } from '../config.ts'
 import { assetFor, type AssetManifest } from '../runtime/assets.ts'
 import { fetchArchive } from '../runtime/prepare.ts'
@@ -353,19 +353,33 @@ async function exists(path: string): Promise<boolean> {
  * @param source - destination the build will use.
  * @throws when no directory in the archive contains CMakeLists.txt.
  */
-async function adoptSource(root: string, source: string): Promise<void> {
+export async function adoptSource(root: string, source: string): Promise<void> {
   const { cp } = await import('node:fs/promises')
   const entries = await readdir(root, { withFileTypes: true })
+  const candidates: string[] = []
   for (const entry of entries) {
     if (!entry.isDirectory()) continue
     const candidate = join(root, entry.name)
-    if (!(await exists(join(candidate, 'CMakeLists.txt')))) continue
-    await rm(source, { recursive: true, force: true })
-    await cp(candidate, source, { recursive: true })
-    await rm(candidate, { recursive: true, force: true })
-    return
+    if (await exists(join(candidate, 'CMakeLists.txt'))) candidates.push(candidate)
   }
-  throw new Error(`${LLAMA_SOURCE_ARCHIVE} did not contain a directory with CMakeLists.txt`)
+  if (candidates.length === 0) {
+    throw new Error(`${LLAMA_SOURCE_ARCHIVE} did not contain a directory with CMakeLists.txt`)
+  }
+  if (candidates.length > 1) {
+    const names = candidates.map((candidate) => basename(candidate)).join(', ')
+    throw new Error(`${LLAMA_SOURCE_ARCHIVE} contains several source trees (${names})`)
+  }
+  const candidate = candidates[0]
+  if (candidate === undefined) throw new Error(`${LLAMA_SOURCE_ARCHIVE} did not contain a source tree`)
+  // The archive may unpack straight into the directory the build expects. Deleting "the old tree"
+  // then deletes the tree just extracted, and the copy that follows has nothing to read.
+  if (candidate === source) return
+  await rm(source, { recursive: true, force: true })
+  await cp(candidate, source, { recursive: true })
+  await rm(candidate, { recursive: true, force: true })
+  if (!(await exists(join(source, 'CMakeLists.txt')))) {
+    throw new Error(`speech-multi could not place the ${LLAMA_SOURCE_ARCHIVE} sources at ${source}`)
+  }
 }
 
 /**

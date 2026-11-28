@@ -1,5 +1,5 @@
 /** Deployment configuration for the four local recognizers. */
-import { cpus, homedir } from 'node:os'
+import { cpus, homedir, totalmem } from 'node:os'
 import { isAbsolute, join, resolve } from 'node:path'
 import z from '@deepseek-ai/schemastery'
 import { modelIds, type ModelId } from './catalog.ts'
@@ -143,6 +143,21 @@ export interface Config {
 
 const DEFAULT_MODELS: string[] = [...modelIds()]
 
+/**
+ * Compiler processes to use by default.
+ *
+ * One compiler per two gigabytes of memory, capped by the core count. A sixteen-core machine with
+ * sixteen gigabytes spends its build swapping instead of compiling and finishes later than one
+ * running eight at a time; a machine with ample memory keeps every core busy.
+ * @param cores - available cores.
+ * @param memoryBytes - total memory.
+ * @returns a job count between one and the core count.
+ */
+export function defaultBuildJobs(cores = cpus().length, memoryBytes = totalmem()): number {
+  const byMemory = Math.floor(memoryBytes / (2 * 1024 ** 3))
+  return Math.max(1, Math.min(cores, byMemory))
+}
+
 /** Schema validated at plugin activation. */
 export const Config: z<Partial<Config>, Config> = z.object({
   enabledModels: z.array(z.string().min(1)).default(DEFAULT_MODELS),
@@ -175,7 +190,7 @@ export const Config: z<Partial<Config>, Config> = z.object({
   maxResponseBytes: z.natural().min(1).default(256 * 1024),
   progressIntervalMs: z.natural().min(1).max(MAX_TIMER_DELAY_MS).default(150),
   downloadSegments: z.natural().min(1).max(16).default(8),
-  buildJobs: z.natural().min(1).max(64).default(cpus().length),
+  buildJobs: z.natural().min(1).max(64).default(defaultBuildJobs()),
   gpuEnabled: z.boolean().default(true),
   gpuLocalRoot: z.union([z.string().min(1), z.const(undefined)]),
   gpuBinary: z.union([z.string().min(1), z.const(undefined)]),
