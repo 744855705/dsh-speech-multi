@@ -15,9 +15,10 @@
  * list it next to the discrete card, and its shared memory reads as a large number; a model placed
  * there would run an order of magnitude slower while the discrete card sat idle.
  */
-import { execFileSync } from 'node:child_process'
-import { accessSync, constants, readFileSync } from 'node:fs'
+import { readFileSync } from 'node:fs'
 import { totalmem } from 'node:os'
+import { join } from 'node:path'
+import { currentPlatform, probe, type PlatformProfile } from './platform.ts'
 
 /** Backend llama.cpp is built against. */
 export type GpuBackend = 'metal' | 'hip' | 'cuda' | 'vulkan'
@@ -87,34 +88,6 @@ export function pickDiscreteDevice(devices: readonly RawDevice[]): RawDevice | u
 }
 
 /**
- * Whether a path exists and is executable.
- * @param path - absolute path.
- * @returns true when it can be executed.
- */
-function executable(path: string): boolean {
-  try {
-    accessSync(path, constants.X_OK)
-    return true
-  } catch {
-    return false
-  }
-}
-
-/**
- * Run a probe command and return its standard output.
- * @param command - executable name.
- * @param argv - arguments.
- * @returns standard output, or undefined when the command is missing or fails.
- */
-function probe(command: string, argv: readonly string[]): string | undefined {
-  try {
-    return execFileSync(command, [...argv], { encoding: 'utf8', timeout: 15_000, stdio: ['ignore', 'pipe', 'ignore'] })
-  } catch {
-    return undefined
-  }
-}
-
-/**
  * List the devices the ROCm tooling reports.
  * @returns per-card name and memory, or undefined when rocm-smi is absent or unparsable.
  */
@@ -137,6 +110,50 @@ function rocmDevices(): readonly RawDevice[] | undefined {
   } catch {
     return undefined
   }
+}
+
+/**
+ * Parse the device blocks `hipInfo` prints.
+ *
+ * The Windows ROCm package ships no SMI, so the same facts come from this tool instead: one block
+ * per device, a name and a memory total, both plain text.
+ * @param stdout - output of `hipInfo`.
+ * @returns per-device name and memory, or undefined when no block carried both.
+ */
+export function parseHipInfo(stdout: string): readonly RawDevice[] | undefined {
+  const devices: RawDevice[] = []
+  for (const block of stdout.split(/device#\s*\d+/u).slice(1)) {
+    const name = /Name:\s*(.+)/u.exec(block)?.[1]?.trim()
+    const gb = /totalGlobalMem:\s*([\d.]+)\s*GB/u.exec(block)?.[1]
+    if (name === undefined || gb === undefined) continue
+    const vramBytes = Math.round(Number(gb) * 1024 ** 3)
+    if (!Number.isFinite(vramBytes) || vramBytes <= 0) continue
+    devices.push({ name, vramBytes })
+  }
+  return devices.length > 0 ? devices : undefined
+}
+
+/**
+ * Largest device-local heap a full `vulkaninfo` run reports.
+ *
+ * The summary says nothing about memory, and Windows has no sysfs to fall back on, so the detailed
+ * report is the only source left: each heap prints its size, and the device-local one is the card's
+ * own memory rather than host-visible staging memory.
+ * @param stdout - output of `vulkaninfo` without `--summary`.
+ * @returns bytes, or undefined when no heap was found.
+ */
+export function parseVulkanHeaps(stdout: string): number | undefined {
+  let largest: number | undefined
+  const blocks = stdout.split(/memoryHeaps\[\d+\]:/u).slice(1)
+  for (const block of blocks) {
+    if (!block.includes('DEVICE_LOCAL')) continue
+    const size = /size\s*=\s*(\d+)/u.exec(block)?.[1]
+    if (size === undefined) continue
+    const bytes = Number(size)
+    if (!Number.isFinite(bytes) || bytes <= 0) continue
+    if (largest === undefined || bytes > largest) largest = bytes
+  }
+  return largest
 }
 
 /**
@@ -284,23 +301,33 @@ function vulkanDevices(): readonly RawDevice[] | undefined {
  * @param prefer - backend to try first, for testing and for pinning a machine's choice.
  * @returns the device, or undefined when no discrete GPU is available.
  */
-export function detectGpu(prefer?: GpuBackend | undefined): GpuDevice | undefined {
+export function detectGpu(prefer?: GpuBackend | undefined,
+  platform: PlatformProfile = currentPlatform()): GpuDevice | undefined {
+  const hipDevices = (): readonly RawDevice[] | undefined =>
+    platform.id === 'win32' ? windowsHipDevices(platform) : rocmDevices()
   const candidates: readonly {
     backend: GpuBackend
     ready: () => boolean
     list: () => readonly RawDevice[] | undefined
   }[] = [
     // Metal ships with macOS: there is no toolchain to install, so the platform is the condition.
-    { backend: 'metal', ready: () => process.platform === 'darwin', list: () => metalDevices() },
-    { backend: 'hip', ready: () => executable('/opt/rocm/bin/hipcc'), list: rocmDevices },
+    { backend: 'metal', ready: () => platform.id === 'darwin', list: () => metalDevices() },
+    {
+      backend: 'hip',
+      ready: () => platform.id !== 'darwin' && platform.rocmBin() !== undefined,
+      list: hipDevices,
+    },
     {
       backend: 'cuda',
-      ready: () => executable('/usr/local/cuda/bin/nvcc') || executable('/opt/cuda/bin/nvcc'),
+      ready: () => platform.id !== 'darwin' && platform.cudaBin() !== undefined,
       list: cudaDevices,
     },
     {
       backend: 'vulkan',
-      ready: () => executable('/usr/bin/glslc') && executable('/usr/bin/vulkaninfo'),
+      ready: () => {
+        const tools = platform.vulkanTools()
+        return tools.glslc !== undefined && tools.vulkaninfo !== undefined
+      },
       list: vulkanDevices,
     },
   ]
@@ -322,4 +349,36 @@ export function detectGpu(prefer?: GpuBackend | undefined): GpuDevice | undefine
     if (device !== undefined) return device
   }
   return undefined
+}
+
+/**
+ * Devices as the Windows HIP tooling reports them.
+ * @param platform - profile supplying the tool location.
+ * @returns per-device name and memory, or undefined when `hipInfo` is unavailable.
+ */
+function windowsHipDevices(platform: PlatformProfile): readonly RawDevice[] | undefined {
+  const bin = platform.rocmBin()
+  if (bin === undefined) return undefined
+  const stdout = probe(join(bin, 'hipInfo.exe'), [])
+  return stdout === undefined ? undefined : parseHipInfo(stdout)
+}
+
+/**
+ * The GPU architectures a Windows HIP build must target.
+ *
+ * Without this the compiler builds for every card the toolkit knows, which is many minutes of work
+ * and a common source of failures for cards the machine does not have.
+ * @param platform - profile supplying the tool location.
+ * @returns the architecture list, or undefined when it cannot be read.
+ */
+export function amdGpuTargets(platform: PlatformProfile = currentPlatform()): string | undefined {
+  const bin = platform.rocmBin()
+  if (bin === undefined) return undefined
+  const stdout = probe(join(bin, 'hipInfo.exe'), [])
+  if (stdout === undefined) return undefined
+  const found = new Set<string>()
+  for (const match of stdout.matchAll(/gcnArchName:\s*(gfx[0-9a-z]+)/giu)) {
+    if (match[1] !== undefined) found.add(match[1])
+  }
+  return found.size === 0 ? undefined : [...found].join(';')
 }

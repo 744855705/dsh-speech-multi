@@ -6,7 +6,7 @@
  * runtime started with the wrong one fails at load time with a message that says nothing about the
  * cause.
  */
-import { dirname } from 'node:path'
+import { currentPlatform } from './platform.ts'
 
 /**
  * Library search path for one runtime executable.
@@ -17,7 +17,5 @@ import { dirname } from 'node:path'
  * @returns the environment entries to merge into the child process.
  */
 export function libraryEnvironment(binary: string): Record<string, string> {
-  const directory = dirname(binary)
-  const key = process.platform === 'darwin' ? 'DYLD_LIBRARY_PATH' : 'LD_LIBRARY_PATH'
-  return { [key]: [directory, process.env[key]].filter(Boolean).join(':') }
+  return currentPlatform().libraryEnvironment(binary)
 }

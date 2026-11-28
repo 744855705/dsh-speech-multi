@@ -1,3 +1,4 @@
+import { type PlatformProfile } from './platform.ts';
 /** Backend llama.cpp is built against. */
 export type GpuBackend = 'metal' | 'hip' | 'cuda' | 'vulkan';
 /** What the machine can offer. */
@@ -34,6 +35,25 @@ export declare function isIntegratedName(name: string): boolean;
  * @returns the selected device, or undefined when only integrated devices were reported.
  */
 export declare function pickDiscreteDevice(devices: readonly RawDevice[]): RawDevice | undefined;
+/**
+ * Parse the device blocks `hipInfo` prints.
+ *
+ * The Windows ROCm package ships no SMI, so the same facts come from this tool instead: one block
+ * per device, a name and a memory total, both plain text.
+ * @param stdout - output of `hipInfo`.
+ * @returns per-device name and memory, or undefined when no block carried both.
+ */
+export declare function parseHipInfo(stdout: string): readonly RawDevice[] | undefined;
+/**
+ * Largest device-local heap a full `vulkaninfo` run reports.
+ *
+ * The summary says nothing about memory, and Windows has no sysfs to fall back on, so the detailed
+ * report is the only source left: each heap prints its size, and the device-local one is the card's
+ * own memory rather than host-visible staging memory.
+ * @param stdout - output of `vulkaninfo` without `--summary`.
+ * @returns bytes, or undefined when no heap was found.
+ */
+export declare function parseVulkanHeaps(stdout: string): number | undefined;
 /**
  * Parse the memory string the macOS profiler prints, such as `4 GB` or `1536 MB`.
  *
@@ -79,4 +99,13 @@ export declare function kernelVramBytes(read?: (path: string) => string): number
  * @param prefer - backend to try first, for testing and for pinning a machine's choice.
  * @returns the device, or undefined when no discrete GPU is available.
  */
-export declare function detectGpu(prefer?: GpuBackend | undefined): GpuDevice | undefined;
+export declare function detectGpu(prefer?: GpuBackend | undefined, platform?: PlatformProfile): GpuDevice | undefined;
+/**
+ * The GPU architectures a Windows HIP build must target.
+ *
+ * Without this the compiler builds for every card the toolkit knows, which is many minutes of work
+ * and a common source of failures for cards the machine does not have.
+ * @param platform - profile supplying the tool location.
+ * @returns the architecture list, or undefined when it cannot be read.
+ */
+export declare function amdGpuTargets(platform?: PlatformProfile): string | undefined;

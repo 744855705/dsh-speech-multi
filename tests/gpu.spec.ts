@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import { Config } from '../src/config.ts'
-import { METAL_USABLE_RATIO, detectGpu, isIntegratedName, kernelVramBytes, parseMacDevices, parseMacMemory, pickDiscreteDevice } from '../src/gpu/backend.ts'
+import { METAL_USABLE_RATIO, detectGpu, isIntegratedName, kernelVramBytes, parseHipInfo, parseMacDevices, parseMacMemory, parseVulkanHeaps, pickDiscreteDevice } from '../src/gpu/backend.ts'
 import { adoptSource, builtBinary, discardOtherVersions, isUsableBinary, llamaVersion, notifyRuntimeAvailable, onRuntimeAvailable, sharedBuild, sourceDirectory } from '../src/gpu/build.ts'
 import { progressState } from '../src/gpu/provider.ts'
 import { audioPrompt } from '../src/gpu/server.ts'
@@ -13,6 +13,8 @@ import { acquireGpu, activeGpu, noteCpuUse, reserveGpu } from '../src/gpu/regist
 import { cleanupOrphans, ledgerPath, looksLikeOurServer, readLedger, writeLedger } from '../src/gpu/ledger.ts'
 import { failurePath, recordFailure } from '../src/gpu/failures.ts'
 import { defaultBuildJobs } from '../src/config.ts'
+import { conventionalFor, currentPlatform, executableNames, locateTool, which } from '../src/gpu/platform.ts'
+import { delimiter } from 'node:path'
 import { gpuModelRoot, installedGpuFiles, resolveGpuFiles } from '../src/gpu/files.ts'
 import { parseTranscript } from '../src/gpu/run.ts'
 import { CONTEXT_LONG, CONTEXT_SHORT, GPU_MODELS, contextFor, runnableGpuModels } from '../src/gpu/spec.ts'
@@ -816,5 +818,156 @@ describe('failure record', () => {
     expect((written as { providerId: string }).providerId).toBe('multi-gpu-qwen3-06b-q8')
     expect((written as { message: string }).message).toBe('boom')
     expect(typeof (written as { at: string }).at).toBe('string')
+  })
+})
+
+describe('platform profiles', () => {
+  it('asks for the executable suffix each platform produces', () => {
+    expect(currentPlatform('linux').executableSuffix).toBe('')
+    expect(currentPlatform('darwin').executableSuffix).toBe('')
+    expect(currentPlatform('win32').executableSuffix).toBe('.exe')
+  })
+
+  it('names the variable each loader reads, with that platform separator', () => {
+    const binary = join('/tmp', 'bin', 'llama-server')
+    expect(Object.keys(currentPlatform('linux').libraryEnvironment(binary))).toEqual(['LD_LIBRARY_PATH'])
+    expect(Object.keys(currentPlatform('darwin').libraryEnvironment(binary))).toEqual(['DYLD_LIBRARY_PATH'])
+    const windows = currentPlatform('win32').libraryEnvironment(binary)
+    expect(Object.keys(windows)).toEqual(['PATH'])
+    expect(windows.PATH?.split(';')[0]).toBe(join('/tmp', 'bin'))
+  })
+
+  it('names the GPU architectures only where the build needs them', () => {
+    expect(currentPlatform('linux').configureArguments('hip', 'gfx1100')).toEqual([])
+    expect(currentPlatform('win32').configureArguments('hip', 'gfx1100')).toEqual(['-DAMDGPU_TARGETS=gfx1100'])
+    // Naming an architecture is meaningless for a backend that does not compile kernels for one.
+    expect(currentPlatform('win32').configureArguments('vulkan', 'gfx1100')).toEqual([])
+    expect(currentPlatform('win32').configureArguments('hip', undefined)).toEqual([])
+  })
+
+  it('passes the configuration at build time where the generator wants it there', () => {
+    expect(currentPlatform('linux').buildArguments()).toEqual([])
+    expect(currentPlatform('win32').buildArguments()).toEqual(['--config', 'Release'])
+  })
+
+  it('finds a command through PATH, honouring the platform extension list', () => {
+    const environment = { PATH: ['/first', '/second'].join(delimiter), PATHEXT: '.EXE;.CMD' }
+    expect(which('node', environment, 'linux')).toBeUndefined()
+    expect(which('nothing-here', environment, 'win32')).toBeUndefined()
+  })
+})
+
+describe('windows parsers', () => {
+  it('reads devices from hipInfo', () => {
+    const output = [
+      'device#                           0',
+      '  Name:                    AMD Radeon RX 7900 XTX',
+      '  gcnArchName:             gfx1100',
+      '  totalGlobalMem:          23.98 GB',
+      'device#                           1',
+      '  Name:                    AMD Radeon(TM) Graphics',
+      '  gcnArchName:             gfx1036',
+      '  totalGlobalMem:          0.49 GB',
+    ].join('\n')
+    const devices = parseHipInfo(output)
+    expect(devices).toHaveLength(2)
+    expect(devices?.[0]?.name).toBe('AMD Radeon RX 7900 XTX')
+    expect(devices?.[0]?.vramBytes).toBe(Math.round(23.98 * 1024 ** 3))
+    // The integrated part is still reported; the shared filter drops it later.
+    expect(devices?.[1]?.name).toBe('AMD Radeon(TM) Graphics')
+  })
+
+  it('reads the device-local heap from a full vulkaninfo run', () => {
+    const output = [
+      'memoryHeaps: count = 2',
+      '\tmemoryHeaps[0]:',
+      '\t\tsize   = 25753026560 (0x5ff000000) (23.98 GiB)',
+      '\t\tflags: count = 1',
+      '\t\t\tMEMORY_HEAP_DEVICE_LOCAL_BIT',
+      '\tmemoryHeaps[1]:',
+      '\t\tsize   = 8589934592 (0x200000000) (8.00 GiB)',
+      '\t\tflags: count = 0',
+    ].join('\n')
+    expect(parseVulkanHeaps(output)).toBe(25753026560)
+  })
+
+  it('reports nothing when no device-local heap is present', () => {
+    expect(parseVulkanHeaps('memoryHeaps: count = 1')).toBeUndefined()
+  })
+})
+
+describe('tool lookup', () => {
+  const created: string[] = []
+
+  afterEach(async () => {
+    for (const directory of created.splice(0)) await rm(directory, { recursive: true, force: true })
+  })
+
+  async function fakeTool(directory: string, name: string): Promise<string> {
+    const path = join(directory, name)
+    await writeFile(path, '#!/bin/sh\nexit 0\n', { mode: 0o755 })
+    return path
+  }
+
+  it('prefers the variable a toolchain sets over anything else', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'tool-'))
+    created.push(root)
+    const bin = join(root, 'vendor', 'bin')
+    await mkdir(bin, { recursive: true })
+    const tool = await fakeTool(bin, 'hipcc')
+    const found = locateTool({
+      command: 'hipcc',
+      roots: [{ variable: 'HIP_PATH', subdirectory: 'bin' }],
+      conventional: ['/nowhere'],
+    }, { HIP_PATH: join(root, 'vendor'), PATH: '' }, 'linux')
+    expect(found).toBe(tool)
+  })
+
+  it('falls back to the search path every shell shares', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'tool-'))
+    created.push(root)
+    const tool = await fakeTool(root, 'vulkaninfo')
+    const found = locateTool({ command: 'vulkaninfo' }, { PATH: root }, 'linux')
+    expect(found).toBe(tool)
+  })
+
+  it('falls back to a conventional directory only when nothing else answers', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'tool-'))
+    created.push(root)
+    const tool = await fakeTool(root, 'glslc')
+    expect(locateTool({ command: 'glslc', conventional: [root] }, { PATH: '' }, 'linux')).toBe(tool)
+  })
+
+  it('scans a vendored install that keeps one directory per version', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'tool-'))
+    created.push(root)
+    const older = join(root, '6.4', 'bin')
+    const newer = join(root, '7.1', 'bin')
+    await mkdir(older, { recursive: true })
+    await mkdir(newer, { recursive: true })
+    await fakeTool(older, 'hipcc')
+    const tool = await fakeTool(newer, 'hipcc')
+    const found = locateTool({
+      command: 'hipcc',
+      versionedRoots: [{ path: root, subdirectory: 'bin' }],
+    }, { PATH: '' }, 'linux')
+    // Newest installation wins, so a driver upgrade is picked up without configuration.
+    expect(found).toBe(tool)
+  })
+
+  it('adds the executable suffix where the platform uses one', () => {
+    expect(executableNames('hipcc', { PATHEXT: '.EXE;.CMD' }, 'win32')).toEqual(['hipcc.exe', 'hipcc.cmd'])
+    expect(executableNames('hipcc', {}, 'linux')).toEqual(['hipcc'])
+  })
+
+  it('reports nothing rather than guessing when the tool is absent', () => {
+    expect(locateTool({ command: 'definitely-not-installed' }, { PATH: '/nonexistent' }, 'linux')).toBeUndefined()
+  })
+
+  it('keeps the conventional table small, so a move by a distribution is not fatal', () => {
+    expect(conventionalFor('linux').vulkan.length).toBeLessThanOrEqual(2)
+    expect(conventionalFor('darwin').rocm).toEqual([])
+    // Windows ROCm installs side by side, so the directory is scanned rather than named.
+    expect(conventionalFor('win32').rocmVersioned.length).toBeGreaterThan(0)
   })
 })

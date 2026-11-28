@@ -1,6 +1,6 @@
 import type { Config } from '../config.ts';
 import { type AssetManifest } from '../runtime/assets.ts';
-import type { GpuBackend } from './backend.ts';
+import { type GpuBackend } from './backend.ts';
 /** Pinned runtime source, published beside the models. */
 export declare const LLAMA_SOURCE_ARCHIVE = "llama.cpp-1.1.0.zip";
 /**

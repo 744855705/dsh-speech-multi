@@ -11,9 +11,8 @@
  */
 import { readFile, rename, unlink, writeFile } from 'node:fs/promises'
 import { existsSync } from 'node:fs'
-import { readFileSync } from 'node:fs'
-import { execFileSync } from 'node:child_process'
 import { join } from 'node:path'
+import { currentPlatform } from './platform.ts'
 
 /** One server the plugin started. */
 export interface ServerRecord {
@@ -78,18 +77,7 @@ export async function writeLedger(dataRoot: string, servers: readonly ServerReco
  * @returns the command line, or undefined when the process is gone or unreadable.
  */
 export function commandLine(pid: number): string | undefined {
-  if (process.platform === 'linux') {
-    try {
-      return readFileSync(`/proc/${pid}/cmdline`, 'utf8').replaceAll('\0', ' ').trim()
-    } catch {
-      return undefined
-    }
-  }
-  try {
-    return execFileSync('ps', ['-p', String(pid), '-o', 'command='], { encoding: 'utf8' }).trim()
-  } catch {
-    return undefined
-  }
+  return currentPlatform().commandLine(pid)
 }
 
 /**
@@ -114,32 +102,7 @@ export function looksLikeOurServer(record: ServerRecord, dataRoot: string): bool
  * @returns true when it is gone.
  */
 export async function terminate(pid: number, waitMs = 5_000): Promise<boolean> {
-  const alive = (): boolean => {
-    try {
-      process.kill(pid, 0)
-      return commandLine(pid) !== undefined
-    } catch {
-      return false
-    }
-  }
-  if (!alive()) return true
-  try {
-    process.kill(pid, 'SIGTERM')
-  } catch {
-    return !alive()
-  }
-  const deadline = Date.now() + waitMs
-  while (Date.now() < deadline) {
-    if (!alive()) return true
-    await new Promise((resolve) => setTimeout(resolve, 100))
-  }
-  try {
-    process.kill(pid, 'SIGKILL')
-  } catch {
-    // Already gone.
-  }
-  await new Promise((resolve) => setTimeout(resolve, 200))
-  return !alive()
+  return await currentPlatform().terminateTree(pid, waitMs)
 }
 
 /**

@@ -27,6 +27,15 @@ preparation state and idle reclaimer.
 | `multi-gpu-qwen3-06b-bf16` | Qwen3-ASR 0.6B | BF16 |
 | `multi-gpu-qwen3-06b-q8` | Qwen3-ASR 0.6B | Q8_0 |
 
+GPU tools are found by asking the environment first — `HIP_PATH`, `ROCM_PATH`, `CUDA_PATH`,
+`CUDA_HOME`, `VULKAN_SDK` — then the search path every shell shares, then a short table of
+conventional install locations. A fixed path is the last resort on purpose: distributions move
+things, vendor tarballs unpack wherever the user chose, and Windows installs ROCm side by side per
+version rather than in one place.
+
+On Windows the backend is HIP or CUDA, and the built runtime carries the `.exe` suffix. A HIP build names its GPU
+architectures explicitly, because compiling for every card in the toolkit costs minutes per build.
+
 On macOS the backend is Metal, which ships with the system. An Intel Mac offers only its discrete
 card, since the integrated part is excluded like everywhere else; an Apple Silicon Mac has one GPU
 whose memory is system memory and is treated the same way.
@@ -223,8 +232,8 @@ default.
   to the energy detector rather than being resampled.
 - The VAD thresholds are fixed in configuration and are not tuned per microphone.
 - The GPU runtime is built with Metal, HIP, CUDA or Vulkan depending on what the machine has. HIP
-  and Vulkan have been exercised end to end; Metal has only been verified against recorded profiler
-  output, not on a Mac.
+  and Vulkan have been exercised end to end on Linux; Metal and Windows have been verified against
+  recorded tool output and unit tests, not on the machines themselves.
 
 
 ## License

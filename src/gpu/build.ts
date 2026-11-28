@@ -12,7 +12,8 @@ import { basename, join } from 'node:path'
 import type { Config } from '../config.ts'
 import { assetFor, type AssetManifest } from '../runtime/assets.ts'
 import { fetchArchive } from '../runtime/prepare.ts'
-import type { GpuBackend } from './backend.ts'
+import { amdGpuTargets, type GpuBackend } from './backend.ts'
+import { currentPlatform } from './platform.ts'
 
 /** Pinned runtime source, published beside the models. */
 export const LLAMA_SOURCE_ARCHIVE = 'llama.cpp-1.1.0.zip'
@@ -71,7 +72,7 @@ export interface BuildInput {
  * @returns the absolute path to `llama-server`.
  */
 export function builtBinary(config: Config, backend: GpuBackend): string {
-  return join(buildDirectory(config, backend), 'bin', 'llama-server')
+  return join(buildDirectory(config, backend), 'bin', `llama-server${currentPlatform().executableSuffix}`)
 }
 
 /**
@@ -81,7 +82,7 @@ export function builtBinary(config: Config, backend: GpuBackend): string {
  * @returns the absolute path to `llama-mtmd-cli`.
  */
 export function batchBinary(config: Config, backend: GpuBackend): string {
-  return join(buildDirectory(config, backend), 'bin', 'llama-mtmd-cli')
+  return join(buildDirectory(config, backend), 'bin', `llama-mtmd-cli${currentPlatform().executableSuffix}`)
 }
 
 /**
@@ -105,7 +106,7 @@ export async function isUsableBinary(path: string): Promise<boolean> {
     // hand that file to the runtime and fail on every transcription instead of rebuilding once.
     await access(path, constants.X_OK)
     const stats = await stat(path)
-    return stats.isFile() && stats.size > 0
+    return stats.isFile() && stats.size >= currentPlatform().minimumBinaryBytes
   } catch {
     return false
   }
@@ -128,7 +129,7 @@ interface RunningBuild {
  * @returns true when `xcrun` can find the Metal front end.
  */
 export function hasMetalCompiler(): boolean {
-  if (process.platform !== 'darwin') return false
+  if (currentPlatform().id !== 'darwin') return false
   try {
     execFileSync('xcrun', ['-sdk', 'macosx', '-f', 'metal'], { encoding: 'utf8', timeout: 15_000, stdio: ['ignore', 'pipe', 'ignore'] })
     return true
@@ -287,16 +288,22 @@ async function buildOnce(input: BuildInput): Promise<string> {
     throw new Error('speech-multi needs the Metal shader compiler: install Xcode, then prepare again')
   }
   const build = buildDirectory(input.config, input.backend)
+  const platform = currentPlatform()
   await run('cmake', [
     '-S', source,
     '-B', build,
     '-DCMAKE_BUILD_TYPE=Release',
     '-DLLAMA_CURL=OFF',
     ...BACKEND_FLAGS[input.backend],
+    ...platform.configureArguments(input.backend, amdGpuTargets(platform)),
   ], input.signal)
   // Both targets are built: the server is what runs, and the CLI is the fallback used when it
   // cannot start, so neither may be missing from a finished build.
-  await run('cmake', ['--build', build, '-j', String(input.config.buildJobs), '--target', 'llama-server', 'llama-mtmd-cli'], input.signal)
+  await run('cmake', [
+    '--build', build, '-j', String(input.config.buildJobs),
+    '--target', 'llama-server', 'llama-mtmd-cli',
+    ...platform.buildArguments(),
+  ], input.signal)
   if (!(await isUsableBinary(binary))) throw new Error(`llama.cpp build finished without producing ${binary}`)
   await discardOtherVersions(input.config)
   notifyRuntimeAvailable()
