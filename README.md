@@ -187,7 +187,9 @@ polarity: FSMN reports a silence score, FireRedVAD a speech score.
 
 ## Hotwords
 
-A built-in list of developer and AI vocabulary lives in `src/hotwords.ts`; `hotwords` in the
+A built-in list of developer and AI vocabulary lives in `src/hotwords.ts`, opening with the
+dictation commands (执行, 确认, 取消, 推送, 提交 …) because a misheard command runs the wrong
+action, and closing with 热词, the name of the feature itself; `hotwords` in the
 configuration appends your own terms and `hotwordsEnabled` switches the whole list off.
 
 A configuration may hold up to **400** terms. The GPU providers receive all of them, measured

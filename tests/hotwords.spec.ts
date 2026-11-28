@@ -82,3 +82,21 @@ describe('CPU prompt budget', () => {
     expect(promptFor(['a', 'b'], 100)).toBe('a、b')
   })
 })
+
+describe('dictation command vocabulary', () => {
+  it('puts the commands at the front, where a misheard one costs an action', () => {
+    expect(BUILTIN_HOTWORDS[0]).toBe('执行')
+    expect(BUILTIN_HOTWORDS.slice(0, 10)).toEqual([
+      '执行', '确认', '取消', '继续', '停止', '重试', '推送', '提交', '回滚', '部署',
+    ])
+  })
+
+  it('ends with the name of the feature itself', () => {
+    expect(BUILTIN_HOTWORDS.at(-1)).toBe('热词')
+  })
+
+  it('carries the commands into the CPU prompt, which only takes the first hundred', () => {
+    const prompt = promptFor(mergeHotwords([]))
+    expect(prompt.startsWith('执行、确认、取消')).toBe(true)
+  })
+})

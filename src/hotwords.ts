@@ -33,10 +33,15 @@ export const HOTWORD_CONFIG_LIMIT = 400
 
 /** Terms worth biasing, grouped the way a person would look for them. */
 export const BUILTIN_HOTWORDS: readonly string[] = [
+  // Dictation commands, first because a misheard one repeats the wrong action.
+  '执行', '确认', '取消', '继续', '停止', '重试', '推送', '提交', '回滚', '部署',
+  '编译', '构建', '运行', '测试', '检查', '修复', '修改', '删除', '添加', '更新',
+  '生成', '总结', '汇报', '记录', '分析', '解释', '对比', '列出', '打开', '关闭',
+  '重启', '安装', '卸载', '保存', '导出', '搜索', '查看', '优化', '重构', '完成',
   // Version control.
   'commit', 'merge', 'rebase', 'branch', 'stash', 'tag', 'diff', 'fork', 'cherry-pick', 'pull request',
   // Build and dependencies.
-  '编译', '构建', '链接', '依赖', '快照', '缓存', '打包', '产物', '中间件', '版本号',
+  '链接', '依赖', '快照', '缓存', '打包', '产物', '中间件', '版本号',
   // Containers and deployment.
   'Docker', 'Kubernetes', 'Pod', '容器', '镜像', '编排', '灰度', '蓝绿部署', '集群', '节点', '网关', '负载均衡',
   // Data and storage.
@@ -45,7 +50,7 @@ export const BUILTIN_HOTWORDS: readonly string[] = [
   '大模型', '推理', '训练', '微调', '量化', '蒸馏', '提示词', '上下文', '上下文窗口', '向量', '嵌入',
   '检索增强', '智能体', '幻觉', '对齐', '数据集', '显存', '吞吐', '延迟', '参数量', '注意力', '分词器',
   // Engineering practice.
-  'benchmark', '单元测试', '集成测试', '压测', '回归', '重构', '埋点', '告警', '日志', '堆栈',
+  'benchmark', '单元测试', '集成测试', '压测', '回归', '埋点', '告警', '日志', '堆栈',
   '超时', '并发', '线程池', '死锁', '降级', '熔断',
   // Terms and tools.
   'GitHub', 'GitLab', 'VSCode', 'CLI', 'API', 'SDK', 'JSON', 'YAML', 'HTTP', 'REST',
@@ -73,7 +78,7 @@ export const BUILTIN_HOTWORDS: readonly string[] = [
   'Redis 集群', '哨兵', '缓存穿透', '缓存击穿', '缓存雪崩', '淘汰策略',
   '持久化', '倒排索引', 'Elasticsearch', '分词', '聚合查询', '一致性哈希',
   // 接口与协议.
-  'RESTful', 'OpenAPI', '幂等性', '重试', '退避', '限流',
+  'RESTful', 'OpenAPI', '幂等性', '退避', '限流',
   '令牌桶', '漏桶', '滑动窗口', '长连接', '心跳', '握手',
   'TLS', 'mTLS', 'HTTP2', 'Protobuf', 'multipart', '回压',
   // Observability.
@@ -105,6 +110,8 @@ export const BUILTIN_HOTWORDS: readonly string[] = [
   '回滚预案', '变更窗口',
   // Languages and frameworks.
   'Python', 'JavaScript', 'TypeScript', 'Rust', 'Go', 'Java', 'React', 'Vue', 'Node', 'ONNX', 'WebAssembly',
+  // The name of this feature itself, which dictation keeps mangling.
+  '热词',
 ]
 
 /**
