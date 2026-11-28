@@ -11,7 +11,7 @@
  * there would run an order of magnitude slower while the discrete card sat idle.
  */
 import { execFileSync } from 'node:child_process'
-import { accessSync, constants } from 'node:fs'
+import { accessSync, constants, readFileSync } from 'node:fs'
 
 /** Backend llama.cpp is built against. */
 export type GpuBackend = 'hip' | 'cuda' | 'vulkan'
@@ -153,6 +153,28 @@ function cudaDevices(): readonly RawDevice[] | undefined {
 }
 
 /**
+ * Largest device memory the kernel reports for any card.
+ *
+ * `vulkaninfo --summary` names the devices and states their class but says nothing about memory, so
+ * a Vulkan-only machine used to look like a card with zero bytes and was never offered. The kernel
+ * exposes the size per card; taking the largest is safe because integrated devices are dropped by
+ * the class the driver already reported.
+ * @returns the size in bytes, or 0 when no card exposes one.
+ */
+export function kernelVramBytes(read: (path: string) => string = (path) => readFileSync(path, 'utf8')): number {
+  let largest = 0
+  for (const card of ['card0', 'card1', 'card2', 'card3', 'card4', 'card5']) {
+    try {
+      const raw = Number(read(`/sys/class/drm/${card}/device/mem_info_vram_total`).trim())
+      if (Number.isFinite(raw) && raw > largest) largest = raw
+    } catch {
+      // Card absent or the driver does not publish the file.
+    }
+  }
+  return largest
+}
+
+/**
  * List the devices Vulkan reports, using the driver's own device class.
  *
  * This is the one backend that states the device type explicitly, so its answer is taken as-is
@@ -170,7 +192,9 @@ function vulkanDevices(): readonly RawDevice[] | undefined {
     const type = /deviceType\s*=\s*(\S+)/u.exec(block)?.[1] ?? ''
     let vramBytes = 0
     for (const match of block.matchAll(/(\d+)\s*MiB/gu)) vramBytes = Math.max(vramBytes, Number(match[1]) * 1024 * 1024)
-    devices.push({ name, vramBytes, integrated: type.includes('INTEGRATED') })
+    const integrated = type.includes('INTEGRATED')
+    if (vramBytes === 0 && !integrated) vramBytes = kernelVramBytes()
+    devices.push({ name, vramBytes, integrated })
   }
   return devices.length > 0 ? devices : undefined
 }

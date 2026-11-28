@@ -35,6 +35,16 @@ export declare function isIntegratedName(name: string): boolean;
  */
 export declare function pickDiscreteDevice(devices: readonly RawDevice[]): RawDevice | undefined;
 /**
+ * Largest device memory the kernel reports for any card.
+ *
+ * `vulkaninfo --summary` names the devices and states their class but says nothing about memory, so
+ * a Vulkan-only machine used to look like a card with zero bytes and was never offered. The kernel
+ * exposes the size per card; taking the largest is safe because integrated devices are dropped by
+ * the class the driver already reported.
+ * @returns the size in bytes, or 0 when no card exposes one.
+ */
+export declare function kernelVramBytes(read?: (path: string) => string): number;
+/**
  * Probe the machine for a usable discrete GPU.
  *
  * Preference order is HIP, then CUDA, then Vulkan: the first two build against the vendor's own

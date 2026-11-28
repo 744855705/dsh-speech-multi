@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import { Config } from '../src/config.ts'
-import { detectGpu, isIntegratedName, pickDiscreteDevice } from '../src/gpu/backend.ts'
+import { detectGpu, isIntegratedName, kernelVramBytes, pickDiscreteDevice } from '../src/gpu/backend.ts'
 import { builtBinary, discardOtherVersions, isUsableBinary, llamaVersion, notifyRuntimeAvailable, onRuntimeAvailable, sharedBuild, sourceDirectory } from '../src/gpu/build.ts'
 import { progressState } from '../src/gpu/provider.ts'
 import { audioPrompt } from '../src/gpu/server.ts'
@@ -642,5 +642,26 @@ describe('request reservation', () => {
     await switching
     expect(log).toEqual(['stop:a'])
     expect(activeGpu(root)).toBe('gpu-b')
+  })
+})
+
+describe('vulkan memory fallback', () => {
+  it('takes the largest card the kernel reports', () => {
+    const sizes: Record<string, string> = {
+      '/sys/class/drm/card0/device/mem_info_vram_total': '2147483648',
+      '/sys/class/drm/card1/device/mem_info_vram_total': '25757220864',
+    }
+    const total = kernelVramBytes((path) => {
+      const value = sizes[path]
+      if (value === undefined) throw new Error('ENOENT')
+      return value
+    })
+    expect(total).toBe(25_757_220_864)
+  })
+
+  it('reports zero when no card publishes a size, instead of guessing', () => {
+    expect(kernelVramBytes(() => {
+      throw new Error('ENOENT')
+    })).toBe(0)
   })
 })
