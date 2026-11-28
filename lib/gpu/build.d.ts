@@ -36,6 +36,41 @@ export interface BuildInput {
  * @param backend - backend it was compiled for.
  * @returns the absolute path to `llama-server`.
  */
+/** Names of the two runtimes a build produces. */
+export type RuntimeKind = 'server' | 'batch';
+/**
+ * Every path a runtime may have been written to.
+ * @param config - plugin configuration.
+ * @param backend - backend it was built for.
+ * @param kind - which runtime.
+ * @returns candidate absolute paths, most likely first.
+ */
+export declare function runtimePaths(config: Config, backend: GpuBackend, kind: RuntimeKind): string[];
+/**
+ * First candidate that exists, without touching the file system twice.
+ * @param config - plugin configuration.
+ * @param backend - backend it was built for.
+ * @param kind - which runtime.
+ * @returns the path, or undefined when none of the layouts has it.
+ */
+export declare function findRuntimeSync(config: Config, backend: GpuBackend, kind: RuntimeKind): string | undefined;
+/**
+ * Resolve and remember where a runtime ended up.
+ *
+ * Repeats the search after a successful build, because the directory a generator chose is only known
+ * once it has run.
+ * @param config - plugin configuration.
+ * @param backend - backend it was built for.
+ * @param kind - which runtime.
+ * @returns the path, or undefined when it is not built.
+ */
+export declare function resolveRuntime(config: Config, backend: GpuBackend, kind: RuntimeKind): Promise<string | undefined>;
+/**
+ * The path the build is expected to produce.
+ * @param config - plugin configuration.
+ * @param backend - backend it was built for.
+ * @returns the preferred path, whether or not it exists.
+ */
 export declare function builtBinary(config: Config, backend: GpuBackend): string;
 /**
  * Where the batch runtime lives, used when the resident server cannot start.

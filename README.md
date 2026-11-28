@@ -27,6 +27,13 @@ preparation state and idle reclaimer.
 | `multi-gpu-qwen3-06b-bf16` | Qwen3-ASR 0.6B | BF16 |
 | `multi-gpu-qwen3-06b-q8` | Qwen3-ASR 0.6B | Q8_0 |
 
+Both archives are unpacked in-process — the model archives as `tar.zst` and the runtime source as
+`zip` — so installing needs no `unzip` or `tar` on the machine, which is what Windows lacks.
+
+A build's executables are looked for in every layout the generator may have chosen: beside `bin`,
+inside a `Release` subdirectory, or under `Release/bin`. The first layout that exists is remembered,
+because which one it is depends on the generator rather than on the operating system.
+
 GPU tools are found by asking the environment first — `HIP_PATH`, `ROCM_PATH`, `CUDA_PATH`,
 `CUDA_HOME`, `VULKAN_SDK` — then the search path every shell shares, then a short table of
 conventional install locations. A fixed path is the last resort on purpose: distributions move

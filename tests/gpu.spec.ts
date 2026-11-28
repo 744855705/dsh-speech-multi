@@ -5,7 +5,7 @@ import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import { Config } from '../src/config.ts'
 import { METAL_USABLE_RATIO, detectGpu, isIntegratedName, kernelVramBytes, parseHipInfo, parseMacDevices, parseMacMemory, parseVulkanHeaps, pickDiscreteDevice } from '../src/gpu/backend.ts'
-import { adoptSource, builtBinary, discardOtherVersions, isUsableBinary, llamaVersion, notifyRuntimeAvailable, onRuntimeAvailable, sharedBuild, sourceDirectory } from '../src/gpu/build.ts'
+import { adoptSource, builtBinary, discardOtherVersions, findRuntimeSync, isUsableBinary, llamaVersion, notifyRuntimeAvailable, onRuntimeAvailable, resolveRuntime, runtimePaths, sharedBuild, sourceDirectory } from '../src/gpu/build.ts'
 import { progressState } from '../src/gpu/provider.ts'
 import { audioPrompt } from '../src/gpu/server.ts'
 import { BUILTIN_HOTWORDS, HOTWORD_CONFIG_LIMIT, mergeHotwords } from '../src/hotwords.ts'
@@ -15,6 +15,8 @@ import { failurePath, recordFailure } from '../src/gpu/failures.ts'
 import { defaultBuildJobs } from '../src/config.ts'
 import { conventionalFor, currentPlatform, executableNames, locateTool, which } from '../src/gpu/platform.ts'
 import { delimiter } from 'node:path'
+import { deflateRawSync } from 'node:zlib'
+import { extractZip } from '../src/runtime/zip.ts'
 import { gpuModelRoot, installedGpuFiles, resolveGpuFiles } from '../src/gpu/files.ts'
 import { parseTranscript } from '../src/gpu/run.ts'
 import { CONTEXT_LONG, CONTEXT_SHORT, GPU_MODELS, contextFor, runnableGpuModels } from '../src/gpu/spec.ts'
@@ -969,5 +971,133 @@ describe('tool lookup', () => {
     expect(conventionalFor('darwin').rocm).toEqual([])
     // Windows ROCm installs side by side, so the directory is scanned rather than named.
     expect(conventionalFor('win32').rocmVersioned.length).toBeGreaterThan(0)
+  })
+})
+
+describe('runtime layout', () => {
+  const created: string[] = []
+
+  afterEach(async () => {
+    for (const directory of created.splice(0)) await rm(directory, { recursive: true, force: true })
+  })
+
+  it('lists every layout a generator can produce, most likely first', () => {
+    const config = Config({ dataRoot: '/data' })
+    const paths = runtimePaths(config, 'hip', 'server').map((path) => path.split('build-1.1.0-hip')[1] ?? path)
+    expect(paths[0]?.endsWith(join('bin', `llama-server${currentPlatform().executableSuffix}`))).toBe(true)
+    // A multi-configuration generator inserts the configuration name on either side of bin.
+    expect(paths).toContain(join('/bin/Release', `llama-server${currentPlatform().executableSuffix}`))
+    expect(paths).toContain(join('/Release/bin', `llama-server${currentPlatform().executableSuffix}`))
+  })
+
+  it('finds a runtime a multi-configuration generator placed in a configuration subdirectory', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'layout-'))
+    created.push(root)
+    const config = Config({ dataRoot: root })
+    const nested = join(root, 'gpu', `build-${llamaVersion()}-hip`, 'bin', 'Release')
+    await mkdir(nested, { recursive: true })
+    const binary = join(nested, `llama-server${currentPlatform().executableSuffix}`)
+    await writeFile(binary, 'binary', { mode: 0o755 })
+
+    expect(findRuntimeSync(config, 'hip', 'server')).toBe(binary)
+    expect(await resolveRuntime(config, 'hip', 'server')).toBe(binary)
+  })
+
+  it('reports nothing rather than the old assumed path when the build produced nothing', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'layout-'))
+    created.push(root)
+    const config = Config({ dataRoot: root })
+    expect(findRuntimeSync(config, 'hip', 'server')).toBeUndefined()
+    expect(await resolveRuntime(config, 'hip', 'server')).toBeUndefined()
+  })
+})
+
+describe('zip extraction', () => {
+  const created: string[] = []
+
+  afterEach(async () => {
+    for (const directory of created.splice(0)) await rm(directory, { recursive: true, force: true })
+  })
+
+  it('reads a stored entry and a deflated entry without a system tool', async () => {
+    // Built in memory so the test does not depend on an archive being present.
+    const stored = Buffer.from('project(llama)\n')
+    const deflated = deflateRawSync(Buffer.from('hello llama\n'))
+    const entries = [
+      { name: 'root/CMakeLists.txt', method: 0, data: stored },
+      { name: 'root/README.md', method: 8, data: deflated },
+    ]
+    const locals: Buffer[] = []
+    const centrals: Buffer[] = []
+    let offset = 0
+    for (const entry of entries) {
+      const name = Buffer.from(entry.name, 'utf8')
+      const local = Buffer.alloc(30)
+      local.writeUInt32LE(0x04034b50, 0)
+      local.writeUInt16LE(20, 4)
+      local.writeUInt16LE(entry.method, 8)
+      local.writeUInt32LE(entry.data.length, 18)
+      local.writeUInt32LE(entry.data.length, 22)
+      local.writeUInt16LE(name.length, 26)
+      locals.push(local, name, entry.data)
+      const central = Buffer.alloc(46)
+      central.writeUInt32LE(0x02014b50, 0)
+      central.writeUInt16LE(20, 4)
+      central.writeUInt16LE(20, 6)
+      central.writeUInt16LE(entry.method, 10)
+      central.writeUInt32LE(entry.data.length, 20)
+      central.writeUInt32LE(entry.data.length, 24)
+      central.writeUInt16LE(name.length, 28)
+      central.writeUInt32LE(offset, 42)
+      centrals.push(central, name)
+      offset += local.length + name.length + entry.data.length
+    }
+    const directory = Buffer.concat(centrals)
+    const end = Buffer.alloc(22)
+    end.writeUInt32LE(0x06054b50, 0)
+    end.writeUInt16LE(entries.length, 8)
+    end.writeUInt16LE(entries.length, 10)
+    end.writeUInt32LE(directory.length, 12)
+    end.writeUInt32LE(offset, 16)
+
+    const root = await mkdtemp(join(tmpdir(), 'zip-'))
+    created.push(root)
+    const archive = join(root, 'test.zip')
+    await writeFile(archive, Buffer.concat([...locals, directory, end]))
+
+    const written = await extractZip(archive, root)
+    expect(written).toBe(2)
+    expect(readFileSync(join(root, 'root', 'CMakeLists.txt'), 'utf8')).toBe('project(llama)\n')
+    expect(readFileSync(join(root, 'root', 'README.md'), 'utf8')).toBe('hello llama\n')
+  })
+
+  it('refuses an entry that would escape the destination', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'zip-'))
+    created.push(root)
+    const name = Buffer.from('../escape.txt', 'utf8')
+    const data = Buffer.from('x')
+    const local = Buffer.alloc(30)
+    local.writeUInt32LE(0x04034b50, 0)
+    local.writeUInt16LE(20, 4)
+    local.writeUInt32LE(data.length, 18)
+    local.writeUInt32LE(data.length, 22)
+    local.writeUInt16LE(name.length, 26)
+    const central = Buffer.alloc(46)
+    central.writeUInt32LE(0x02014b50, 0)
+    central.writeUInt16LE(20, 4)
+    central.writeUInt16LE(20, 6)
+    central.writeUInt32LE(data.length, 20)
+    central.writeUInt32LE(data.length, 24)
+    central.writeUInt16LE(name.length, 28)
+    const end = Buffer.alloc(22)
+    end.writeUInt32LE(0x06054b50, 0)
+    end.writeUInt16LE(1, 8)
+    end.writeUInt16LE(1, 10)
+    end.writeUInt32LE(46 + name.length, 12)
+    end.writeUInt32LE(30 + name.length + data.length, 16)
+
+    const archive = join(root, 'evil.zip')
+    await writeFile(archive, Buffer.concat([local, name, data, central, name, end]))
+    await expect(extractZip(archive, join(root, 'out'))).rejects.toThrow(/escapes/u)
   })
 })

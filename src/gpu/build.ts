@@ -7,11 +7,13 @@
  * one upload rather than a network fetch from a project nobody controls.
  */
 import { execFileSync, spawn } from 'node:child_process'
+import { existsSync } from 'node:fs'
 import { access, constants, mkdir, readdir, rm, stat } from 'node:fs/promises'
 import { basename, join } from 'node:path'
 import type { Config } from '../config.ts'
 import { assetFor, type AssetManifest } from '../runtime/assets.ts'
 import { fetchArchive } from '../runtime/prepare.ts'
+import { extractZip } from '../runtime/zip.ts'
 import { amdGpuTargets, type GpuBackend } from './backend.ts'
 import { currentPlatform } from './platform.ts'
 
@@ -71,8 +73,92 @@ export interface BuildInput {
  * @param backend - backend it was compiled for.
  * @returns the absolute path to `llama-server`.
  */
+/** Names of the two runtimes a build produces. */
+export type RuntimeKind = 'server' | 'batch'
+
+/** File stem for each runtime. */
+const RUNTIME_STEMS: Readonly<Record<RuntimeKind, string>> = {
+  server: 'llama-server',
+  batch: 'llama-mtmd-cli',
+}
+
+/**
+ * Directories a finished build may have put its executables in.
+ *
+ * Single-configuration generators write beside each other; Visual Studio and Xcode insert the
+ * configuration name, and it can appear on either side of `bin`. Rather than guess which generator
+ * ran, every layout is tried and the first that exists is taken — on every platform, because the
+ * generator is chosen by the machine and not by the operating system.
+ */
+const OUTPUT_DIRECTORIES: readonly (readonly string[])[] = [
+  ['bin'],
+  ['bin', 'Release'],
+  ['bin', 'RelWithDebInfo'],
+  ['bin', 'Debug'],
+  ['Release', 'bin'],
+  ['RelWithDebInfo', 'bin'],
+  ['Debug', 'bin'],
+]
+
+/**
+ * Every path a runtime may have been written to.
+ * @param config - plugin configuration.
+ * @param backend - backend it was built for.
+ * @param kind - which runtime.
+ * @returns candidate absolute paths, most likely first.
+ */
+export function runtimePaths(config: Config, backend: GpuBackend, kind: RuntimeKind): string[] {
+  const root = buildDirectory(config, backend)
+  const file = `${RUNTIME_STEMS[kind]}${currentPlatform().executableSuffix}`
+  return OUTPUT_DIRECTORIES.map((segments) => join(root, ...segments, file))
+}
+
+/**
+ * First candidate that exists, without touching the file system twice.
+ * @param config - plugin configuration.
+ * @param backend - backend it was built for.
+ * @param kind - which runtime.
+ * @returns the path, or undefined when none of the layouts has it.
+ */
+export function findRuntimeSync(config: Config, backend: GpuBackend, kind: RuntimeKind): string | undefined {
+  return runtimePaths(config, backend, kind).find((candidate) => existsSync(candidate))
+}
+
+/** Resolved runtimes, so the layout is decided once per build. */
+const RESOLVED = new Map<string, string>()
+
+/**
+ * Resolve and remember where a runtime ended up.
+ *
+ * Repeats the search after a successful build, because the directory a generator chose is only known
+ * once it has run.
+ * @param config - plugin configuration.
+ * @param backend - backend it was built for.
+ * @param kind - which runtime.
+ * @returns the path, or undefined when it is not built.
+ */
+export async function resolveRuntime(config: Config, backend: GpuBackend, kind: RuntimeKind): Promise<string | undefined> {
+  const key = `${config.dataRoot}|${backend}|${kind}`
+  const cached = RESOLVED.get(key)
+  if (cached !== undefined && (await isUsableBinary(cached))) return cached
+  for (const candidate of runtimePaths(config, backend, kind)) {
+    if (await isUsableBinary(candidate)) {
+      RESOLVED.set(key, candidate)
+      return candidate
+    }
+  }
+  RESOLVED.delete(key)
+  return undefined
+}
+
+/**
+ * The path the build is expected to produce.
+ * @param config - plugin configuration.
+ * @param backend - backend it was built for.
+ * @returns the preferred path, whether or not it exists.
+ */
 export function builtBinary(config: Config, backend: GpuBackend): string {
-  return join(buildDirectory(config, backend), 'bin', `llama-server${currentPlatform().executableSuffix}`)
+  return runtimePaths(config, backend, 'server')[0] ?? join(buildDirectory(config, backend), 'bin', 'llama-server')
 }
 
 /**
@@ -82,7 +168,7 @@ export function builtBinary(config: Config, backend: GpuBackend): string {
  * @returns the absolute path to `llama-mtmd-cli`.
  */
 export function batchBinary(config: Config, backend: GpuBackend): string {
-  return join(buildDirectory(config, backend), 'bin', `llama-mtmd-cli${currentPlatform().executableSuffix}`)
+  return runtimePaths(config, backend, 'batch')[0] ?? join(buildDirectory(config, backend), 'bin', 'llama-mtmd-cli')
 }
 
 /**
@@ -250,11 +336,11 @@ export async function ensureLlamaBinary(input: BuildInput): Promise<string> {
  */
 async function buildOnce(input: BuildInput): Promise<string> {
   if (input.config.gpuBinary !== undefined) return input.config.gpuBinary
-  const binary = builtBinary(input.config, input.backend)
-  const batch = batchBinary(input.config, input.backend)
-  if ((await isUsableBinary(binary)) && (await isUsableBinary(batch))) {
+  const server = await resolveRuntime(input.config, input.backend, 'server')
+  const batch = await resolveRuntime(input.config, input.backend, 'batch')
+  if (server !== undefined && batch !== undefined) {
     notifyRuntimeAvailable()
-    return binary
+    return server
   }
   input.signal.throwIfAborted()
 
@@ -304,10 +390,13 @@ async function buildOnce(input: BuildInput): Promise<string> {
     '--target', 'llama-server', 'llama-mtmd-cli',
     ...platform.buildArguments(),
   ], input.signal)
-  if (!(await isUsableBinary(binary))) throw new Error(`llama.cpp build finished without producing ${binary}`)
+  const produced = await resolveRuntime(input.config, input.backend, 'server')
+  if (produced === undefined) {
+    throw new Error(`llama.cpp build finished without producing any of: ${runtimePaths(input.config, input.backend, 'server').join(', ')}`)
+  }
   await discardOtherVersions(input.config)
   notifyRuntimeAvailable()
-  return binary
+  return produced
 }
 
 /**
@@ -395,9 +484,6 @@ export async function adoptSource(root: string, source: string): Promise<void> {
  * @param destination - directory to unpack into.
  * @throws when `unzip` is unavailable.
  */
-async function extractZip(archive: string, destination: string): Promise<void> {
-  await run('unzip', ['-q', '-o', archive, '-d', destination], new AbortController().signal)
-}
 
 /**
  * Run a build command, surfacing the tail of its output on failure.

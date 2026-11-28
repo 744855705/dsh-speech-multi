@@ -20,7 +20,7 @@ import { decodeWave } from '../runtime/wav.ts'
 import { checkTranscript, sanitize, trimShortTrailingMarks } from '../health.ts'
 import { mergeHotwords } from '../hotwords.ts'
 import { existsSync } from 'node:fs'
-import { LLAMA_SOURCE_ARCHIVE, batchBinary, builtBinary, ensureLlamaBinary } from './build.ts'
+import { LLAMA_SOURCE_ARCHIVE, ensureLlamaBinary, findRuntimeSync, resolveRuntime } from './build.ts'
 import type { GpuDevice } from './backend.ts'
 import { installedGpuFiles, resolveGpuFiles, type GpuFilePaths } from './files.ts'
 import { transcribeWithLlama } from './run.ts'
@@ -122,9 +122,11 @@ export class GpuProvider implements SpeechPreparation {
    */
   inspect(): void {
     if (this.running !== undefined) return
-    const binary = this.config.gpuBinary ?? builtBinary(this.config, this.device.backend)
+    // The generator decides where the executables land, so every layout a build can produce is
+    // checked rather than one assumed path.
+    const binary = this.config.gpuBinary ?? findRuntimeSync(this.config, this.device.backend, 'server')
     const files = installedGpuFiles(this.config, this.spec)
-    const ready = existsSync(binary) && files !== undefined
+    const ready = binary !== undefined && existsSync(binary) && files !== undefined
     if (ready) {
       this.binary = binary
       this.files = files
@@ -175,7 +177,9 @@ export class GpuProvider implements SpeechPreparation {
     if (wave.seconds > ceiling) {
       throw new Error(`speech-multi accepts at most ${ceiling}s; got ${wave.seconds.toFixed(1)}s`)
     }
-    const result = await this.run(binary, files, input, wave.seconds, signal)
+    const built = this.config.gpuBinary ?? await resolveRuntime(this.config, this.device.backend, 'server')
+    if (built === undefined) throw new Error(`speech-multi could not find a built runtime for ${this.spec.id}`)
+    const result = await this.run(built, files, input, wave.seconds, signal)
     const verdict = checkTranscript({
       text: result.text,
       audioSeconds: wave.seconds,
@@ -227,7 +231,7 @@ export class GpuProvider implements SpeechPreparation {
       if (signal.aborted) throw error
       this.ctx.logger.warn(`speech-multi ${this.spec.id} resident server unavailable, transcribing in batch: ${String(error)}`)
       return await transcribeWithLlama({
-        binary: batchBinary(this.config, this.device.backend),
+        binary: await resolveRuntime(this.config, this.device.backend, 'batch') ?? '',
         files,
         audio: input.audio,
         audioSeconds,
