@@ -1,5 +1,5 @@
 /** Backend llama.cpp is built against. */
-export type GpuBackend = 'hip' | 'cuda' | 'vulkan';
+export type GpuBackend = 'metal' | 'hip' | 'cuda' | 'vulkan';
 /** What the machine can offer. */
 export interface GpuDevice {
     /** Backend to build llama.cpp with. */
@@ -35,14 +35,35 @@ export declare function isIntegratedName(name: string): boolean;
  */
 export declare function pickDiscreteDevice(devices: readonly RawDevice[]): RawDevice | undefined;
 /**
- * Largest device memory the kernel reports for any card.
+ * Parse the memory string the macOS profiler prints, such as `4 GB` or `1536 MB`.
  *
- * `vulkaninfo --summary` names the devices and states their class but says nothing about memory, so
- * a Vulkan-only machine used to look like a card with zero bytes and was never offered. The kernel
- * exposes the size per card; taking the largest is safe because integrated devices are dropped by
- * the class the driver already reported.
- * @returns the size in bytes, or 0 when no card exposes one.
+ * The units are binary on this platform, and the difference matters: reading "4 GB" as four billion
+ * bytes would clear a 1.7B model that a four-gigabyte card cannot actually hold.
+ * @param value - raw value from the profiler.
+ * @returns bytes, or undefined when the field is absent or unparsable.
  */
+export declare function parseMacMemory(value: unknown): number | undefined;
+/**
+ * Share of the nominal figure a Metal model may actually use.
+ *
+ * The driver keeps headroom for the window server and for its own allocations, so a card advertised
+ * at four gigabytes cannot hold a three-gigabyte model. The ratio is a first-run estimate; the
+ * runtime prints its own working-set figure on start, which is where an exact number would come
+ * from.
+ */
+export declare const METAL_USABLE_RATIO = 0.7;
+/**
+ * GPUs as macOS reports them.
+ *
+ * Two shapes matter. An Intel Mac lists the integrated part beside the discrete PCIe card, and the
+ * two carry different keys: the integrated one uses `_spdisplays_vram` plus
+ * `spdisplays_vram_shared`, while the card uses `spdisplays_vram`. An Apple Silicon Mac lists one
+ * GPU whose memory is the system memory, and filtering that out as integrated would leave every M
+ * series machine without a GPU provider at all.
+ * @param unified - true on Apple Silicon, where memory is shared with the CPU by design.
+ * @returns per-device name, memory and class, or undefined when the profiler is unavailable.
+ */
+export declare function parseMacDevices(stdout: string, unified: boolean, systemMemoryBytes?: number): readonly RawDevice[] | undefined;
 export declare function kernelVramBytes(read?: (path: string) => string): number;
 /**
  * Probe the machine for a usable discrete GPU.
@@ -50,7 +71,11 @@ export declare function kernelVramBytes(read?: (path: string) => string): number
  * Preference order is HIP, then CUDA, then Vulkan: the first two build against the vendor's own
  * math libraries and are measurably faster than the portable path, while Vulkan is what remains
  * usable on an older card that has no vendor stack installed.
- * @param prefer - force one backend, for testing and for pinning a machine's choice.
+ * A configured backend is a preference, not a requirement: if it cannot be built on this machine the
+ * plugin falls back to whatever the probe finds rather than losing GPU support over a stale config
+ * line. Silence is deliberate — the alternative is a plugin that refuses to start because a setting
+ * describes a machine it is not running on.
+ * @param prefer - backend to try first, for testing and for pinning a machine's choice.
  * @returns the device, or undefined when no discrete GPU is available.
  */
 export declare function detectGpu(prefer?: GpuBackend | undefined): GpuDevice | undefined;

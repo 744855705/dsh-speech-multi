@@ -72,9 +72,9 @@ describe('trimShortTrailingMarks', () => {
     expect(trimShortTrailingMarks('可以？')).toBe('可以')
   })
 
-  it('keeps the mark from three characters up', () => {
+  it('keeps the mark from four characters up', () => {
     expect(trimShortTrailingMarks('编译变异。')).toBe('编译变异。')
-    expect(trimShortTrailingMarks('开始吧？')).toBe('开始吧？')
+    expect(trimShortTrailingMarks('一，二，三。')).toBe('一，二，三')
   })
 
   it('leaves a fragment with no mark alone', () => {
@@ -88,7 +88,7 @@ describe('trimShortTrailingMarks', () => {
   it('counts only the spoken characters', () => {
     expect(contentLength('编译变异。')).toBe(4)
     expect(contentLength('a b，c')).toBe(3)
-    // Five spoken characters, so the mark stays even though three marks sit between them.
+    // Five spoken characters, so the mark stays even though four marks sit between them.
     expect(trimShortTrailingMarks('一，二，三，四，五。')).toBe('一，二，三，四，五。')
   })
 })
@@ -118,11 +118,15 @@ describe('short utterance marks', () => {
     expect(trimShortTrailingMarks('行。')).toBe('行')
   })
 
-  it('keeps the mark from three characters up', () => {
+  it('keeps the mark from four characters up', () => {
     expect(trimShortTrailingMarks('Done!')).toBe('Done!')
     expect(trimShortTrailingMarks('Hello?')).toBe('Hello?')
-    expect(trimShortTrailingMarks('没问题？')).toBe('没问题？')
     expect(trimShortTrailingMarks('我这边在排查。')).toBe('我这边在排查。')
+  })
+
+  it('still drops it at three, which is the measured balance', () => {
+    expect(trimShortTrailingMarks('没问题？')).toBe('没问题')
+    expect(trimShortTrailingMarks('开始吧？')).toBe('开始吧')
   })
 
   it('leaves a fragment alone when it ends in a word', () => {

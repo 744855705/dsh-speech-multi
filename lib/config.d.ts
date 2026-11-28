@@ -99,7 +99,20 @@ export interface Config {
     gpuLocalRoot?: string | undefined;
     /** An already-built `llama-mtmd-cli`; setting it skips compiling the runtime. */
     gpuBinary?: string | undefined;
-    /** Forces one GPU backend instead of probing in preference order. */
+    /**
+     * Device memory to assume instead of the detected figure.
+     *
+     * The detection estimates how much of the nominal memory a model may use; on a small card that
+     * estimate decides whether a model is offered at all. This lets a machine be pinned exactly, and
+     * is the escape hatch when the estimate is wrong in either direction.
+     */
+    gpuVramOverrideBytes?: number | undefined;
+    /**
+     * Preferred GPU backend.
+     *
+     * Tried first when it can be built on this machine, and ignored otherwise: a configuration that
+     * names a backend the machine cannot build falls back to the probe rather than losing GPU support.
+     */
     gpuBackend?: GpuBackend | undefined;
 }
 /** Schema validated at plugin activation. */

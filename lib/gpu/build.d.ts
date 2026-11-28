@@ -58,6 +58,14 @@ export declare function buildDirectory(config: Config, backend: GpuBackend): str
  */
 export declare function isUsableBinary(path: string): Promise<boolean>;
 /**
+ * Whether this machine can compile Metal shaders.
+ *
+ * The compiler comes with Xcode rather than with the command line tools, so a machine can look
+ * ready — `xcrun` exists — and still be unable to build the backend.
+ * @returns true when `xcrun` can find the Metal front end.
+ */
+export declare function hasMetalCompiler(): boolean;
+/**
  * Subscribe to runtime availability.
  *
  * The runtime is shared, so the provider that happened to prepare first builds it for every model.

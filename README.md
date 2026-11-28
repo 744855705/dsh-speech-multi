@@ -27,6 +27,10 @@ preparation state and idle reclaimer.
 | `multi-gpu-qwen3-06b-bf16` | Qwen3-ASR 0.6B | BF16 |
 | `multi-gpu-qwen3-06b-q8` | Qwen3-ASR 0.6B | Q8_0 |
 
+On macOS the backend is Metal, which ships with the system. An Intel Mac offers only its discrete
+card, since the integrated part is excluded like everywhere else; an Apple Silicon Mac has one GPU
+whose memory is system memory, and it is offered with a conservative share of the total.
+
 The GPU providers are offered by what the card can hold, and the choice between them is yours:
 every combination that fits is listed rather than auto-selected. Integrated graphics are never
 used, even when their shared memory would appear large enough.
@@ -115,7 +119,8 @@ plugin in your own profile patch, remember to remove that line when you uninstal
 | `gpuEnabled` | `true` | Register the GPU providers when a discrete card is found |
 | `gpuLocalRoot` | — | Directory that already holds the GGUF files; checked before any download |
 | `gpuBinary` | — | An already-built `llama-mtmd-cli`; skips compiling the runtime |
-| `gpuBackend` | — | Forces `hip`, `cuda` or `vulkan` instead of probing in preference order |
+| `gpuBackend` | — | Preferred `metal`, `hip`, `cuda` or `vulkan`; ignored when this machine cannot build it |
+| `gpuVramOverrideBytes` | — | Device memory to assume instead of the detected figure |
 | `downloadSegments` | `8` | Parallel range requests for a large archive |
 
 `releaseBaseUrl` must be set to your own release before any download can succeed; the shipped
@@ -211,8 +216,9 @@ default.
 - Both neural detectors are trained on 16 kHz mono audio. A recording at another rate falls back
   to the energy detector rather than being resampled.
 - The VAD thresholds are fixed in configuration and are not tuned per microphone.
-- The GPU runtime is built with HIP, CUDA or Vulkan depending on what the machine has. Only the
-  HIP path has been exercised end to end.
+- The GPU runtime is built with Metal, HIP, CUDA or Vulkan depending on what the machine has. HIP
+  and Vulkan have been exercised end to end; Metal has only been verified against recorded profiler
+  output, not on a Mac.
 
 
 ## License

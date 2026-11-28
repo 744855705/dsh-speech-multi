@@ -7,10 +7,11 @@
  * dictations. Results go to stdout while every log line goes to stderr, which is what makes the
  * transcript readable without post-processing heuristics.
  */
+import { libraryEnvironment } from './env.ts'
 import { spawn } from 'node:child_process'
 import { mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { dirname, join } from 'node:path'
+import { join } from 'node:path'
 import { sanitize } from '../health.ts'
 import type { GpuFilePaths } from './files.ts'
 import { contextFor } from './spec.ts'
@@ -97,10 +98,7 @@ async function runProcess(binary: string, argv: readonly string[], signal: Abort
   return await new Promise<string>((resolve, reject) => {
     const child = spawn(binary, [...argv], {
       stdio: ['ignore', 'pipe', 'pipe'],
-      env: {
-        ...process.env,
-        LD_LIBRARY_PATH: [dirname(binary), process.env.LD_LIBRARY_PATH].filter(Boolean).join(':'),
-      },
+      env: { ...process.env, ...libraryEnvironment(binary) },
     })
     const out: Buffer[] = []
     let stderr = ''

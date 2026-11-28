@@ -45,7 +45,7 @@ export declare function sanitize(text: string): string;
  * Anything shorter ("好", "可以") is a word or two in answer to a prompt, and a sentence mark on the
  * end reads as a mistake.
  */
-export declare const PUNCTUATED_FROM_CHARS = 3;
+export declare const PUNCTUATED_FROM_CHARS = 4;
 /**
  * Count the characters a mark could belong to.
  * @param text - transcript.
@@ -55,9 +55,9 @@ export declare function contentLength(text: string): number;
 /**
  * Drop the trailing punctuation of a fragment.
  *
- * A one- or two-character answer ("好", "可以") is not a sentence, so a full stop or comma on the end
- * reads as a mistake rather than as punctuation. Three characters and up keep whatever mark the
- * model chose.
+ * A one- to three-character answer ("好", "可以", "没问题") is not a sentence, so a full stop or comma
+ * on the end reads as a mistake rather than as punctuation. Four characters and up keep whatever
+ * mark the model chose.
  * @param text - transcript, already sanitized.
  * @returns the transcript without a trailing mark when it is shorter than {@link PUNCTUATED_FROM_CHARS}.
  */

@@ -6,7 +6,7 @@
  * copied binary. The pinned source comes from the same release as the models, so a version bump is
  * one upload rather than a network fetch from a project nobody controls.
  */
-import { spawn } from 'node:child_process'
+import { execFileSync, spawn } from 'node:child_process'
 import { access, constants, mkdir, readdir, rm, stat } from 'node:fs/promises'
 import { join } from 'node:path'
 import type { Config } from '../config.ts'
@@ -45,6 +45,7 @@ export function sourceDirectory(config: Config): string {
 
 /** CMake flags per backend. */
 const BACKEND_FLAGS: Readonly<Record<GpuBackend, readonly string[]>> = {
+  metal: ['-DGGML_METAL=ON', '-DCMAKE_BUILD_RPATH_USE_ORIGIN=ON'],
   hip: ['-DGGML_HIP=ON'],
   cuda: ['-DGGML_CUDA=ON'],
   vulkan: ['-DGGML_VULKAN=ON'],
@@ -117,6 +118,23 @@ interface RunningBuild {
   readonly controller: AbortController
   /** Callers still interested; the build is abandoned when this reaches zero. */
   waiters: number
+}
+
+/**
+ * Whether this machine can compile Metal shaders.
+ *
+ * The compiler comes with Xcode rather than with the command line tools, so a machine can look
+ * ready — `xcrun` exists — and still be unable to build the backend.
+ * @returns true when `xcrun` can find the Metal front end.
+ */
+export function hasMetalCompiler(): boolean {
+  if (process.platform !== 'darwin') return false
+  try {
+    execFileSync('xcrun', ['-sdk', 'macosx', '-f', 'metal'], { encoding: 'utf8', timeout: 15_000, stdio: ['ignore', 'pipe', 'ignore'] })
+    return true
+  } catch {
+    return false
+  }
 }
 
 /** Builds already under way, keyed by data root and backend. */
@@ -263,6 +281,11 @@ async function buildOnce(input: BuildInput): Promise<string> {
 
   input.signal.throwIfAborted()
   input.onStep?.('compile')
+  if (input.backend === 'metal' && !hasMetalCompiler()) {
+    // Xcode's command line tools do not ship the Metal front end, so the build would fail deep inside
+    // ggml after a download and several minutes of compiling. Say what to install instead.
+    throw new Error('speech-multi needs the Metal shader compiler: install Xcode, then prepare again')
+  }
   const build = buildDirectory(input.config, input.backend)
   await run('cmake', [
     '-S', source,
@@ -291,7 +314,7 @@ async function buildOnce(input: BuildInput): Promise<string> {
  */
 export async function discardOtherVersions(config: Config): Promise<string[]> {
   const root = join(config.dataRoot, 'gpu')
-  const keep = new Set([`${SOURCE_PREFIX}${llamaVersion()}`, ...(['hip', 'cuda', 'vulkan'] as const).map((backend) => `build-${llamaVersion()}-${backend}`)])
+  const keep = new Set([`${SOURCE_PREFIX}${llamaVersion()}`, ...(['metal', 'hip', 'cuda', 'vulkan'] as const).map((backend) => `build-${llamaVersion()}-${backend}`)])
   const entries = await readdir(root, { withFileTypes: true }).catch(() => [])
   const removed: string[] = []
   for (const entry of entries) {

@@ -124,7 +124,20 @@ export interface Config {
   gpuLocalRoot?: string | undefined
   /** An already-built `llama-mtmd-cli`; setting it skips compiling the runtime. */
   gpuBinary?: string | undefined
-  /** Forces one GPU backend instead of probing in preference order. */
+  /**
+   * Device memory to assume instead of the detected figure.
+   *
+   * The detection estimates how much of the nominal memory a model may use; on a small card that
+   * estimate decides whether a model is offered at all. This lets a machine be pinned exactly, and
+   * is the escape hatch when the estimate is wrong in either direction.
+   */
+  gpuVramOverrideBytes?: number | undefined
+  /**
+   * Preferred GPU backend.
+   *
+   * Tried first when it can be built on this machine, and ignored otherwise: a configuration that
+   * names a backend the machine cannot build falls back to the probe rather than losing GPU support.
+   */
   gpuBackend?: GpuBackend | undefined
 }
 
@@ -166,7 +179,8 @@ export const Config: z<Partial<Config>, Config> = z.object({
   gpuEnabled: z.boolean().default(true),
   gpuLocalRoot: z.union([z.string().min(1), z.const(undefined)]),
   gpuBinary: z.union([z.string().min(1), z.const(undefined)]),
-  gpuBackend: z.union([z.const('hip'), z.const('cuda'), z.const('vulkan'), z.const(undefined)]),
+  gpuBackend: z.union([z.const('metal'), z.const('hip'), z.const('cuda'), z.const('vulkan'), z.const(undefined)]),
+  gpuVramOverrideBytes: z.union([z.natural(), z.const(undefined)]),
 })
 
 /**

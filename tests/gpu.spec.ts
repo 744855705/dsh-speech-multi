@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import { Config } from '../src/config.ts'
-import { detectGpu, isIntegratedName, kernelVramBytes, pickDiscreteDevice } from '../src/gpu/backend.ts'
+import { METAL_USABLE_RATIO, detectGpu, isIntegratedName, kernelVramBytes, parseMacDevices, parseMacMemory, pickDiscreteDevice } from '../src/gpu/backend.ts'
 import { builtBinary, discardOtherVersions, isUsableBinary, llamaVersion, notifyRuntimeAvailable, onRuntimeAvailable, sharedBuild, sourceDirectory } from '../src/gpu/build.ts'
 import { progressState } from '../src/gpu/provider.ts'
 import { audioPrompt } from '../src/gpu/server.ts'
@@ -663,5 +663,68 @@ describe('vulkan memory fallback', () => {
     expect(kernelVramBytes(() => {
       throw new Error('ENOENT')
     })).toBe(0)
+  })
+})
+
+describe('backend preference', () => {
+  it('falls back to the probe when the configured backend cannot be built here', () => {
+    // A machine with no CUDA toolkit still has to produce a GPU provider; the stale setting is
+    // ignored rather than costing GPU support entirely.
+    const automatic = detectGpu()
+    const forced = detectGpu('cuda')
+    if (automatic === undefined) {
+      expect(forced).toBeUndefined()
+      return
+    }
+    expect(forced?.backend).toBe(automatic.backend)
+  })
+
+  it('keeps a configured backend that this machine can actually build', () => {
+    const automatic = detectGpu()
+    if (automatic === undefined) return
+    expect(detectGpu(automatic.backend)?.backend).toBe(automatic.backend)
+  })
+})
+
+describe('macOS detection', () => {
+  const intelMac = JSON.stringify({
+    SPDisplaysDataType: [
+      { _spdisplays_vram: '1536 MB', spdisplays_vram_shared: '1536 MB', sppci_bus: 'spdisplays_builtin', sppci_model: 'Intel UHD Graphics 630' },
+      { spdisplays_vram: '4 GB', sppci_bus: 'spdisplays_pcie_device', sppci_model: 'AMD Radeon Pro 5500M' },
+    ],
+  })
+
+  it('reads the profiler memory string as binary units', () => {
+    expect(parseMacMemory('4 GB')).toBe(4 * 1024 ** 3)
+    expect(parseMacMemory('1536 MB')).toBe(1536 * 1024 ** 2)
+    expect(parseMacMemory('nonsense')).toBeUndefined()
+    expect(parseMacMemory(4)).toBeUndefined()
+  })
+
+  it('drops the integrated part on an Intel Mac and keeps the card', () => {
+    const devices = parseMacDevices(intelMac, false)
+    expect(devices).toHaveLength(2)
+    const chosen = pickDiscreteDevice(devices ?? [])
+    expect(chosen?.name).toBe('AMD Radeon Pro 5500M')
+    // Four gigabytes nominal, minus the headroom the driver keeps.
+    expect(chosen?.vramBytes).toBe(Math.floor(4 * 1024 ** 3 * METAL_USABLE_RATIO))
+  })
+
+  it('offers only the smaller models on a four gigabyte card', () => {
+    const chosen = pickDiscreteDevice(parseMacDevices(intelMac, false) ?? [])
+    const offered = runnableGpuModels(chosen?.vramBytes ?? 0).map((spec) => spec.id)
+    // A nominal four gigabytes would wrongly admit the 1.7B Q8, which needs 3.12 GB of the card.
+    expect(offered).toEqual(['multi-gpu-qwen3-06b-bf16', 'multi-gpu-qwen3-06b-q8'])
+  })
+
+  it('keeps the GPU on Apple Silicon, where sharing memory is the design', () => {
+    const silicon = JSON.stringify({
+      SPDisplaysDataType: [{ sppci_model: 'Apple M3 Pro', spdisplays_vram_shared: '18 GB', sppci_bus: 'spdisplays_builtin' }],
+    })
+    const devices = parseMacDevices(silicon, true, 18 * 1024 ** 3)
+    expect(devices?.[0]?.integrated).toBe(false)
+    const chosen = pickDiscreteDevice(devices ?? [])
+    expect(chosen?.name).toBe('Apple M3 Pro')
+    expect(chosen?.vramBytes).toBeGreaterThan(0)
   })
 })

@@ -8,9 +8,9 @@
  *
  * One process serves exactly one model, so changing models restarts it rather than reloading.
  */
+import { libraryEnvironment } from './env.ts'
 import { spawn, type ChildProcess } from 'node:child_process'
 import { createServer } from 'node:net'
-import { dirname } from 'node:path'
 import type { GpuFilePaths } from './files.ts'
 import { CONTEXT_LONG } from './spec.ts'
 
@@ -157,10 +157,7 @@ export class LlamaServer {
       '--no-webui',
     ], {
       stdio: ['ignore', 'pipe', 'pipe'],
-      env: {
-        ...process.env,
-        LD_LIBRARY_PATH: [dirname(this.options.binary), process.env.LD_LIBRARY_PATH].filter(Boolean).join(':'),
-      },
+      env: { ...process.env, ...libraryEnvironment(this.options.binary) },
     })
     this.child = child
     const exited = new Promise<void>((resolve) => {
