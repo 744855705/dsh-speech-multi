@@ -39,6 +39,26 @@ export interface ServerOptions {
   readonly threads: number
   /** Receives diagnostic lines; the caller decides where they go. */
   readonly onLog?: ((line: string) => void) | undefined
+  /** Terms to bias towards; already trimmed to the prompt limit by the caller. */
+  readonly hotwords?: readonly string[] | undefined
+}
+
+/**
+ * Build the prompt that carries a recording.
+ *
+ * The transcription endpoint builds its prompt internally and has nowhere to put a system message,
+ * which is why hotwords were silently ignored on this path. The completion endpoint takes the whole
+ * prompt, so the terms go where the model was trained to read them.
+ * @param marker - the server's media marker, read from its properties.
+ * @param hotwords - terms to bias towards.
+ * @returns the prompt string, ending where the answer begins.
+ */
+export function audioPrompt(marker: string, hotwords: readonly string[]): string {
+  const terms = hotwords.filter((term) => term.trim().length > 0)
+  const system = terms.length === 0
+    ? ''
+    : `<|im_start|>system\n音频中可能出现以下词语：${terms.join('、')}\n<|im_end|>`
+  return `${system}<|im_start|>user\n${marker}<|im_end|><|im_start|>assistant\n`
 }
 
 /**
@@ -95,6 +115,8 @@ async function serverReady(port: number, deadline: number): Promise<boolean> {
 export class LlamaServer {
   private child: ChildProcess | undefined
   private portNumber: number | undefined
+  /** Marker the server substitutes with the audio; its value is random per process. */
+  private marker: string | undefined
   private tail = ''
 
   constructor(private readonly options: ServerOptions) {}
@@ -162,6 +184,13 @@ export class LlamaServer {
       throw new Error(`speech-multi llama-server did not become ready: ${reason.slice(-400)}`)
     }
     this.portNumber = port
+    const props = await fetch(`http://127.0.0.1:${port}/props`).then(async (response) => await response.json()).catch(() => undefined)
+    const marker = (props as { media_marker?: unknown } | undefined)?.media_marker
+    if (typeof marker !== 'string' || marker.length === 0) {
+      await this.stop()
+      throw new Error('speech-multi llama-server did not report a media marker')
+    }
+    this.marker = marker
     return port
   }
 
@@ -174,24 +203,23 @@ export class LlamaServer {
    */
   async transcribe(audio: Uint8Array, signal: AbortSignal): Promise<string> {
     const port = this.portNumber
-    if (port === undefined || !this.running) throw new Error('speech-multi llama-server is not running')
-    const boundary = `----dsh${Date.now().toString(16)}`
-    const body = Buffer.concat([
-      Buffer.from(`--${boundary}\r\nContent-Disposition: form-data; name="file"; filename="recording.wav"\r\nContent-Type: audio/wav\r\n\r\n`),
-      Buffer.from(audio),
-      Buffer.from(`\r\n--${boundary}--\r\n`),
-    ])
-    const response = await fetch(`http://127.0.0.1:${port}/v1/audio/transcriptions`, {
+    const marker = this.marker
+    if (port === undefined || marker === undefined || !this.running) throw new Error('speech-multi llama-server is not running')
+    const response = await fetch(`http://127.0.0.1:${port}/completion`, {
       method: 'POST',
-      headers: { 'content-type': `multipart/form-data; boundary=${boundary}` },
-      body: new Uint8Array(body),
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        prompt: { prompt_string: audioPrompt(marker, this.options.hotwords ?? []), multimodal_data: [Buffer.from(audio).toString('base64')] },
+        temperature: 0,
+        n_predict: 2048,
+      }),
       signal,
     })
     const payload: unknown = await response.json().catch(() => undefined)
     if (!response.ok) {
       throw new Error(`speech-multi llama-server answered ${response.status}: ${JSON.stringify(payload).slice(0, 200)}`)
     }
-    const text = (payload as { text?: unknown } | undefined)?.text
+    const text = (payload as { content?: unknown } | undefined)?.content
     return typeof text === 'string' ? text : ''
   }
 
@@ -205,6 +233,7 @@ export class LlamaServer {
     const child = this.child
     this.child = undefined
     this.portNumber = undefined
+    this.marker = undefined
     if (child === undefined || child.exitCode !== null || child.signalCode !== null) return
     const exited = new Promise<void>((resolve) => {
       child.once('exit', () => {

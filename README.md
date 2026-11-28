@@ -182,9 +182,19 @@ polarity: FSMN reports a silence score, FireRedVAD a speech score.
 A built-in list of developer and AI vocabulary lives in `src/hotwords.ts`; `hotwords` in the
 configuration appends your own terms and `hotwordsEnabled` switches the whole list off.
 
-Only the families that read it as a prompt receive it, which is why `hotwordsModels` defaults to
-`['funasr']`. X-ASR can only bias under `modified_beam_search`, and forcing that mode on dictation
-measured worse than the greedy decoder it uses without the list, so it stays out by default.
+A configuration may hold up to **400** terms. The GPU providers receive all of them, measured
+harmless up to six hundred real terms. The CPU prompt carries the first hundred terms instead, because
+Fun-ASR-Nano is exported with a fixed 1024-token budget shared with the audio: a longer prompt makes
+it truncate the audio away and return an empty transcript rather than an error.
+
+What matters is relevance rather than count: a list of terms nobody says costs nothing, but a list
+of meaningless strings rewrites the transcript.
+
+The GPU providers receive the terms as a system message, the place the model was trained to read
+them. Only the families that read the list as a prompt receive it, which is why `hotwordsModels`
+defaults to `['funasr']`. X-ASR can only bias under `modified_beam_search`, and forcing that mode on
+dictation measured worse than the greedy decoder it uses without the list, so it stays out by
+default.
 
 ## Known gaps in this build
 
@@ -193,7 +203,7 @@ measured worse than the greedy decoder it uses without the list, so it stays out
 - The VAD thresholds are fixed in configuration and are not tuned per microphone.
 - The GPU runtime is built with HIP, CUDA or Vulkan depending on what the machine has. Only the
   HIP path has been exercised end to end.
-- A GPU model answers in one pass and does not consult the hotword list yet.
+
 
 ## License
 

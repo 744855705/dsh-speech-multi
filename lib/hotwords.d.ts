@@ -10,6 +10,24 @@
  * Everything here is developer and AI vocabulary; a caller appends their own through
  * `hotwordsEnabled` plus `hotwords` in the plugin configuration.
  */
+/**
+ * Terms a CPU prompt may carry.
+ *
+ * Fun-ASR-Nano is exported with a fixed 1024-token budget shared with the audio placeholders, and it
+ * degrades silently rather than refusing: once the prompt outgrows the budget the placeholders are
+ * truncated away and the transcript comes back empty. A hundred terms occupy roughly five hundred
+ * characters, leaving the other half of the budget for audio.
+ */
+export declare const HOTWORD_CPU_PROMPT_TERMS = 100;
+/**
+ * Most terms a configuration may hold.
+ *
+ * Measured on the pinned models: a real-term list of six hundred changed nothing, while a list of
+ * nonsensical terms at two hundred and fifty destroyed the transcript, so the count is not what
+ * costs quality. Four hundred leaves roughly four thousand tokens of the context free for the
+ * transcript itself.
+ */
+export declare const HOTWORD_CONFIG_LIMIT = 400;
 /** Terms worth biasing, grouped the way a person would look for them. */
 export declare const BUILTIN_HOTWORDS: readonly string[];
 /**
@@ -29,7 +47,7 @@ export declare function mergeHotwords(extra?: readonly string[]): string[];
  * @param terms - merged hotwords.
  * @returns the prompt fragment, empty when there is nothing to add.
  */
-export declare function promptFor(terms: readonly string[]): string;
+export declare function promptFor(terms: readonly string[], limit?: number): string;
 /**
  * Build the biasing phrase list X-ASR reads.
  *

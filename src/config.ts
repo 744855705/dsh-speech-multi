@@ -4,6 +4,7 @@ import { isAbsolute, join, resolve } from 'node:path'
 import z from '@deepseek-ai/schemastery'
 import { modelIds, type ModelId } from './catalog.ts'
 import { MAX_TIMER_DELAY_MS } from './deadline.ts'
+import { HOTWORD_CONFIG_LIMIT } from './hotwords.ts'
 import type { GpuBackend } from './gpu/backend.ts'
 
 /** Release that serves the archives listed in `runtime/assets.json`. */
@@ -138,7 +139,7 @@ export const Config: z<Partial<Config>, Config> = z.object({
   deviceTier: z.union([z.const('auto'), z.const('light'), z.const('standard'), z.const('large')]).default('auto'),
   threads: z.natural().min(1).default(8),
   /** Extra hotwords appended to the built-in developer vocabulary. */
-  hotwords: z.array(z.string().min(1)).default([]),
+  hotwords: z.array(z.string().min(1)).max(HOTWORD_CONFIG_LIMIT).default([]),
   /** Turns the whole hotword list off, keeping the configuration intact. */
   hotwordsEnabled: z.boolean().default(true),
   /**

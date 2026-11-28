@@ -9,12 +9,27 @@ export interface ServerOptions {
     readonly threads: number;
     /** Receives diagnostic lines; the caller decides where they go. */
     readonly onLog?: ((line: string) => void) | undefined;
+    /** Terms to bias towards; already trimmed to the prompt limit by the caller. */
+    readonly hotwords?: readonly string[] | undefined;
 }
+/**
+ * Build the prompt that carries a recording.
+ *
+ * The transcription endpoint builds its prompt internally and has nowhere to put a system message,
+ * which is why hotwords were silently ignored on this path. The completion endpoint takes the whole
+ * prompt, so the terms go where the model was trained to read them.
+ * @param marker - the server's media marker, read from its properties.
+ * @param hotwords - terms to bias towards.
+ * @returns the prompt string, ending where the answer begins.
+ */
+export declare function audioPrompt(marker: string, hotwords: readonly string[]): string;
 /** One resident model server. */
 export declare class LlamaServer {
     private readonly options;
     private child;
     private portNumber;
+    /** Marker the server substitutes with the audio; its value is random per process. */
+    private marker;
     private tail;
     constructor(options: ServerOptions);
     /** @returns the port it listens on, when running. */

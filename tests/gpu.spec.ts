@@ -6,6 +6,8 @@ import { Config } from '../src/config.ts'
 import { detectGpu, isIntegratedName, pickDiscreteDevice } from '../src/gpu/backend.ts'
 import { builtBinary, discardOtherVersions, isUsableBinary, llamaVersion, notifyRuntimeAvailable, onRuntimeAvailable, sharedBuild, sourceDirectory } from '../src/gpu/build.ts'
 import { progressState } from '../src/gpu/provider.ts'
+import { audioPrompt } from '../src/gpu/server.ts'
+import { BUILTIN_HOTWORDS, HOTWORD_CONFIG_LIMIT, mergeHotwords } from '../src/hotwords.ts'
 import { acquireGpu, activeGpu, noteCpuUse } from '../src/gpu/registry.ts'
 import { gpuModelRoot, installedGpuFiles, resolveGpuFiles } from '../src/gpu/files.ts'
 import { parseTranscript } from '../src/gpu/run.ts'
@@ -488,5 +490,50 @@ describe('runtime availability', () => {
     notifyRuntimeAvailable()
     // Unsubscribed listeners stop hearing about it, so a disposed plugin cannot be woken.
     expect(calls).toBe(2)
+  })
+})
+
+describe('audio prompt', () => {
+  it('puts the terms in a system message before the audio marker', () => {
+    const prompt = audioPrompt('<marker>', ['Kubernetes', '索引'])
+    expect(prompt.startsWith('<|im_start|>system\n')).toBe(true)
+    expect(prompt).toContain('音频中可能出现以下词语：Kubernetes、索引')
+    expect(prompt).toContain('<marker>')
+    expect(prompt.endsWith('<|im_start|>assistant\n')).toBe(true)
+    // The system block must close before the user turn opens.
+    expect(prompt.indexOf('<|im_end|>')).toBeLessThan(prompt.indexOf('<marker>'))
+  })
+
+  it('omits the system message entirely when there are no terms', () => {
+    const prompt = audioPrompt('<marker>', [])
+    expect(prompt.startsWith('<|im_start|>user\n')).toBe(true)
+    expect(prompt).not.toContain('system')
+  })
+
+  it('skips blank entries so a stray comma cannot create an empty hint', () => {
+    const prompt = audioPrompt('<marker>', ['  ', 'Kafka', ''])
+    expect(prompt).toContain('Kafka')
+    expect(prompt).not.toContain('、\n')
+  })
+})
+
+describe('hotword limits', () => {
+  it('sends every configured term, because a real list is worth using in full', () => {
+    const terms = Array.from({ length: 150 }, (_, index) => `词${index}`)
+    const merged = mergeHotwords(terms)
+    // The built-in vocabulary comes first, then every caller term.
+    expect(merged).toHaveLength(BUILTIN_HOTWORDS.length + terms.length)
+    // Order is preserved: the user's own terms follow the built-in vocabulary.
+    expect(merged.at(-1)).toBe('词149')
+  })
+
+  it('accepts up to four hundred terms in configuration', () => {
+    const terms = Array.from({ length: HOTWORD_CONFIG_LIMIT }, (_, index) => `词${index}`)
+    expect(Config({ hotwords: terms }).hotwords).toHaveLength(HOTWORD_CONFIG_LIMIT)
+  })
+
+  it('rejects more than four hundred in configuration', () => {
+    const terms = Array.from({ length: HOTWORD_CONFIG_LIMIT + 1 }, (_, index) => `词${index}`)
+    expect(() => Config({ hotwords: terms })).toThrow()
   })
 })

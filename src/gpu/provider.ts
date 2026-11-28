@@ -17,7 +17,8 @@ import type {
 } from '@deepseek-ai/dsh-experimental-speech-to-text/types'
 import type { Config } from '../config.ts'
 import { decodeWave } from '../runtime/wav.ts'
-import { checkTranscript, trimShortTrailingMarks } from '../health.ts'
+import { checkTranscript, sanitize, trimShortTrailingMarks } from '../health.ts'
+import { mergeHotwords } from '../hotwords.ts'
 import { existsSync } from 'node:fs'
 import { LLAMA_SOURCE_ARCHIVE, batchBinary, builtBinary, ensureLlamaBinary } from './build.ts'
 import type { GpuDevice } from './backend.ts'
@@ -208,11 +209,14 @@ export class GpuProvider implements SpeechPreparation {
         binary,
         files,
         threads: this.config.threads,
+        hotwords: this.config.hotwordsEnabled ? mergeHotwords(this.config.hotwords) : [],
         onLog: (line) => this.ctx.logger.debug?.(`speech-multi ${this.spec.id}: ${line}`),
       }), this.config.idleTimeoutMs)
       if (!server.running) await server.start(signal)
       touchGpu(this.config.dataRoot, this.config.idleTimeoutMs)
-      const text = await server.transcribe(input.audio, signal)
+      // The completion endpoint returns the model's own framing, including the language tag, so the
+      // transcript is cleaned here exactly as the batch path cleans its stdout.
+      const text = sanitize(await server.transcribe(input.audio, signal))
       return { text, inferenceSeconds: (Date.now() - started) / 1000 }
     } catch (error) {
       if (signal.aborted) throw error
