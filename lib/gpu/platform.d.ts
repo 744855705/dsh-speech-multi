@@ -25,8 +25,15 @@ export interface PlatformProfile {
     readonly id: 'linux' | 'darwin' | 'win32';
     /** Suffix an executable carries here. */
     readonly executableSuffix: string;
-    /** Smallest file that can plausibly be a finished runtime. */
-    readonly minimumBinaryBytes: number;
+    /**
+     * Whether a file is a runnable image for this platform.
+     *
+     * Judged by the format, not the size: llama.cpp's launcher on Windows is a thin executable of a
+     * few kilobytes and the engine lives in a DLL beside it, so a size floor rejects a perfectly good
+     * build. A truncated or half-written file fails the format check instead.
+     * @param path - candidate file.
+     */
+    isRunnableImage(path: string): Promise<boolean>;
     /** Directory holding the ROCm tools, when this platform has them. */
     rocmBin(): string | undefined;
     /** Directory holding the CUDA tools, when this platform has them. */
@@ -239,6 +246,15 @@ export declare function parseVulkanHeaps(stdout: string): number | undefined;
  * @returns bytes, or zero when the report cannot be read.
  */
 export declare function vulkanHeapBytes(): number;
+/**
+ * Whether a file is a Windows executable or DLL.
+ *
+ * The launcher this plugin runs is a few kilobytes because the engine sits in a DLL beside it, so
+ * the check is the format: `MZ` at the start, and the PE signature where that header points.
+ * @param path - candidate file.
+ * @returns true when the file is a valid portable executable.
+ */
+export declare function hasPortableExecutable(path: string): Promise<boolean>;
 /**
  * Compare two version-like directory names numerically.
  * @param left - first name.

@@ -13,7 +13,7 @@ import { acquireGpu, activeGpu, keepAliveRunning, noteCpuUse, releaseAll, reserv
 import { cleanupOrphans, ledgerPath, looksLikeOurServer, readLedger, writeLedger } from '../src/gpu/ledger.ts'
 import { failurePath, recordFailure } from '../src/gpu/failures.ts'
 import { defaultBuildJobs, defaultKeepAliveSeconds } from '../src/config.ts'
-import { compareVersions, conventionalFor, currentPlatform, executableNames, locateTool, parseVulkanHeaps, rocmBin, which, windowsBuildEnvironment } from '../src/gpu/platform.ts'
+import { compareVersions, conventionalFor, currentPlatform, executableNames, hasPortableExecutable, locateTool, parseVulkanHeaps, rocmBin, which, windowsBuildEnvironment } from '../src/gpu/platform.ts'
 import { delimiter } from 'node:path'
 import { deflateRawSync } from 'node:zlib'
 import { extractZip } from '../src/runtime/zip.ts'
@@ -1028,7 +1028,8 @@ describe('runtime layout', () => {
     const nested = join(root, 'gpu', `build-${llamaVersion()}-hip`, 'bin', 'Release')
     await mkdir(nested, { recursive: true })
     const binary = join(nested, `llama-server${currentPlatform().executableSuffix}`)
-    await writeFile(binary, 'binary', { mode: 0o755 })
+    // A minimal ELF header: the check is the format now, not the size.
+    await writeFile(binary, Buffer.from([0x7f, 0x45, 0x4c, 0x46, 0x02, 0x01, 0x01, 0x00]), { mode: 0o755 })
 
     expect(findRuntimeSync(config, 'hip', 'server')).toBe(binary)
     expect(await resolveRuntime(config, 'hip', 'server')).toBe(binary)
@@ -1308,5 +1309,76 @@ describe('vendor compiler discovery', () => {
   it('reports no architecture when nvidia-smi is absent', () => {
     // No NVIDIA card here, so this exercises the absent path rather than a guessed value.
     expect(cudaArchitecture()).toBeUndefined()
+  })
+})
+
+describe('runnable image check', () => {
+  const created: string[] = []
+
+  afterEach(async () => {
+    for (const directory of created.splice(0)) await rm(directory, { recursive: true, force: true })
+  })
+
+  /** Build a minimal portable executable: MZ header, e_lfanew, PE signature. */
+  function portableExecutable(): Buffer {
+    const buffer = Buffer.alloc(0x48)
+    buffer[0] = 0x4d
+    buffer[1] = 0x5a
+    buffer.writeUInt32LE(0x40, 0x3c)
+    buffer[0x40] = 0x50
+    buffer[0x41] = 0x45
+    buffer[0x42] = 0x00
+    buffer[0x43] = 0x00
+    return buffer
+  }
+
+  it('accepts a thin launcher, which is what llama.cpp ships on Windows', async () => {
+    // Ten kilobytes with the engine in a DLL beside it: a size floor used to reject this.
+    const root = await mkdtemp(join(tmpdir(), 'image-'))
+    created.push(root)
+    const path = join(root, 'llama-server.exe')
+    await writeFile(path, portableExecutable())
+    expect(await hasPortableExecutable(path)).toBe(true)
+    expect(await currentPlatform('win32').isRunnableImage(path)).toBe(true)
+  })
+
+  it('rejects a file that only starts like an executable', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'image-'))
+    created.push(root)
+    const path = join(root, 'truncated.exe')
+    const buffer = Buffer.alloc(0x48)
+    buffer[0] = 0x4d
+    buffer[1] = 0x5a
+    // No PE signature where the header points: a half-written link.
+    await writeFile(path, buffer)
+    expect(await hasPortableExecutable(path)).toBe(false)
+    expect(await currentPlatform('win32').isRunnableImage(path)).toBe(false)
+  })
+
+  it('rejects an empty file and plain text', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'image-'))
+    created.push(root)
+    const empty = join(root, 'empty')
+    const text = join(root, 'text')
+    await writeFile(empty, '')
+    await writeFile(text, 'not a binary at all')
+    expect(await currentPlatform('linux').isRunnableImage(empty)).toBe(false)
+    expect(await currentPlatform('linux').isRunnableImage(text)).toBe(false)
+  })
+
+  it('accepts the formats each platform actually produces', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'image-'))
+    created.push(root)
+    const elf = join(root, 'elf')
+    const macho = join(root, 'macho')
+    const script = join(root, 'script')
+    await writeFile(elf, Buffer.from([0x7f, 0x45, 0x4c, 0x46, 0x02]))
+    await writeFile(macho, Buffer.from([0xcf, 0xfa, 0xed, 0xfe, 0x07]))
+    await writeFile(script, '#!/bin/sh\nexit 0\n')
+    expect(await currentPlatform('linux').isRunnableImage(elf)).toBe(true)
+    expect(await currentPlatform('darwin').isRunnableImage(macho)).toBe(true)
+    expect(await currentPlatform('linux').isRunnableImage(script)).toBe(true)
+    // An ELF image is not runnable on macOS, and the check says so per platform.
+    expect(await currentPlatform('darwin').isRunnableImage(elf)).toBe(false)
   })
 })

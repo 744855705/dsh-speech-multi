@@ -36,6 +36,11 @@ model is still released on schedule.
 Both archives are unpacked in-process — the model archives as `tar.zst` and the runtime source as
 `zip` — so installing needs no `unzip` or `tar` on the machine, which is what Windows lacks.
 
+A finished runtime is accepted by its format rather than its size: llama.cpp's Windows launcher is a
+few kilobytes because the engine lives in a DLL beside it, and a size floor rejected a build that ran
+perfectly well. Each platform checks the image it actually produces — a portable executable, ELF, or
+Mach-O — so a truncated file is still refused.
+
 A build's executables are looked for in every layout the generator may have chosen: beside `bin`,
 inside a `Release` subdirectory, or under `Release/bin`. The first layout that exists is remembered,
 because which one it is depends on the generator rather than on the operating system.

@@ -9,6 +9,7 @@
  */
 import { execFileSync } from 'node:child_process'
 import { existsSync, readdirSync, readFileSync } from 'node:fs'
+import { open } from 'node:fs/promises'
 import { delimiter, dirname, join } from 'node:path'
 import { kernelVramBytes, type GpuBackend } from './backend.ts'
 
@@ -40,8 +41,15 @@ export interface PlatformProfile {
   readonly id: 'linux' | 'darwin' | 'win32'
   /** Suffix an executable carries here. */
   readonly executableSuffix: string
-  /** Smallest file that can plausibly be a finished runtime. */
-  readonly minimumBinaryBytes: number
+  /**
+   * Whether a file is a runnable image for this platform.
+   *
+   * Judged by the format, not the size: llama.cpp's launcher on Windows is a thin executable of a
+   * few kilobytes and the engine lives in a DLL beside it, so a size floor rejects a perfectly good
+   * build. A truncated or half-written file fails the format check instead.
+   * @param path - candidate file.
+   */
+  isRunnableImage(path: string): Promise<boolean>
   /** Directory holding the ROCm tools, when this platform has them. */
   rocmBin(): string | undefined
   /** Directory holding the CUDA tools, when this platform has them. */
@@ -515,6 +523,73 @@ export function vulkanHeapBytes(): number {
   return stdout === undefined ? 0 : parseVulkanHeaps(stdout) ?? 0
 }
 
+/** Magic bytes that start an ELF image. */
+const ELF_MAGIC: readonly (readonly number[])[] = [[0x7f, 0x45, 0x4c, 0x46]]
+
+/** Magic bytes that start a Mach-O image, in its 64- and 32-bit, big- and little-endian forms. */
+const MACHO_MAGICS: readonly (readonly number[])[] = [
+  [0xfe, 0xed, 0xfa, 0xce],
+  [0xce, 0xfa, 0xed, 0xfe],
+  [0xfe, 0xed, 0xfa, 0xcf],
+  [0xcf, 0xfa, 0xed, 0xfe],
+  [0xca, 0xfe, 0xba, 0xbe],
+]
+
+/**
+ * Read the first bytes of a file.
+ * @param path - file to read.
+ * @param length - how many bytes.
+ * @returns the bytes, or undefined when the file cannot be read.
+ */
+async function head(path: string, length: number): Promise<Buffer | undefined> {
+  try {
+    const handle = await open(path, 'r')
+    try {
+      const buffer = Buffer.alloc(length)
+      const { bytesRead } = await handle.read(buffer, 0, length, 0)
+      return buffer.subarray(0, bytesRead)
+    } finally {
+      await handle.close()
+    }
+  } catch {
+    return undefined
+  }
+}
+
+/**
+ * Whether a file starts with one of the accepted magics, or is a script.
+ * @param path - candidate file.
+ * @param magics - accepted signatures.
+ * @param scriptPrefix - leading bytes that mark an interpreter script.
+ * @returns true when the file looks runnable.
+ */
+async function hasImage(path: string, magics: readonly (readonly number[])[], scriptPrefix: string): Promise<boolean> {
+  const bytes = await head(path, Math.max(4, scriptPrefix.length))
+  if (bytes === undefined || bytes.length === 0) return false
+  if (bytes.toString('utf8', 0, Math.min(bytes.length, scriptPrefix.length)) === scriptPrefix) return true
+  return magics.some((magic) => magic.every((byte, index) => bytes[index] === byte))
+}
+
+/**
+ * Whether a file is a Windows executable or DLL.
+ *
+ * The launcher this plugin runs is a few kilobytes because the engine sits in a DLL beside it, so
+ * the check is the format: `MZ` at the start, and the PE signature where that header points.
+ * @param path - candidate file.
+ * @returns true when the file is a valid portable executable.
+ */
+export async function hasPortableExecutable(path: string): Promise<boolean> {
+  const header = await head(path, 64)
+  if (header === undefined || header.length < 64) return false
+  if (header[0] !== 0x4d || header[1] !== 0x5a) return false
+  const offset = header.readUInt32LE(0x3c)
+  if (offset < 0x40 || offset > 0x1000_0000) return false
+  const signature = await head(path, offset + 4)
+  if (signature === undefined || signature.length < offset + 4) return false
+  return signature[offset] === 0x50 && signature[offset + 1] === 0x45
+    && signature[offset + 2] === 0x00 && signature[offset + 3] === 0x00
+}
+
 /**
  * Compare two version-like directory names numerically.
  * @param left - first name.
@@ -546,7 +621,7 @@ const LINUX: PlatformProfile = {
   id: 'linux',
   vulkanMemory: () => kernelVramBytes() || vulkanHeapBytes(),
   executableSuffix: '',
-  minimumBinaryBytes: 1,
+  isRunnableImage: async (path) => await hasImage(path, ELF_MAGIC, '#!'),
   generatorArguments: () => [],
   buildEnvironment: () => undefined,
   rocmBin: () => rocmBin(process.env, 'linux'),
@@ -575,7 +650,7 @@ const DARWIN: PlatformProfile = {
   id: 'darwin',
   vulkanMemory: () => vulkanHeapBytes(),
   executableSuffix: '',
-  minimumBinaryBytes: 1,
+  isRunnableImage: async (path) => await hasImage(path, MACHO_MAGICS, '#!'),
   generatorArguments: () => [],
   buildEnvironment: () => undefined,
   rocmBin: () => undefined,
@@ -594,6 +669,7 @@ const WINDOWS: PlatformProfile = {
   id: 'win32',
   vulkanMemory: () => vulkanHeapBytes(),
   executableSuffix: '.exe',
+  isRunnableImage: async (path) => await hasPortableExecutable(path),
   // Ninja first because it is a single command, then the makefile generator that ships with MSVC.
   generatorArguments: (buildEnvironment) => {
     // Searched against the build environment, because that is where nmake appears.
@@ -606,7 +682,6 @@ const WINDOWS: PlatformProfile = {
   buildEnvironment: () => windowsBuildEnvironment(),
   // Windows treats any existing file as executable, so a truncated link would pass the permission
   // check; a real runtime is megabytes.
-  minimumBinaryBytes: 1024 * 1024,
   rocmBin: () => rocmBin(process.env, 'win32'),
   cudaBin: () => cudaBin(process.env, 'win32'),
   vulkanTools: () => vulkanTools(process.env, 'win32'),

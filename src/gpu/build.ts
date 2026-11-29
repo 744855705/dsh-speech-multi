@@ -199,7 +199,10 @@ export async function isUsableBinary(path: string): Promise<boolean> {
     // hand that file to the runtime and fail on every transcription instead of rebuilding once.
     await access(path, constants.X_OK)
     const stats = await stat(path)
-    return stats.isFile() && stats.size >= currentPlatform().minimumBinaryBytes
+    if (!stats.isFile() || stats.size === 0) return false
+    // The format decides, not the size: a Windows launcher is a few kilobytes with the engine in a
+    // DLL beside it, so a size floor rejects a build that runs perfectly well.
+    return await currentPlatform().isRunnableImage(path)
   } catch {
     return false
   }
