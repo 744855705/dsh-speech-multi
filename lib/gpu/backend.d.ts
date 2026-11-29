@@ -10,14 +10,16 @@ export interface GpuDevice {
     /** Driver-provided device name, for the log line only. */
     readonly name: string;
 }
+/** What kind of device a probe found. */
+export type DeviceKind = 'discrete' | 'integrated' | 'software';
 /** One device as a driver reported it, before any filtering. */
 export interface RawDevice {
     /** Driver-provided name. */
     readonly name: string;
     /** Total memory in bytes. */
     readonly vramBytes: number;
-    /** Set when the driver itself says the device is integrated. */
-    readonly integrated?: boolean | undefined;
+    /** Class the driver reported; absent when the probe cannot tell, and then the name decides. */
+    readonly kind?: DeviceKind | undefined;
 }
 /**
  * Whether a device name belongs to an integrated GPU.
@@ -48,6 +50,21 @@ export type DeviceClass = 'auto' | 'discrete' | 'integrated';
  */
 export declare function isIntegratedDevice(device: RawDevice): boolean;
 /**
+ * Class of a device, falling back to what its name implies.
+ *
+ * The driver is authoritative when it says something: a software rasterizer reports CPU and a phone
+ * GPU reports integrated, neither of which a name would reveal.
+ * @param device - device as a probe reported it.
+ * @returns its class.
+ */
+export declare function deviceKind(device: RawDevice): DeviceKind;
+/**
+ * Class implied by a name, for the probes that report no class of their own.
+ * @param name - device name as reported.
+ * @returns integrated when the name reads like a shared-memory part, discrete otherwise.
+ */
+export declare function kindFromName(name: string): DeviceKind;
+/**
  * Choose one device out of what the probes found.
  *
  * `auto` prefers the discrete card and falls back to the integrated one, which is what a phone or a
@@ -57,7 +74,7 @@ export declare function isIntegratedDevice(device: RawDevice): boolean;
  * @param preference - which class to accept.
  * @returns the largest device of the accepted class, or undefined.
  */
-export declare function pickDevice(devices: readonly RawDevice[], preference: DeviceClass): RawDevice | undefined;
+export declare function pickDevice(devices: readonly RawDevice[], preference: DeviceClass, systemMemoryBytes?: number): RawDevice | undefined;
 /**
  * Memory a device may use, when it shares system memory and reports none of its own.
  *

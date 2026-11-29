@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import { Config } from '../src/config.ts'
-import { METAL_USABLE_RATIO, cudaArchitecture, detectGpu, isIntegratedDevice, isIntegratedName, kernelVramBytes, parseHipInfo, parseMacDevices, parseMacMemory, pickDevice, pickDiscreteDevice, usableDeviceMemory } from '../src/gpu/backend.ts'
+import { METAL_USABLE_RATIO, cudaArchitecture, detectGpu, deviceKind, isIntegratedDevice, isIntegratedName, kernelVramBytes, parseHipInfo, parseMacDevices, parseMacMemory, pickDevice, pickDiscreteDevice, usableDeviceMemory } from '../src/gpu/backend.ts'
 import { adoptSource, builtBinary, cachedGenerator, discardOtherVersions, findRuntimeSync, forgetIncompatibleCache, isUsableBinary, llamaVersion, notifyRuntimeAvailable, onRuntimeAvailable, resolveRuntime, runtimePaths, sharedBuild, sourceDirectory } from '../src/gpu/build.ts'
 import { progressState } from '../src/gpu/provider.ts'
 import { audioPrompt } from '../src/gpu/server.ts'
@@ -156,8 +156,8 @@ describe('discrete GPU selection', () => {
 
   it('honours the driver device class over the name', () => {
     const chosen = pickDiscreteDevice([
-      { name: 'Some Accelerator', vramBytes: 40_000_000_000, integrated: true },
-      { name: 'Some Accelerator', vramBytes: 8_000_000_000, integrated: false },
+      { name: 'Some Accelerator', vramBytes: 40_000_000_000, kind: 'integrated' },
+      { name: 'Some Accelerator', vramBytes: 8_000_000_000, kind: 'discrete' },
     ])
     expect(chosen?.vramBytes).toBe(8_000_000_000)
   })
@@ -730,10 +730,13 @@ describe('macOS detection', () => {
       SPDisplaysDataType: [{ sppci_model: 'Apple M3 Pro', spdisplays_vram_shared: '18 GB', sppci_bus: 'spdisplays_builtin' }],
     })
     const devices = parseMacDevices(silicon, true, 18 * 1024 ** 3)
-    expect(devices?.[0]?.integrated).toBe(false)
-    const chosen = pickDiscreteDevice(devices ?? [])
+    // The GPU shares its memory with the processor, which is the design rather than a shortcoming;
+    // `auto` uses it because there is nothing else, while `discrete` refuses it.
+    expect(devices?.[0]?.kind).toBe('integrated')
+    const chosen = pickDevice(devices ?? [], 'auto', 18 * 1024 ** 3)
     expect(chosen?.name).toBe('Apple M3 Pro')
     expect(chosen?.vramBytes).toBeGreaterThan(0)
+    expect(pickDevice(devices ?? [], 'discrete')).toBeUndefined()
   })
 })
 
@@ -1227,8 +1230,8 @@ describe('review findings', () => {
   it('trusts the driver when it says the device is discrete', () => {
     // A discrete card can report a generic name; the class the driver gave must win.
     const devices = [
-      { name: 'AMD Radeon Graphics', vramBytes: 25_753_026_560, integrated: false },
-      { name: 'AMD Radeon(TM) Graphics', vramBytes: 2_147_483_648, integrated: true },
+      { name: 'AMD Radeon Graphics', vramBytes: 25_753_026_560, kind: 'discrete' },
+      { name: 'AMD Radeon(TM) Graphics', vramBytes: 2_147_483_648, kind: 'integrated' },
     ]
     expect(pickDiscreteDevice(devices)?.name).toBe('AMD Radeon Graphics')
   })
@@ -1384,8 +1387,8 @@ describe('runnable image check', () => {
 })
 
 describe('device class selection', () => {
-  const discrete = { name: 'AMD Radeon RX 7900 XTX', vramBytes: 25_753_026_560, integrated: false }
-  const apu = { name: 'AMD Radeon(TM) Graphics', vramBytes: 2_147_483_648, integrated: true }
+  const discrete = { name: 'AMD Radeon RX 7900 XTX', vramBytes: 25_753_026_560, kind: 'discrete' }
+  const apu = { name: 'AMD Radeon(TM) Graphics', vramBytes: 2_147_483_648, kind: 'integrated' }
 
   it('prefers the discrete card under auto', () => {
     expect(pickDevice([apu, discrete], 'auto')?.name).toBe(discrete.name)
@@ -1404,7 +1407,7 @@ describe('device class selection', () => {
   })
 
   it('treats a device the driver called discrete as discrete, whatever its name', () => {
-    expect(isIntegratedDevice({ name: 'AMD Radeon Graphics', vramBytes: 1, integrated: false })).toBe(false)
+    expect(isIntegratedDevice({ name: 'AMD Radeon Graphics', vramBytes: 1, kind: 'discrete' })).toBe(false)
     expect(isIntegratedDevice({ name: 'AMD Ryzen 7 9700X 8-Core Processor', vramBytes: 1 })).toBe(true)
   })
 
@@ -1414,5 +1417,34 @@ describe('device class selection', () => {
     // A discrete card that reported nothing is not invented from system memory.
     expect(usableDeviceMemory(0, 12 * 1024 ** 3, false)).toBe(0)
     expect(usableDeviceMemory(2 * 1024 ** 3, 12 * 1024 ** 3, true)).toBe(2 * 1024 ** 3)
+  })
+})
+
+describe('device kinds', () => {
+  it('selects an integrated GPU that reports no memory of its own', () => {
+    // What a phone reports: an adapter, marked integrated, with no heap figure. Normalizing after
+    // filtering would drop it here and leave the device unusable however it was configured.
+    const adreno = [{ name: 'Adreno (TM) 740', vramBytes: 0, kind: 'integrated' as const }]
+    const chosen = pickDevice(adreno, 'integrated', 12 * 1024 ** 3)
+    expect(chosen?.name).toBe('Adreno (TM) 740')
+    expect(chosen?.vramBytes).toBe(6 * 1024 ** 3)
+    // And through the default preference, which has nothing better to take.
+    expect(pickDevice(adreno, 'auto', 12 * 1024 ** 3)?.vramBytes).toBe(6 * 1024 ** 3)
+  })
+
+  it('never hands a model to a software rasterizer', () => {
+    // lavapipe reports CPU and no memory of its own; treating it as a card would run the model on
+    // the processor while the UI said GPU.
+    const devices = [
+      { name: 'llvmpipe (LLVM 18.1.8, 256 bits)', vramBytes: 0, kind: 'software' as const },
+    ]
+    expect(pickDevice(devices, 'auto', 16 * 1024 ** 3)).toBeUndefined()
+    expect(pickDevice(devices, 'discrete', 16 * 1024 ** 3)).toBeUndefined()
+    expect(pickDevice(devices, 'integrated', 16 * 1024 ** 3)).toBeUndefined()
+  })
+
+  it('falls back to the name when the probe says nothing about the class', () => {
+    expect(deviceKind({ name: 'AMD Radeon(TM) Graphics', vramBytes: 1 })).toBe('integrated')
+    expect(deviceKind({ name: 'AMD Radeon RX 7900 XTX', vramBytes: 1 })).toBe('discrete')
   })
 })

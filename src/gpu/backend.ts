@@ -33,14 +33,17 @@ export interface GpuDevice {
   readonly name: string
 }
 
+/** What kind of device a probe found. */
+export type DeviceKind = 'discrete' | 'integrated' | 'software'
+
 /** One device as a driver reported it, before any filtering. */
 export interface RawDevice {
   /** Driver-provided name. */
   readonly name: string
   /** Total memory in bytes. */
   readonly vramBytes: number
-  /** Set when the driver itself says the device is integrated. */
-  readonly integrated?: boolean | undefined
+  /** Class the driver reported; absent when the probe cannot tell, and then the name decides. */
+  readonly kind?: DeviceKind | undefined
 }
 
 /**
@@ -93,8 +96,28 @@ export type DeviceClass = 'auto' | 'discrete' | 'integrated'
  * @returns true when the device shares memory with the processor.
  */
 export function isIntegratedDevice(device: RawDevice): boolean {
-  if (device.integrated !== undefined) return device.integrated
-  return isIntegratedName(device.name)
+  return deviceKind(device) === 'integrated'
+}
+
+/**
+ * Class of a device, falling back to what its name implies.
+ *
+ * The driver is authoritative when it says something: a software rasterizer reports CPU and a phone
+ * GPU reports integrated, neither of which a name would reveal.
+ * @param device - device as a probe reported it.
+ * @returns its class.
+ */
+export function deviceKind(device: RawDevice): DeviceKind {
+  return device.kind ?? kindFromName(device.name)
+}
+
+/**
+ * Class implied by a name, for the probes that report no class of their own.
+ * @param name - device name as reported.
+ * @returns integrated when the name reads like a shared-memory part, discrete otherwise.
+ */
+export function kindFromName(name: string): DeviceKind {
+  return isIntegratedName(name) ? 'integrated' : 'discrete'
 }
 
 /**
@@ -107,25 +130,34 @@ export function isIntegratedDevice(device: RawDevice): boolean {
  * @param preference - which class to accept.
  * @returns the largest device of the accepted class, or undefined.
  */
-export function pickDevice(devices: readonly RawDevice[], preference: DeviceClass): RawDevice | undefined {
-  const accepted = devices.filter((device) => {
-    const integrated = isIntegratedDevice(device)
-    if (preference === 'discrete') return !integrated
-    if (preference === 'integrated') return integrated
+export function pickDevice(devices: readonly RawDevice[], preference: DeviceClass,
+  systemMemoryBytes = 0): RawDevice | undefined {
+  // Normalize first: an integrated device that reports no heap of its own still has a budget, and
+  // dropping it for reading zero would make that budget unreachable.
+  const normalized = devices
+    .filter((device) => deviceKind(device) !== 'software')
+    .map((device) => ({
+      ...device,
+      vramBytes: usableDeviceMemory(device.vramBytes, systemMemoryBytes, isIntegratedDevice(device)),
+    }))
+    .filter((device) => Number.isFinite(device.vramBytes) && device.vramBytes > 0)
+  const accepted = normalized.filter((device) => {
+    const kind = deviceKind(device)
+    if (preference === 'discrete') return kind === 'discrete'
+    if (preference === 'integrated') return kind === 'integrated'
     return true
   })
-  const usable = (list: readonly RawDevice[]): RawDevice | undefined => {
+  const largest = (list: readonly RawDevice[]): RawDevice | undefined => {
     let best: RawDevice | undefined
     for (const device of list) {
-      if (!Number.isFinite(device.vramBytes) || device.vramBytes <= 0) continue
       if (best === undefined || device.vramBytes > best.vramBytes) best = device
     }
     return best
   }
-  if (preference !== 'auto') return usable(accepted)
+  if (preference !== 'auto') return largest(accepted)
   // Discrete first; the integrated part is only worth using when nothing better is present.
-  const discrete = usable(accepted.filter((device) => !isIntegratedDevice(device)))
-  return discrete ?? usable(accepted.filter((device) => isIntegratedDevice(device)))
+  return largest(accepted.filter((device) => deviceKind(device) === 'discrete'))
+    ?? largest(accepted.filter((device) => deviceKind(device) === 'integrated'))
 }
 
 /**
@@ -163,7 +195,8 @@ function rocmDevices(): readonly RawDevice[] | undefined {
       const vramBytes = Number(record['VRAM Total Memory (B)'])
       if (!Number.isFinite(vramBytes) || vramBytes <= 0) continue
       const series = record['Card Series']
-      devices.push({ name: typeof series === 'string' && series.length > 0 ? series : 'AMD GPU', vramBytes })
+      const name = typeof series === 'string' && series.length > 0 ? series : 'AMD GPU'
+      devices.push({ name, vramBytes, kind: kindFromName(name) })
     }
     return devices.length > 0 ? devices : undefined
   } catch {
@@ -187,7 +220,7 @@ export function parseHipInfo(stdout: string): readonly RawDevice[] | undefined {
     if (name === undefined || gb === undefined) continue
     const vramBytes = Math.round(Number(gb) * 1024 ** 3)
     if (!Number.isFinite(vramBytes) || vramBytes <= 0) continue
-    devices.push({ name, vramBytes })
+    devices.push({ name, vramBytes, kind: kindFromName(name) })
   }
   return devices.length > 0 ? devices : undefined
 }
@@ -206,7 +239,9 @@ function cudaDevices(): readonly RawDevice[] | undefined {
   for (const line of stdout.trim().split('\n')) {
     const [name, mib] = line.split(',').map((part) => part.trim())
     const vramBytes = Number(mib) * 1024 * 1024
-    if (name !== undefined && Number.isFinite(vramBytes) && vramBytes > 0) devices.push({ name, vramBytes })
+    if (name !== undefined && Number.isFinite(vramBytes) && vramBytes > 0) {
+      devices.push({ name, vramBytes, kind: kindFromName(name) })
+    }
   }
   return devices.length > 0 ? devices : undefined
 }
@@ -270,7 +305,7 @@ export function parseMacDevices(stdout: string, unified: boolean,
       : Math.floor((nominal ?? 0) * METAL_USABLE_RATIO)
     const shared = record.spdisplays_vram_shared !== undefined
     const builtin = record.sppci_bus === 'spdisplays_builtin'
-    devices.push({ name, vramBytes, integrated: unified ? false : shared || builtin })
+    devices.push({ name, vramBytes, kind: unified || shared || builtin ? 'integrated' : 'discrete' })
   }
   return devices.length > 0 ? devices : undefined
 }
@@ -317,10 +352,16 @@ function vulkanDevices(platform: PlatformProfile): readonly RawDevice[] | undefi
     const type = /deviceType\s*=\s*(\S+)/u.exec(block)?.[1] ?? ''
     let vramBytes = 0
     for (const match of block.matchAll(/(\d+)\s*MiB/gu)) vramBytes = Math.max(vramBytes, Number(match[1]) * 1024 * 1024)
-    const integrated = type.includes('INTEGRATED')
+    // The driver states the class, which is the one place a software rasterizer can be told apart
+    // from a real card: it reports CPU.
+    const kind: DeviceKind = type.includes('INTEGRATED')
+      ? 'integrated'
+      : type.includes('CPU')
+        ? 'software'
+        : 'discrete'
     // The summary never states memory; the platform says where the real figure comes from.
-    if (vramBytes === 0 && !integrated) vramBytes = platform.vulkanMemory()
-    devices.push({ name, vramBytes, integrated })
+    if (vramBytes === 0 && kind === 'discrete') vramBytes = platform.vulkanMemory()
+    devices.push({ name, vramBytes, kind })
   }
   return devices.length > 0 ? devices : undefined
 }
@@ -377,11 +418,10 @@ export function detectGpu(prefer?: GpuBackend | undefined,
     if (!candidate.ready()) return undefined
     const devices = candidate.list()
     if (devices === undefined) return undefined
-    const device = pickDevice(devices, deviceClass)
+    // The selection already normalized each device against the memory budget.
+    const device = pickDevice(devices, deviceClass, systemMemoryBytes)
     if (device === undefined) return undefined
-    const vramBytes = usableDeviceMemory(device.vramBytes, systemMemoryBytes, isIntegratedDevice(device))
-    if (vramBytes <= 0) return undefined
-    return { backend: candidate.backend, vramBytes, name: device.name }
+    return { backend: candidate.backend, vramBytes: device.vramBytes, name: device.name }
   }
   if (prefer !== undefined) {
     const chosen = candidates.find((candidate) => candidate.backend === prefer)
