@@ -126,3 +126,20 @@ describe('model vocabulary', () => {
     expect(index).toBeLessThan(BUILTIN_HOTWORDS.indexOf('llama.cpp'))
   })
 })
+
+describe('agent vocabulary', () => {
+  it('carries the words agent work is discussed with', () => {
+    for (const term of ['Agent', 'subAgent', 'MCP', '工具调用', '函数调用', '工作流', '任务分解',
+      '上下文管理', '结构化输出', '流式输出', '子智能体', '多智能体', '沙箱', '审批', '长期记忆']) {
+      expect(BUILTIN_HOTWORDS).toContain(term)
+    }
+  })
+
+  it('keeps the runtime last in the model group', () => {
+    // The group runs from the assistant vocabulary to llama.cpp; the tool group follows it.
+    const runtime = BUILTIN_HOTWORDS.indexOf('llama.cpp')
+    expect(runtime).toBeGreaterThan(BUILTIN_HOTWORDS.indexOf('会话'))
+    expect(runtime).toBeGreaterThan(BUILTIN_HOTWORDS.indexOf('Agent'))
+    expect(runtime).toBeLessThan(BUILTIN_HOTWORDS.indexOf('GitHub'))
+  })
+})
