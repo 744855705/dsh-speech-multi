@@ -7,7 +7,7 @@
  * one upload rather than a network fetch from a project nobody controls.
  */
 import { execFileSync, spawn } from 'node:child_process'
-import { existsSync } from 'node:fs'
+import { existsSync, readFileSync } from 'node:fs'
 import { access, constants, mkdir, readdir, rm, stat } from 'node:fs/promises'
 import { basename, join } from 'node:path'
 import type { Config } from '../config.ts'
@@ -215,6 +215,41 @@ interface RunningBuild {
 }
 
 /**
+ * Read the generator a build directory was configured with.
+ * @param build - CMake binary directory.
+ * @returns the generator name, or undefined when there is no cache.
+ */
+export function cachedGenerator(build: string): string | undefined {
+  try {
+    const text = readFileSync(join(build, 'CMakeCache.txt'), 'utf8')
+    return /^CMAKE_GENERATOR:INTERNAL=(.*)$/mu.exec(text)?.[1]?.trim()
+  } catch {
+    return undefined
+  }
+}
+
+/**
+ * Drop a build directory that was configured with a different generator.
+ *
+ * CMake refuses to reuse one, and the object files are worth nothing anyway: the directory is keyed
+ * by version and backend, so a machine that once configured with one generator could otherwise never
+ * build that backend again without the user finding and deleting the directory by hand.
+ * @param build - CMake binary directory.
+ * @param generator - arguments that select the generator now in use.
+ * @returns true when an incompatible directory was removed.
+ */
+export async function forgetIncompatibleCache(build: string,
+  generator: readonly string[] | undefined): Promise<boolean> {
+  const previous = cachedGenerator(build)
+  if (previous === undefined || generator === undefined) return false
+  const index = generator.indexOf('-G')
+  const requested = index < 0 ? 'Unix Makefiles' : generator[index + 1]
+  if (requested === undefined || previous === requested) return false
+  await rm(build, { recursive: true, force: true })
+  return true
+}
+
+/**
  * Whether this machine can compile Metal shaders.
  *
  * The compiler comes with Xcode rather than with the command line tools, so a machine can look
@@ -386,6 +421,7 @@ async function buildOnce(input: BuildInput): Promise<string> {
   // against the caller's PATH would miss the one that is actually available.
   const environment = platform.buildEnvironment()
   const generator = platform.generatorArguments(environment)
+  await forgetIncompatibleCache(build, generator)
   if (generator === undefined) {
     // Configuring with the default generator would hand GPU sources to a compiler that cannot build
     // them, and the failure arrives twenty minutes later with no mention of the cause.
@@ -398,7 +434,11 @@ async function buildOnce(input: BuildInput): Promise<string> {
     '-DCMAKE_BUILD_TYPE=Release',
     '-DLLAMA_CURL=OFF',
     ...BACKEND_FLAGS[input.backend],
-    ...platform.configureArguments(input.backend, amdGpuTargets(platform, input.deviceName)),
+    ...platform.configureArguments({
+      backend: input.backend,
+      amdTargets: amdGpuTargets(platform, input.deviceName),
+      msvc: environment !== undefined,
+    }),
   ], input.signal, environment)
   // Both targets are built: the server is what runs, and the CLI is the fallback used when it
   // cannot start, so neither may be missing from a finished build.

@@ -100,6 +100,23 @@ export declare function buildDirectory(config: Config, backend: GpuBackend): str
  */
 export declare function isUsableBinary(path: string): Promise<boolean>;
 /**
+ * Read the generator a build directory was configured with.
+ * @param build - CMake binary directory.
+ * @returns the generator name, or undefined when there is no cache.
+ */
+export declare function cachedGenerator(build: string): string | undefined;
+/**
+ * Drop a build directory that was configured with a different generator.
+ *
+ * CMake refuses to reuse one, and the object files are worth nothing anyway: the directory is keyed
+ * by version and backend, so a machine that once configured with one generator could otherwise never
+ * build that backend again without the user finding and deleting the directory by hand.
+ * @param build - CMake binary directory.
+ * @param generator - arguments that select the generator now in use.
+ * @returns true when an incompatible directory was removed.
+ */
+export declare function forgetIncompatibleCache(build: string, generator: readonly string[] | undefined): Promise<boolean>;
+/**
  * Whether this machine can compile Metal shaders.
  *
  * The compiler comes with Xcode rather than with the command line tools, so a machine can look

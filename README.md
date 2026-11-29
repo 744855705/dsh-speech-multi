@@ -46,7 +46,12 @@ conventional install locations. A fixed path is the last resort on purpose: dist
 things, vendor tarballs unpack wherever the user chose, and Windows installs ROCm side by side per
 version rather than in one place.
 
-On Windows the backend is HIP or CUDA, and the built runtime carries the `.exe` suffix. A HIP build names its GPU
+On Windows the backend is HIP or CUDA, and the built runtime carries the `.exe` suffix. The build
+imports the MSVC environment first, then picks a generator that implements CMake's HIP language —
+Ninja, else NMake, else a readable error before the build rather than after it — and names the
+compiler so a ROCm install's own clang does not win by being earlier on the path. A build directory
+configured with a different generator is discarded, because CMake refuses to reuse it and the user
+would otherwise have to find and delete it by hand. A HIP build names its GPU
 architectures explicitly, because compiling for every card in the toolkit costs minutes per build.
 
 On macOS the backend is Metal, which ships with the system. An Intel Mac offers only its discrete

@@ -6,6 +6,15 @@ export interface ProcessEntry {
     /** Full command line, used to confirm the process is ours before stopping it. */
     readonly commandLine: string;
 }
+/** What a configure step needs to know about the machine. */
+export interface ConfigureContext {
+    /** Backend being compiled. */
+    readonly backend: GpuBackend;
+    /** GPU architectures to compile for, when the platform wants them named. */
+    readonly amdTargets?: string | undefined;
+    /** Whether the vendor compiler environment was imported. */
+    readonly msvc: boolean;
+}
 /** Everything the GPU path needs from the operating system. */
 export interface PlatformProfile {
     /** Platform id, for logs and tests. */
@@ -56,10 +65,9 @@ export interface PlatformProfile {
     buildEnvironment(): Record<string, string> | undefined;
     /**
      * Extra configure arguments for a backend build.
-     * @param backend - backend being compiled.
-     * @param amdTargets - GPU architectures to compile for, when the platform needs them named.
+     * @param context - what the build is for and what the machine offers.
      */
-    configureArguments(backend: GpuBackend, amdTargets?: string | undefined): readonly string[];
+    configureArguments(context: ConfigureContext): readonly string[];
     /** Extra build arguments, such as the configuration a multi-config generator needs. */
     buildArguments(): readonly string[];
     /**
@@ -86,7 +94,9 @@ export interface PlatformProfile {
  * @param argv - arguments.
  * @returns standard output, or undefined when the command is missing or fails.
  */
-export declare function probe(command: string, argv: readonly string[]): string | undefined;
+export declare function probe(command: string, argv: readonly string[], options?: {
+    readonly windowsVerbatimArguments?: boolean;
+}): string | undefined;
 /**
  * Look a command up the way the shell would.
  *

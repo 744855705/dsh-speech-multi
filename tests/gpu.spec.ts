@@ -5,7 +5,7 @@ import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import { Config } from '../src/config.ts'
 import { METAL_USABLE_RATIO, detectGpu, isIntegratedName, kernelVramBytes, parseHipInfo, parseMacDevices, parseMacMemory, pickDiscreteDevice } from '../src/gpu/backend.ts'
-import { adoptSource, builtBinary, discardOtherVersions, findRuntimeSync, isUsableBinary, llamaVersion, notifyRuntimeAvailable, onRuntimeAvailable, resolveRuntime, runtimePaths, sharedBuild, sourceDirectory } from '../src/gpu/build.ts'
+import { adoptSource, builtBinary, cachedGenerator, discardOtherVersions, findRuntimeSync, forgetIncompatibleCache, isUsableBinary, llamaVersion, notifyRuntimeAvailable, onRuntimeAvailable, resolveRuntime, runtimePaths, sharedBuild, sourceDirectory } from '../src/gpu/build.ts'
 import { progressState } from '../src/gpu/provider.ts'
 import { audioPrompt } from '../src/gpu/server.ts'
 import { BUILTIN_HOTWORDS, HOTWORD_CONFIG_LIMIT, mergeHotwords } from '../src/hotwords.ts'
@@ -840,13 +840,19 @@ describe('platform profiles', () => {
   })
 
   it('names the GPU architectures only where the build needs them', () => {
-    expect(currentPlatform('linux').configureArguments('hip', 'gfx1100')).toEqual([])
+    expect(currentPlatform('linux').configureArguments({ backend: 'hip', amdTargets: 'gfx1100', msvc: false })).toEqual([])
     // Both names: llama.cpp reads the first, newer hip-config reads the second.
-    expect(currentPlatform('win32').configureArguments('hip', 'gfx1100'))
+    expect(currentPlatform('win32').configureArguments({ backend: 'hip', amdTargets: 'gfx1100', msvc: false }))
       .toEqual(['-DAMDGPU_TARGETS=gfx1100', '-DGPU_TARGETS=gfx1100'])
     // Naming an architecture is meaningless for a backend that does not compile kernels for one.
-    expect(currentPlatform('win32').configureArguments('vulkan', 'gfx1100')).toEqual([])
-    expect(currentPlatform('win32').configureArguments('hip', undefined)).toEqual([])
+    expect(currentPlatform('win32').configureArguments({ backend: 'vulkan', amdTargets: 'gfx1100', msvc: false })).toEqual([])
+    expect(currentPlatform('win32').configureArguments({ backend: 'hip', amdTargets: undefined, msvc: false })).toEqual([])
+  })
+
+  it('pins the MSVC compiler when its environment was imported', () => {
+    // A ROCm install puts its own clang on the path; naming the compiler keeps CMake off it.
+    expect(currentPlatform('win32').configureArguments({ backend: 'hip', amdTargets: 'gfx1100', msvc: true }))
+      .toEqual(['-DCMAKE_C_COMPILER=cl', '-DCMAKE_CXX_COMPILER=cl', '-DAMDGPU_TARGETS=gfx1100', '-DGPU_TARGETS=gfx1100'])
   })
 
   it('passes the configuration at build time where the generator wants it there', () => {
@@ -1215,5 +1221,46 @@ describe('review findings', () => {
     // The manifest lists PATH, Windows writes Path; a case-sensitive match dropped the whole path.
     const merged = windowsBuildEnvironment({ 'ProgramFiles(x86)': '/nonexistent' })
     expect(merged).toBeUndefined()
+  })
+})
+
+describe('generator cache', () => {
+  const created: string[] = []
+
+  afterEach(async () => {
+    for (const directory of created.splice(0)) await rm(directory, { recursive: true, force: true })
+  })
+
+  it('reads the generator a directory was configured with', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'cache-'))
+    created.push(root)
+    await writeFile(join(root, 'CMakeCache.txt'), '# comment\nCMAKE_GENERATOR:INTERNAL=Ninja\n')
+    expect(cachedGenerator(root)).toBe('Ninja')
+  })
+
+  it('reports nothing when the directory was never configured', () => {
+    expect(cachedGenerator('/definitely/not/configured')).toBeUndefined()
+  })
+
+  it('removes a directory configured with a different generator', async () => {
+    // CMake refuses to reuse it, so without this the backend can never be built again on that machine.
+    const root = await mkdtemp(join(tmpdir(), 'cache-'))
+    created.push(root)
+    const build = join(root, 'build')
+    await mkdir(build, { recursive: true })
+    await writeFile(join(build, 'CMakeCache.txt'), 'CMAKE_GENERATOR:INTERNAL=Visual Studio 18 2026\n')
+    const removed = await forgetIncompatibleCache(build, ['-G', 'Ninja'])
+    expect(removed).toBe(true)
+    expect(existsSync(join(build, 'CMakeCache.txt'))).toBe(false)
+  })
+
+  it('keeps a directory that already uses the requested generator', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'cache-'))
+    created.push(root)
+    const build = join(root, 'build')
+    await mkdir(build, { recursive: true })
+    await writeFile(join(build, 'CMakeCache.txt'), 'CMAKE_GENERATOR:INTERNAL=Ninja\n')
+    expect(await forgetIncompatibleCache(build, ['-G', 'Ninja'])).toBe(false)
+    expect(existsSync(join(build, 'CMakeCache.txt'))).toBe(true)
   })
 })

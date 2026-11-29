@@ -20,6 +20,16 @@ export interface ProcessEntry {
   readonly commandLine: string
 }
 
+/** What a configure step needs to know about the machine. */
+export interface ConfigureContext {
+  /** Backend being compiled. */
+  readonly backend: GpuBackend
+  /** GPU architectures to compile for, when the platform wants them named. */
+  readonly amdTargets?: string | undefined
+  /** Whether the vendor compiler environment was imported. */
+  readonly msvc: boolean
+}
+
 /** Everything the GPU path needs from the operating system. */
 export interface PlatformProfile {
   /** Platform id, for logs and tests. */
@@ -67,10 +77,9 @@ export interface PlatformProfile {
   buildEnvironment(): Record<string, string> | undefined
   /**
    * Extra configure arguments for a backend build.
-   * @param backend - backend being compiled.
-   * @param amdTargets - GPU architectures to compile for, when the platform needs them named.
+   * @param context - what the build is for and what the machine offers.
    */
-  configureArguments(backend: GpuBackend, amdTargets?: string | undefined): readonly string[]
+  configureArguments(context: ConfigureContext): readonly string[]
   /** Extra build arguments, such as the configuration a multi-config generator needs. */
   buildArguments(): readonly string[]
   /**
@@ -98,9 +107,15 @@ export interface PlatformProfile {
  * @param argv - arguments.
  * @returns standard output, or undefined when the command is missing or fails.
  */
-export function probe(command: string, argv: readonly string[]): string | undefined {
+export function probe(command: string, argv: readonly string[],
+  options: { readonly windowsVerbatimArguments?: boolean } = {}): string | undefined {
   try {
-    return execFileSync(command, [...argv], { encoding: 'utf8', timeout: 20_000, stdio: ['ignore', 'pipe', 'ignore'] })
+    return execFileSync(command, [...argv], {
+      encoding: 'utf8',
+      timeout: 20_000,
+      stdio: ['ignore', 'pipe', 'ignore'],
+      ...options,
+    })
   } catch {
     return undefined
   }
@@ -435,7 +450,12 @@ export function windowsBuildEnvironment(environment: NodeJS.ProcessEnv = process
   if (install === undefined || install.length === 0) return undefined
   const command = join(install, 'Common7', 'Tools', 'VsDevCmd.bat')
   if (!existsSync(command)) return undefined
-  const stdout = probe('cmd.exe', ['/c', `"${command}" -arch=amd64 -host_arch=amd64 && set`])
+  // `cmd.exe` does not understand a backslash-escaped quote, which is what Node produces by default,
+  // so the whole command failed silently and no environment came back; `call` plus verbatim
+  // arguments is what actually runs the batch file.
+  const stdout = probe('cmd.exe',
+    ['/c', `call "${command}" -arch=amd64 -host_arch=amd64 && set`],
+    { windowsVerbatimArguments: true })
   if (stdout === undefined) return undefined
   const merged: Record<string, string> = {}
   for (const line of stdout.split(/\r?\n/u)) {
@@ -585,11 +605,15 @@ const WINDOWS: PlatformProfile = {
   libraryEnvironment: (binary) => libraryPath('PATH', ';', binary),
   // HIP builds every architecture by default on Windows, which is minutes of work per card nobody
   // owns; the target is named explicitly instead.
-  // Two names for the same thing: llama.cpp reads AMDGPU_TARGETS, and newer hip-config reads
-  // GPU_TARGETS and warns that the first is deprecated.
-  configureArguments: (backend, amdTargets) => backend === 'hip' && amdTargets !== undefined
-    ? [`-DAMDGPU_TARGETS=${amdTargets}`, `-DGPU_TARGETS=${amdTargets}`]
-    : [],
+  // The compiler is pinned when the MSVC environment is present, because a ROCm install puts its own
+  // clang on the path and CMake would otherwise pick whichever comes first.
+  // Two names for AMDGPU targets: llama.cpp reads the first, newer hip-config reads the second.
+  configureArguments: ({ backend, amdTargets, msvc }) => [
+    ...msvc ? ['-DCMAKE_C_COMPILER=cl', '-DCMAKE_CXX_COMPILER=cl'] : [],
+    ...backend === 'hip' && amdTargets !== undefined
+      ? [`-DAMDGPU_TARGETS=${amdTargets}`, `-DGPU_TARGETS=${amdTargets}`]
+      : [],
+  ],
   // Visual Studio generators ignore CMAKE_BUILD_TYPE and want the configuration at build time.
   buildArguments: () => ['--config', 'Release'],
   commandLine: (pid) => listProcesses('llama-server').find((entry) => entry.pid === pid)?.commandLine,
