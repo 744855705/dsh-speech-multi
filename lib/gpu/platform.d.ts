@@ -12,6 +12,10 @@ export interface ConfigureContext {
     readonly backend: GpuBackend;
     /** GPU architectures to compile for, when the platform wants them named. */
     readonly amdTargets?: string | undefined;
+    /** The HIP compiler, when this machine has one. */
+    readonly hipcc?: string | undefined;
+    /** Compute capability of the selected NVIDIA card, when it could be read. */
+    readonly cudaArchitecture?: string | undefined;
     /** Whether the vendor compiler environment was imported. */
     readonly msvc: boolean;
 }

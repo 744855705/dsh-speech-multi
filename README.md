@@ -49,7 +49,10 @@ version rather than in one place.
 On Windows the backend is HIP or CUDA, and the built runtime carries the `.exe` suffix. The build
 imports the MSVC environment first, then picks a generator that implements CMake's HIP language —
 Ninja, else NMake, else a readable error before the build rather than after it — and names the
-compiler so a ROCm install's own clang does not win by being earlier on the path. A build directory
+compiler: hipcc for a HIP build, because llama.cpp compiles those sources as ordinary C++ and MSVC
+cannot parse the HIP headers; cl otherwise, so a ROCm install's own clang does not win by being
+earlier on the path. A pip-installed ROCm is found through its virtual environment, which is not on
+the path unless activated. A build directory
 configured with a different generator is discarded, because CMake refuses to reuse it and the user
 would otherwise have to find and delete it by hand. A HIP build names its GPU
 architectures explicitly, because compiling for every card in the toolkit costs minutes per build.

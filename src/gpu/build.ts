@@ -14,8 +14,8 @@ import type { Config } from '../config.ts'
 import { assetFor, type AssetManifest } from '../runtime/assets.ts'
 import { fetchArchive } from '../runtime/prepare.ts'
 import { extractZip } from '../runtime/zip.ts'
-import { amdGpuTargets, type GpuBackend } from './backend.ts'
-import { currentPlatform, terminateTree } from './platform.ts'
+import { amdGpuTargets, cudaArchitecture, type GpuBackend } from './backend.ts'
+import { currentPlatform, terminateTree, type PlatformProfile } from './platform.ts'
 
 /** Pinned runtime source, published beside the models. */
 export const LLAMA_SOURCE_ARCHIVE = 'llama.cpp-1.1.0.zip'
@@ -212,6 +212,18 @@ interface RunningBuild {
   readonly controller: AbortController
   /** Callers still interested; the build is abandoned when this reaches zero. */
   waiters: number
+}
+
+/**
+ * Path of the HIP compiler, when this machine has one.
+ * @param platform - profile supplying the tool location.
+ * @returns the executable, or undefined.
+ */
+function hipCompiler(platform: PlatformProfile): string | undefined {
+  const bin = platform.rocmBin()
+  if (bin === undefined) return undefined
+  const name = `hipcc${platform.executableSuffix}`
+  return join(bin, name)
 }
 
 /**
@@ -437,6 +449,8 @@ async function buildOnce(input: BuildInput): Promise<string> {
     ...platform.configureArguments({
       backend: input.backend,
       amdTargets: amdGpuTargets(platform, input.deviceName),
+      hipcc: hipCompiler(platform),
+      cudaArchitecture: input.backend === 'cuda' ? cudaArchitecture() : undefined,
       msvc: environment !== undefined,
     }),
   ], input.signal, environment)

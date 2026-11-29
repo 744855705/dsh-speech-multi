@@ -26,6 +26,10 @@ export interface ConfigureContext {
   readonly backend: GpuBackend
   /** GPU architectures to compile for, when the platform wants them named. */
   readonly amdTargets?: string | undefined
+  /** The HIP compiler, when this machine has one. */
+  readonly hipcc?: string | undefined
+  /** Compute capability of the selected NVIDIA card, when it could be read. */
+  readonly cudaArchitecture?: string | undefined
   /** Whether the vendor compiler environment was imported. */
   readonly msvc: boolean
 }
@@ -269,6 +273,10 @@ export function rocmBin(environment: NodeJS.ProcessEnv = process.env,
     roots: [
       { variable: 'HIP_PATH', subdirectory: 'bin' },
       { variable: 'ROCM_PATH', subdirectory: 'bin' },
+      // A pip-installed ROCm lives inside the environment, which is not on PATH unless activated;
+      // an activated environment therefore outranks whatever is installed system-wide.
+      { variable: 'VIRTUAL_ENV', subdirectory: 'Scripts' },
+      { variable: 'VIRTUAL_ENV', subdirectory: 'bin' },
     ],
     versionedRoots: conventional.rocmVersioned.map((path) => ({ path, subdirectory: 'bin' })),
     conventional: conventional.rocm,
@@ -608,10 +616,22 @@ const WINDOWS: PlatformProfile = {
   // The compiler is pinned when the MSVC environment is present, because a ROCm install puts its own
   // clang on the path and CMake would otherwise pick whichever comes first.
   // Two names for AMDGPU targets: llama.cpp reads the first, newer hip-config reads the second.
-  configureArguments: ({ backend, amdTargets, msvc }) => [
-    ...msvc ? ['-DCMAKE_C_COMPILER=cl', '-DCMAKE_CXX_COMPILER=cl'] : [],
+  configureArguments: ({ backend, amdTargets, hipcc, cudaArchitecture, msvc }) => [
+    // llama.cpp sets CXX_IS_HIPCC on Windows and compiles the HIP sources as ordinary C++, so the
+    // C++ compiler has to be hipcc: MSVC cannot parse the GCC extensions in the HIP headers. The
+    // MSVC environment is still exported, because hipcc borrows its headers and libraries.
+    ...backend === 'hip' && hipcc !== undefined
+      ? [`-DCMAKE_C_COMPILER=${hipcc}`, `-DCMAKE_CXX_COMPILER=${hipcc}`]
+      : msvc
+        ? ['-DCMAKE_C_COMPILER=cl', '-DCMAKE_CXX_COMPILER=cl']
+        : [],
     ...backend === 'hip' && amdTargets !== undefined
       ? [`-DAMDGPU_TARGETS=${amdTargets}`, `-DGPU_TARGETS=${amdTargets}`]
+      : [],
+    // Left to the default, CUDA compiles for whatever card the build machine has, which is not a
+    // decision the build should have to guess at.
+    ...backend === 'cuda' && cudaArchitecture !== undefined
+      ? [`-DCMAKE_CUDA_ARCHITECTURES=${cudaArchitecture}`]
       : [],
   ],
   // Visual Studio generators ignore CMAKE_BUILD_TYPE and want the configuration at build time.

@@ -91,6 +91,14 @@ export declare function kernelVramBytes(read?: (path: string) => string): number
  */
 export declare function detectGpu(prefer?: GpuBackend | undefined, platform?: PlatformProfile): GpuDevice | undefined;
 /**
+ * Compute capability of the first NVIDIA card, in the form CMake wants.
+ *
+ * Without it CUDA compiles for whatever the build machine has, so a binary built on one card is
+ * wrong for another, and the choice is invisible in the build output.
+ * @returns a value such as `8.6`, or undefined when nvidia-smi cannot report it.
+ */
+export declare function cudaArchitecture(): string | undefined;
+/**
  * The GPU architectures a Windows HIP build must target.
  *
  * Without this the compiler builds for every card the toolkit knows, which is many minutes of work

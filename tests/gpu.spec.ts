@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import { Config } from '../src/config.ts'
-import { METAL_USABLE_RATIO, detectGpu, isIntegratedName, kernelVramBytes, parseHipInfo, parseMacDevices, parseMacMemory, pickDiscreteDevice } from '../src/gpu/backend.ts'
+import { METAL_USABLE_RATIO, cudaArchitecture, detectGpu, isIntegratedName, kernelVramBytes, parseHipInfo, parseMacDevices, parseMacMemory, pickDiscreteDevice } from '../src/gpu/backend.ts'
 import { adoptSource, builtBinary, cachedGenerator, discardOtherVersions, findRuntimeSync, forgetIncompatibleCache, isUsableBinary, llamaVersion, notifyRuntimeAvailable, onRuntimeAvailable, resolveRuntime, runtimePaths, sharedBuild, sourceDirectory } from '../src/gpu/build.ts'
 import { progressState } from '../src/gpu/provider.ts'
 import { audioPrompt } from '../src/gpu/server.ts'
@@ -13,7 +13,7 @@ import { acquireGpu, activeGpu, keepAliveRunning, noteCpuUse, releaseAll, reserv
 import { cleanupOrphans, ledgerPath, looksLikeOurServer, readLedger, writeLedger } from '../src/gpu/ledger.ts'
 import { failurePath, recordFailure } from '../src/gpu/failures.ts'
 import { defaultBuildJobs, defaultKeepAliveSeconds } from '../src/config.ts'
-import { compareVersions, conventionalFor, currentPlatform, executableNames, locateTool, parseVulkanHeaps, which, windowsBuildEnvironment } from '../src/gpu/platform.ts'
+import { compareVersions, conventionalFor, currentPlatform, executableNames, locateTool, parseVulkanHeaps, rocmBin, which, windowsBuildEnvironment } from '../src/gpu/platform.ts'
 import { delimiter } from 'node:path'
 import { deflateRawSync } from 'node:zlib'
 import { extractZip } from '../src/runtime/zip.ts'
@@ -851,8 +851,31 @@ describe('platform profiles', () => {
 
   it('pins the MSVC compiler when its environment was imported', () => {
     // A ROCm install puts its own clang on the path; naming the compiler keeps CMake off it.
-    expect(currentPlatform('win32').configureArguments({ backend: 'hip', amdTargets: 'gfx1100', msvc: true }))
-      .toEqual(['-DCMAKE_C_COMPILER=cl', '-DCMAKE_CXX_COMPILER=cl', '-DAMDGPU_TARGETS=gfx1100', '-DGPU_TARGETS=gfx1100'])
+    expect(currentPlatform('win32').configureArguments({ backend: 'vulkan', msvc: true }))
+      .toEqual(['-DCMAKE_C_COMPILER=cl', '-DCMAKE_CXX_COMPILER=cl'])
+  })
+
+  it('compiles HIP with hipcc, because llama.cpp treats those sources as ordinary C++', () => {
+    // MSVC cannot parse the GCC extensions in the HIP headers, so naming cl here fails a hundred
+    // errors deep inside math_fwd.h.
+    expect(currentPlatform('win32').configureArguments({
+      backend: 'hip', amdTargets: 'gfx1100', hipcc: 'C:\\TheRock\\build\\bin\\hipcc.exe', msvc: true,
+    })).toEqual([
+      '-DCMAKE_C_COMPILER=C:\\TheRock\\build\\bin\\hipcc.exe',
+      '-DCMAKE_CXX_COMPILER=C:\\TheRock\\build\\bin\\hipcc.exe',
+      '-DAMDGPU_TARGETS=gfx1100',
+      '-DGPU_TARGETS=gfx1100',
+    ])
+  })
+
+  it('falls back to cl when no HIP compiler was found', () => {
+    expect(currentPlatform('win32').configureArguments({ backend: 'hip', msvc: true }))
+      .toEqual(['-DCMAKE_C_COMPILER=cl', '-DCMAKE_CXX_COMPILER=cl'])
+  })
+
+  it('names the CUDA architecture instead of letting the build guess', () => {
+    expect(currentPlatform('win32').configureArguments({ backend: 'cuda', cudaArchitecture: '8.6', msvc: true }))
+      .toContain('-DCMAKE_CUDA_ARCHITECTURES=8.6')
   })
 
   it('passes the configuration at build time where the generator wants it there', () => {
@@ -1262,5 +1285,28 @@ describe('generator cache', () => {
     await writeFile(join(build, 'CMakeCache.txt'), 'CMAKE_GENERATOR:INTERNAL=Ninja\n')
     expect(await forgetIncompatibleCache(build, ['-G', 'Ninja'])).toBe(false)
     expect(existsSync(join(build, 'CMakeCache.txt'))).toBe(true)
+  })
+})
+
+describe('vendor compiler discovery', () => {
+  const created: string[] = []
+
+  afterEach(async () => {
+    for (const directory of created.splice(0)) await rm(directory, { recursive: true, force: true })
+  })
+
+  it('finds a pip-installed ROCm inside its virtual environment', async () => {
+    // The binaries live in the environment's Scripts directory and are not on PATH unless activated.
+    const root = await mkdtemp(join(tmpdir(), 'venv-'))
+    created.push(root)
+    const scripts = join(root, process.platform === 'win32' ? 'Scripts' : 'bin')
+    await mkdir(scripts, { recursive: true })
+    await writeFile(join(scripts, process.platform === 'win32' ? 'hipcc.exe' : 'hipcc'), 'binary')
+    expect(rocmBin({ VIRTUAL_ENV: root, PATH: '' }, process.platform)).toBe(scripts)
+  })
+
+  it('reports no architecture when nvidia-smi is absent', () => {
+    // No NVIDIA card here, so this exercises the absent path rather than a guessed value.
+    expect(cudaArchitecture()).toBeUndefined()
   })
 })
