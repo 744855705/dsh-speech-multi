@@ -150,3 +150,15 @@ describe('package vocabulary', () => {
     expect(BUILTIN_HOTWORDS).toContain('打包')
   })
 })
+
+describe('package and environment vocabulary', () => {
+  it('covers package management and scope', () => {
+    expect(BUILTIN_HOTWORDS).toContain('包管理')
+    expect(BUILTIN_HOTWORDS).toContain('作用域')
+  })
+
+  it('covers the words for this machine and putting something into use', () => {
+    expect(BUILTIN_HOTWORDS).toContain('本机')
+    expect(BUILTIN_HOTWORDS).toContain('实装')
+  })
+})

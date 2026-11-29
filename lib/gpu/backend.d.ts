@@ -35,6 +35,42 @@ export declare function isIntegratedName(name: string): boolean;
  * @returns the selected device, or undefined when only integrated devices were reported.
  */
 export declare function pickDiscreteDevice(devices: readonly RawDevice[]): RawDevice | undefined;
+/** Which class of device a machine may use. */
+export type DeviceClass = 'auto' | 'discrete' | 'integrated';
+/**
+ * Whether a device is integrated.
+ *
+ * The driver's own class wins when it reported one: a discrete card can carry a generic name like
+ * "AMD Radeon Graphics", and guessing from the name would drop it. The name is only consulted when
+ * the driver said nothing.
+ * @param device - device as a probe reported it.
+ * @returns true when the device shares memory with the processor.
+ */
+export declare function isIntegratedDevice(device: RawDevice): boolean;
+/**
+ * Choose one device out of what the probes found.
+ *
+ * `auto` prefers the discrete card and falls back to the integrated one, which is what a phone or a
+ * laptop without a discrete card has: refusing to use what is there would leave the plugin with no
+ * GPU at all on those machines.
+ * @param devices - devices as reported.
+ * @param preference - which class to accept.
+ * @returns the largest device of the accepted class, or undefined.
+ */
+export declare function pickDevice(devices: readonly RawDevice[], preference: DeviceClass): RawDevice | undefined;
+/**
+ * Memory a device may use, when it shares system memory and reports none of its own.
+ *
+ * An integrated GPU on a phone reports an adapter but no dedicated heap, so a device rejected for
+ * having zero bytes would leave those machines without a GPU despite the configuration asking for
+ * one. Half of system memory is a deliberately cautious share: the operating system, the window
+ * server and the model all draw on the same pool.
+ * @param reported - memory the probe reported.
+ * @param systemMemoryBytes - total system memory.
+ * @param integrated - whether the device shares memory.
+ * @returns the memory to plan with.
+ */
+export declare function usableDeviceMemory(reported: number, systemMemoryBytes: number, integrated: boolean): number;
 /**
  * Parse the device blocks `hipInfo` prints.
  *
@@ -87,9 +123,12 @@ export declare function kernelVramBytes(read?: (path: string) => string): number
  * line. Silence is deliberate — the alternative is a plugin that refuses to start because a setting
  * describes a machine it is not running on.
  * @param prefer - backend to try first, for testing and for pinning a machine's choice.
- * @returns the device, or undefined when no discrete GPU is available.
+ * @param platform - platform profile supplying the probes.
+ * @param deviceClass - whether an integrated GPU may stand in for a discrete one.
+ * @param systemMemoryBytes - total system memory, the budget an integrated GPU shares.
+ * @returns the chosen device, or undefined when no acceptable one is available.
  */
-export declare function detectGpu(prefer?: GpuBackend | undefined, platform?: PlatformProfile): GpuDevice | undefined;
+export declare function detectGpu(prefer?: GpuBackend | undefined, platform?: PlatformProfile, deviceClass?: DeviceClass, systemMemoryBytes?: number): GpuDevice | undefined;
 /**
  * Compute capability of the first NVIDIA card, in the form CMake wants.
  *

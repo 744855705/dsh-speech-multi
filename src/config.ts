@@ -134,6 +134,14 @@ export interface Config {
    */
   keepAliveSeconds: number
   /**
+   * Which class of GPU to use.
+   *
+   * `auto` prefers a discrete card and falls back to the integrated one — a phone or a laptop
+   * without a discrete card still has a GPU worth using. `discrete` refuses the integrated part
+   * outright, and `integrated` picks it on purpose.
+   */
+  gpuDeviceClass: 'auto' | 'discrete' | 'integrated'
+  /**
    * Device memory to assume instead of the detected figure.
    *
    * The detection estimates how much of the nominal memory a model may use; on a small card that
@@ -219,6 +227,7 @@ export const Config: z<Partial<Config>, Config> = z.object({
   gpuLocalRoot: z.union([z.string().min(1), z.const(undefined)]),
   gpuBinary: z.union([z.string().min(1), z.const(undefined)]),
   keepAliveSeconds: z.natural().max(60).default(defaultKeepAliveSeconds()),
+  gpuDeviceClass: z.union([z.const('auto'), z.const('discrete'), z.const('integrated')]).default('auto'),
   gpuBackend: z.union([z.const('metal'), z.const('hip'), z.const('cuda'), z.const('vulkan'), z.const(undefined)]),
   gpuVramOverrideBytes: z.union([z.natural(), z.const(undefined)]),
 })

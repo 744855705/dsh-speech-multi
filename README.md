@@ -51,6 +51,10 @@ conventional install locations. A fixed path is the last resort on purpose: dist
 things, vendor tarballs unpack wherever the user chose, and Windows installs ROCm side by side per
 version rather than in one place.
 
+Where there is no discrete card the integrated one is used instead: a phone has nothing else, and
+refusing it would leave the plugin without a GPU. `gpuDeviceClass` overrides that — `discrete`
+refuses the integrated part, `integrated` chooses it on purpose.
+
 On Windows the backend is HIP or CUDA, and the built runtime carries the `.exe` suffix. The build
 imports the MSVC environment first, then picks a generator that implements CMake's HIP language —
 Ninja, else NMake, else a readable error before the build rather than after it — and names the
@@ -161,6 +165,7 @@ plugin in your own profile patch, remember to remove that line when you uninstal
 | `gpuBinary` | — | An already-built `llama-mtmd-cli`; skips compiling the runtime |
 | `gpuBackend` | — | Preferred `metal`, `hip`, `cuda` or `vulkan`; ignored when this machine cannot build it |
 | `gpuVramOverrideBytes` | — | Device memory to assume instead of the detected figure |
+| `gpuDeviceClass` | `auto` | `auto` prefers a discrete GPU and falls back to the integrated one; `discrete` or `integrated` restricts it |
 | `downloadSegments` | `8` | Parallel range requests for a large archive |
 | `buildJobs` | cores, capped by memory | Compiler processes for the GPU runtime, about one per two gigabytes |
 | `keepAliveSeconds` | `0`, or `3` on an Intel Mac | Seconds between requests that keep a Metal model resident |

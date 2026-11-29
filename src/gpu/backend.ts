@@ -77,16 +77,73 @@ export function isIntegratedName(name: string): boolean {
  * @returns the selected device, or undefined when only integrated devices were reported.
  */
 export function pickDiscreteDevice(devices: readonly RawDevice[]): RawDevice | undefined {
-  let best: RawDevice | undefined
-  for (const device of devices) {
-    if (device.integrated === true) continue
-    // The driver's own class wins when it said one: a discrete card can report a generic name like
-    // "AMD Radeon Graphics", and guessing from that would drop it.
-    if (device.integrated !== false && isIntegratedName(device.name)) continue
-    if (!Number.isFinite(device.vramBytes) || device.vramBytes <= 0) continue
-    if (best === undefined || device.vramBytes > best.vramBytes) best = device
+  return pickDevice(devices, 'discrete')
+}
+
+/** Which class of device a machine may use. */
+export type DeviceClass = 'auto' | 'discrete' | 'integrated'
+
+/**
+ * Whether a device is integrated.
+ *
+ * The driver's own class wins when it reported one: a discrete card can carry a generic name like
+ * "AMD Radeon Graphics", and guessing from the name would drop it. The name is only consulted when
+ * the driver said nothing.
+ * @param device - device as a probe reported it.
+ * @returns true when the device shares memory with the processor.
+ */
+export function isIntegratedDevice(device: RawDevice): boolean {
+  if (device.integrated !== undefined) return device.integrated
+  return isIntegratedName(device.name)
+}
+
+/**
+ * Choose one device out of what the probes found.
+ *
+ * `auto` prefers the discrete card and falls back to the integrated one, which is what a phone or a
+ * laptop without a discrete card has: refusing to use what is there would leave the plugin with no
+ * GPU at all on those machines.
+ * @param devices - devices as reported.
+ * @param preference - which class to accept.
+ * @returns the largest device of the accepted class, or undefined.
+ */
+export function pickDevice(devices: readonly RawDevice[], preference: DeviceClass): RawDevice | undefined {
+  const accepted = devices.filter((device) => {
+    const integrated = isIntegratedDevice(device)
+    if (preference === 'discrete') return !integrated
+    if (preference === 'integrated') return integrated
+    return true
+  })
+  const usable = (list: readonly RawDevice[]): RawDevice | undefined => {
+    let best: RawDevice | undefined
+    for (const device of list) {
+      if (!Number.isFinite(device.vramBytes) || device.vramBytes <= 0) continue
+      if (best === undefined || device.vramBytes > best.vramBytes) best = device
+    }
+    return best
   }
-  return best
+  if (preference !== 'auto') return usable(accepted)
+  // Discrete first; the integrated part is only worth using when nothing better is present.
+  const discrete = usable(accepted.filter((device) => !isIntegratedDevice(device)))
+  return discrete ?? usable(accepted.filter((device) => isIntegratedDevice(device)))
+}
+
+/**
+ * Memory a device may use, when it shares system memory and reports none of its own.
+ *
+ * An integrated GPU on a phone reports an adapter but no dedicated heap, so a device rejected for
+ * having zero bytes would leave those machines without a GPU despite the configuration asking for
+ * one. Half of system memory is a deliberately cautious share: the operating system, the window
+ * server and the model all draw on the same pool.
+ * @param reported - memory the probe reported.
+ * @param systemMemoryBytes - total system memory.
+ * @param integrated - whether the device shares memory.
+ * @returns the memory to plan with.
+ */
+export function usableDeviceMemory(reported: number, systemMemoryBytes: number, integrated: boolean): number {
+  if (reported > 0) return reported
+  if (!integrated) return reported
+  return Math.floor(systemMemoryBytes * 0.5)
 }
 
 /**
@@ -279,10 +336,15 @@ function vulkanDevices(platform: PlatformProfile): readonly RawDevice[] | undefi
  * line. Silence is deliberate — the alternative is a plugin that refuses to start because a setting
  * describes a machine it is not running on.
  * @param prefer - backend to try first, for testing and for pinning a machine's choice.
- * @returns the device, or undefined when no discrete GPU is available.
+ * @param platform - platform profile supplying the probes.
+ * @param deviceClass - whether an integrated GPU may stand in for a discrete one.
+ * @param systemMemoryBytes - total system memory, the budget an integrated GPU shares.
+ * @returns the chosen device, or undefined when no acceptable one is available.
  */
 export function detectGpu(prefer?: GpuBackend | undefined,
-  platform: PlatformProfile = currentPlatform()): GpuDevice | undefined {
+  platform: PlatformProfile = currentPlatform(),
+  deviceClass: DeviceClass = 'auto',
+  systemMemoryBytes = totalmem()): GpuDevice | undefined {
   const hipDevices = (): readonly RawDevice[] | undefined =>
     platform.id === 'win32' ? windowsHipDevices(platform) : rocmDevices()
   const candidates: readonly {
@@ -315,9 +377,11 @@ export function detectGpu(prefer?: GpuBackend | undefined,
     if (!candidate.ready()) return undefined
     const devices = candidate.list()
     if (devices === undefined) return undefined
-    const device = pickDiscreteDevice(devices)
+    const device = pickDevice(devices, deviceClass)
     if (device === undefined) return undefined
-    return { backend: candidate.backend, vramBytes: device.vramBytes, name: device.name }
+    const vramBytes = usableDeviceMemory(device.vramBytes, systemMemoryBytes, isIntegratedDevice(device))
+    if (vramBytes <= 0) return undefined
+    return { backend: candidate.backend, vramBytes, name: device.name }
   }
   if (prefer !== undefined) {
     const chosen = candidates.find((candidate) => candidate.backend === prefer)

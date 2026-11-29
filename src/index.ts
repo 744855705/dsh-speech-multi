@@ -116,7 +116,7 @@ export function apply(ctx: Context, config: Config): void {
  */
 function enabledGpuProviders(ctx: Context, config: Config, manifest: AssetManifest): GpuProvider[] {
   if (!config.gpuEnabled) return []
-  const detected = detectGpu(config.gpuBackend)
+  const detected = detectGpu(config.gpuBackend, undefined, config.gpuDeviceClass)
   if (detected === undefined) {
     // Silence here reads as "this plugin has no GPU support", which is not the same as "this machine
     // has no usable GPU" — the difference decides whether the user goes looking for a driver.

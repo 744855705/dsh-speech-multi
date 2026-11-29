@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import { Config } from '../src/config.ts'
-import { METAL_USABLE_RATIO, cudaArchitecture, detectGpu, isIntegratedName, kernelVramBytes, parseHipInfo, parseMacDevices, parseMacMemory, pickDiscreteDevice } from '../src/gpu/backend.ts'
+import { METAL_USABLE_RATIO, cudaArchitecture, detectGpu, isIntegratedDevice, isIntegratedName, kernelVramBytes, parseHipInfo, parseMacDevices, parseMacMemory, pickDevice, pickDiscreteDevice, usableDeviceMemory } from '../src/gpu/backend.ts'
 import { adoptSource, builtBinary, cachedGenerator, discardOtherVersions, findRuntimeSync, forgetIncompatibleCache, isUsableBinary, llamaVersion, notifyRuntimeAvailable, onRuntimeAvailable, resolveRuntime, runtimePaths, sharedBuild, sourceDirectory } from '../src/gpu/build.ts'
 import { progressState } from '../src/gpu/provider.ts'
 import { audioPrompt } from '../src/gpu/server.ts'
@@ -1380,5 +1380,39 @@ describe('runnable image check', () => {
     expect(await currentPlatform('linux').isRunnableImage(script)).toBe(true)
     // An ELF image is not runnable on macOS, and the check says so per platform.
     expect(await currentPlatform('darwin').isRunnableImage(elf)).toBe(false)
+  })
+})
+
+describe('device class selection', () => {
+  const discrete = { name: 'AMD Radeon RX 7900 XTX', vramBytes: 25_753_026_560, integrated: false }
+  const apu = { name: 'AMD Radeon(TM) Graphics', vramBytes: 2_147_483_648, integrated: true }
+
+  it('prefers the discrete card under auto', () => {
+    expect(pickDevice([apu, discrete], 'auto')?.name).toBe(discrete.name)
+  })
+
+  it('falls back to the integrated part when there is nothing else', () => {
+    // A phone has only this, and refusing it would leave the plugin with no GPU at all.
+    expect(pickDevice([apu], 'auto')?.name).toBe(apu.name)
+  })
+
+  it('honours an explicit class', () => {
+    expect(pickDevice([apu, discrete], 'discrete')?.name).toBe(discrete.name)
+    expect(pickDevice([apu, discrete], 'integrated')?.name).toBe(apu.name)
+    expect(pickDevice([discrete], 'integrated')).toBeUndefined()
+    expect(pickDevice([apu], 'discrete')).toBeUndefined()
+  })
+
+  it('treats a device the driver called discrete as discrete, whatever its name', () => {
+    expect(isIntegratedDevice({ name: 'AMD Radeon Graphics', vramBytes: 1, integrated: false })).toBe(false)
+    expect(isIntegratedDevice({ name: 'AMD Ryzen 7 9700X 8-Core Processor', vramBytes: 1 })).toBe(true)
+  })
+
+  it('budgets half of system memory when a shared-memory device reports none', () => {
+    // The adapter is listed on a phone but has no heap of its own.
+    expect(usableDeviceMemory(0, 12 * 1024 ** 3, true)).toBe(6 * 1024 ** 3)
+    // A discrete card that reported nothing is not invented from system memory.
+    expect(usableDeviceMemory(0, 12 * 1024 ** 3, false)).toBe(0)
+    expect(usableDeviceMemory(2 * 1024 ** 3, 12 * 1024 ** 3, true)).toBe(2 * 1024 ** 3)
   })
 })
