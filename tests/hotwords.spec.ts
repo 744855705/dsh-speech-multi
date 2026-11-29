@@ -143,3 +143,10 @@ describe('agent vocabulary', () => {
     expect(runtime).toBeLessThan(BUILTIN_HOTWORDS.indexOf('GitHub'))
   })
 })
+
+describe('package vocabulary', () => {
+  it('names the package itself, not just the act of packaging', () => {
+    expect(BUILTIN_HOTWORDS).toContain('包名')
+    expect(BUILTIN_HOTWORDS).toContain('打包')
+  })
+})

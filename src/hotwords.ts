@@ -41,7 +41,7 @@ export const BUILTIN_HOTWORDS: readonly string[] = [
   // Version control.
   'commit', 'merge', 'rebase', 'branch', 'stash', 'tag', 'diff', 'fork', 'cherry-pick', 'pull request',
   // Build and dependencies.
-  '链接', '依赖', '快照', '缓存', '打包', '产物', '中间件', '版本号',
+  '链接', '依赖', '快照', '缓存', '打包', '产物', '中间件', '版本号', '包名',
   // Containers and deployment.
   'Docker', 'Kubernetes', 'Pod', '容器', '镜像', '编排', '灰度', '蓝绿部署', '集群', '节点', '网关', '负载均衡',
   // Data and storage.
