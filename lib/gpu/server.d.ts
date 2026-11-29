@@ -28,6 +28,8 @@ export declare class LlamaServer {
     private readonly options;
     private child;
     private portNumber;
+    /** Start in progress, shared by every caller that arrives while it runs. */
+    private starting;
     /** Marker the server substitutes with the audio; its value is random per process. */
     private marker;
     private tail;
@@ -46,6 +48,12 @@ export declare class LlamaServer {
      */
     start(signal: AbortSignal): Promise<number>;
     /**
+     * Spawn the process and wait for it to answer.
+     * @param signal - cancellation.
+     * @returns the port it listens on.
+     */
+    private spawn;
+    /**
      * Transcribe one recording over the HTTP API.
      * @param audio - WAV bytes.
      * @param signal - cancellation.
@@ -53,6 +61,16 @@ export declare class LlamaServer {
      * @throws when the server is not running or answers with an error.
      */
     transcribe(audio: Uint8Array, signal: AbortSignal): Promise<string>;
+    /**
+     * Send one minimal completion, purely to keep the device busy.
+     *
+     * On the Intel Mac Metal path the driver reclaims an idle model within about five seconds, and the
+     * next recording then pays around a second to put the weights back. One token costs milliseconds
+     * and keeps them resident. The answer is discarded: nothing here is a transcription.
+     * @param signal - cancellation.
+     * @throws when the server does not answer, so a caller can stop trying.
+     */
+    ping(signal: AbortSignal): Promise<void>;
     /**
      * Stop the process and release its memory.
      *

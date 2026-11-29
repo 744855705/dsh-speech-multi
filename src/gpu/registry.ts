@@ -32,6 +32,17 @@ interface Residency {
   busy: number
   /** Idle period in force, so a deferred release can re-arm with the same value. */
   timeoutMs: number
+  /** Timer that keeps the resident model warm, when the platform needs one. */
+  keepAlive: KeepAlive | undefined
+}
+
+/** A running keepalive loop. */
+interface KeepAlive {
+  readonly timer: ReturnType<typeof setInterval>
+  /** Consecutive failures; the loop gives up after a second one. */
+  failures: number
+  /** Set while a ping is unanswered, so a slow server does not collect a queue of them. */
+  pending: boolean
 }
 
 const ROOTS = new Map<string, Residency>()
@@ -59,7 +70,7 @@ async function recordServers(dataRoot: string): Promise<void> {
 function residencyFor(dataRoot: string): Residency {
   let existing = ROOTS.get(dataRoot)
   if (existing === undefined) {
-    existing = { active: undefined, idle: undefined, busy: 0, timeoutMs: 0 }
+    existing = { active: undefined, idle: undefined, busy: 0, timeoutMs: 0, keepAlive: undefined }
     ROOTS.set(dataRoot, existing)
   }
   return existing
@@ -104,10 +115,80 @@ export async function releaseAll(dataRoot: string): Promise<void> {
   cancelIdle(residency)
   const active = residency.active
   residency.active = undefined
+  disarmKeepAlive(residency)
   if (active !== undefined) {
     await active.server.stop()
     await recordServers(dataRoot)
   }
+}
+
+/**
+ * Start keeping the resident model warm.
+ *
+ * The ping is what stops the driver reclaiming the weights; it deliberately does not touch the idle
+ * countdown, so a model that nobody uses is still released on schedule rather than being held
+ * forever by the very mechanism meant to make it faster.
+ * @param residency - record to arm.
+ * @param seconds - interval; zero or less leaves it off.
+ */
+function armKeepAlive(residency: Residency, seconds: number): void {
+  // Re-arming on every request would reset the failure count, so a server that keeps timing out
+  // while it is being used would never reach the point of giving up.
+  if (residency.keepAlive !== undefined) return
+  if (seconds <= 0 || residency.active === undefined) return
+  const loop: KeepAlive = {
+    timer: setInterval(() => {
+      void tickKeepAlive(residency, loop)
+    }, seconds * 1000),
+    failures: 0,
+    pending: false,
+  }
+  // A background courtesy must not keep the process alive on its own.
+  loop.timer.unref?.()
+  residency.keepAlive = loop
+}
+
+/**
+ * One keepalive tick.
+ * @param residency - record being warmed.
+ * @param loop - the loop that scheduled it.
+ */
+async function tickKeepAlive(residency: Residency, loop: KeepAlive): Promise<void> {
+  const active = residency.active
+  // Skip rather than queue: a real transcription owns the server, and the ping is only a courtesy.
+  if (active === undefined || loop.pending || residency.busy > 0 || !active.server.running) return
+  loop.pending = true
+  try {
+    await active.server.ping(AbortSignal.timeout(10_000))
+    loop.failures = 0
+  } catch {
+    // A failure from a loop that has already been replaced must not cancel its successor.
+    if (residency.keepAlive !== loop) return
+    loop.failures += 1
+    // Two consecutive failures mean the server is gone; retrying would only fill the log.
+    if (loop.failures >= 2) disarmKeepAlive(residency)
+  } finally {
+    loop.pending = false
+  }
+}
+
+/**
+ * Stop the keepalive loop.
+ * @param residency - record to disarm.
+ */
+function disarmKeepAlive(residency: Residency): void {
+  const loop = residency.keepAlive
+  residency.keepAlive = undefined
+  if (loop !== undefined) clearInterval(loop.timer)
+}
+
+/**
+ * Whether a keepalive loop is running, for tests and diagnostics.
+ * @param dataRoot - plugin data directory.
+ * @returns true when one is armed.
+ */
+export function keepAliveRunning(dataRoot: string): boolean {
+  return ROOTS.get(dataRoot)?.keepAlive !== undefined
 }
 
 /**
@@ -138,6 +219,7 @@ export async function acquireGpu(
   id: string,
   create: () => LlamaServer,
   idleTimeoutMs: number,
+  keepAliveSeconds = 0,
 ): Promise<LlamaServer> {
   const residency = residencyFor(dataRoot)
   cancelIdle(residency)
@@ -154,12 +236,14 @@ export async function acquireGpu(
       throw new Error(`speech-multi ${previous.id} is still transcribing; the card cannot be switched yet`)
     }
     residency.active = undefined
+    disarmKeepAlive(residency)
     await previous.server.stop()
     await recordServers(dataRoot)
   }
   const server = residency.active?.server ?? create()
   residency.active = { id, server }
   armIdle(dataRoot, residency, idleTimeoutMs)
+  armKeepAlive(residency, keepAliveSeconds)
   return server
 }
 
@@ -187,8 +271,9 @@ export async function reserveGpu(
   id: string,
   create: () => LlamaServer,
   idleTimeoutMs: number,
+  keepAliveSeconds = 0,
 ): Promise<ServerLease> {
-  const server = await acquireGpu(dataRoot, id, create, idleTimeoutMs)
+  const server = await acquireGpu(dataRoot, id, create, idleTimeoutMs, keepAliveSeconds)
   const residency = residencyFor(dataRoot)
   residency.busy += 1
   let released = false

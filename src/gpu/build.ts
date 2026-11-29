@@ -15,7 +15,7 @@ import { assetFor, type AssetManifest } from '../runtime/assets.ts'
 import { fetchArchive } from '../runtime/prepare.ts'
 import { extractZip } from '../runtime/zip.ts'
 import { amdGpuTargets, type GpuBackend } from './backend.ts'
-import { currentPlatform } from './platform.ts'
+import { currentPlatform, terminateTree } from './platform.ts'
 
 /** Pinned runtime source, published beside the models. */
 export const LLAMA_SOURCE_ARCHIVE = 'llama.cpp-1.1.0.zip'
@@ -59,6 +59,13 @@ export interface BuildInput {
   readonly config: Config
   readonly manifest: AssetManifest
   readonly backend: GpuBackend
+  /**
+   * Name of the device the user selected.
+   *
+   * A HIP build compiles one kernel set per architecture it is told about, and asking for every
+   * architecture the toolkit knows doubles the build for cards the machine does not have.
+   */
+  readonly deviceName?: string | undefined
   readonly signal: AbortSignal
   /** Reports a human-readable step, so the settings page can show what is happening. */
   readonly onStep?: ((step: string) => void) | undefined
@@ -375,21 +382,31 @@ async function buildOnce(input: BuildInput): Promise<string> {
   }
   const build = buildDirectory(input.config, input.backend)
   const platform = currentPlatform()
+  // The build environment comes first: on Windows nmake lives inside it, so choosing a generator
+  // against the caller's PATH would miss the one that is actually available.
+  const environment = platform.buildEnvironment()
+  const generator = platform.generatorArguments(environment)
+  if (generator === undefined) {
+    // Configuring with the default generator would hand GPU sources to a compiler that cannot build
+    // them, and the failure arrives twenty minutes later with no mention of the cause.
+    throw new Error('speech-multi needs ninja or nmake to build the GPU runtime on Windows; install one and prepare again')
+  }
   await run('cmake', [
     '-S', source,
     '-B', build,
+    ...generator,
     '-DCMAKE_BUILD_TYPE=Release',
     '-DLLAMA_CURL=OFF',
     ...BACKEND_FLAGS[input.backend],
-    ...platform.configureArguments(input.backend, amdGpuTargets(platform)),
-  ], input.signal)
+    ...platform.configureArguments(input.backend, amdGpuTargets(platform, input.deviceName)),
+  ], input.signal, environment)
   // Both targets are built: the server is what runs, and the CLI is the fallback used when it
   // cannot start, so neither may be missing from a finished build.
   await run('cmake', [
     '--build', build, '-j', String(input.config.buildJobs),
     '--target', 'llama-server', 'llama-mtmd-cli',
     ...platform.buildArguments(),
-  ], input.signal)
+  ], input.signal, environment)
   const produced = await resolveRuntime(input.config, input.backend, 'server')
   if (produced === undefined) {
     throw new Error(`llama.cpp build finished without producing any of: ${runtimePaths(input.config, input.backend, 'server').join(', ')}`)
@@ -492,13 +509,20 @@ export async function adoptSource(root: string, source: string): Promise<void> {
  * @param signal - cancellation.
  * @throws when the command exits non-zero.
  */
-async function run(command: string, argv: readonly string[], signal: AbortSignal): Promise<void> {
+async function run(command: string, argv: readonly string[], signal: AbortSignal,
+  environment?: Record<string, string> | undefined): Promise<void> {
   signal.throwIfAborted()
   await new Promise<void>((resolve, reject) => {
-    const child = spawn(command, [...argv], { stdio: ['ignore', 'pipe', 'pipe'] })
+    const child = spawn(command, [...argv], {
+      stdio: ['ignore', 'pipe', 'pipe'],
+      ...environment === undefined ? {} : { env: { ...process.env, ...environment } },
+    })
     let tail = ''
     const abort = (): void => {
-      child.kill('SIGTERM')
+      // A build is a tree — cmake spawns the compiler — and signalling the parent alone leaves the
+      // children writing into the same build directory, which the next attempt then fights over.
+      if (child.pid !== undefined) void terminateTree(child.pid)
+      else child.kill('SIGTERM')
     }
     signal.addEventListener('abort', abort, { once: true })
     const collect = (chunk: Buffer): void => {

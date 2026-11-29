@@ -27,6 +27,12 @@ preparation state and idle reclaimer.
 | `multi-gpu-qwen3-06b-bf16` | Qwen3-ASR 0.6B | BF16 |
 | `multi-gpu-qwen3-06b-q8` | Qwen3-ASR 0.6B | Q8_0 |
 
+On an Intel Mac the Metal driver reclaims an idle model after a few seconds, so the next recording
+pays about a second to put the weights back. There the plugin sends the resident server a one-token
+request every `keepAliveSeconds` (three by default) to keep it busy. It never refreshes the idle
+countdown, skips while a transcription is in progress, and stops after two failures — so an unused
+model is still released on schedule.
+
 Both archives are unpacked in-process — the model archives as `tar.zst` and the runtime source as
 `zip` — so installing needs no `unzip` or `tar` on the machine, which is what Windows lacks.
 
@@ -144,6 +150,7 @@ plugin in your own profile patch, remember to remove that line when you uninstal
 | `gpuVramOverrideBytes` | — | Device memory to assume instead of the detected figure |
 | `downloadSegments` | `8` | Parallel range requests for a large archive |
 | `buildJobs` | cores, capped by memory | Compiler processes for the GPU runtime, about one per two gigabytes |
+| `keepAliveSeconds` | `0`, or `3` on an Intel Mac | Seconds between requests that keep a Metal model resident |
 
 `releaseBaseUrl` must be set to your own release before any download can succeed; the shipped
 value is a placeholder and startup rejects it.

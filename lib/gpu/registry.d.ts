@@ -25,6 +25,12 @@ export interface ResidentServer {
  */
 export declare function releaseAll(dataRoot: string): Promise<void>;
 /**
+ * Whether a keepalive loop is running, for tests and diagnostics.
+ * @param dataRoot - plugin data directory.
+ * @returns true when one is armed.
+ */
+export declare function keepAliveRunning(dataRoot: string): boolean;
+/**
  * Mark a CPU provider as the one in use.
  *
  * The reported order matters: a CPU model cannot share the device, so the GPU runtime is stopped
@@ -44,7 +50,7 @@ export declare function noteCpuUse(dataRoot: string): Promise<void>;
  * @param idleTimeoutMs - how long it may stay unused.
  * @returns the resident server.
  */
-export declare function acquireGpu(dataRoot: string, id: string, create: () => LlamaServer, idleTimeoutMs: number): Promise<LlamaServer>;
+export declare function acquireGpu(dataRoot: string, id: string, create: () => LlamaServer, idleTimeoutMs: number, keepAliveSeconds?: number): Promise<LlamaServer>;
 /** A reserved model, released when the request finishes. */
 export interface ServerLease {
     /** The resident server to talk to. */
@@ -63,7 +69,7 @@ export interface ServerLease {
  * @param idleTimeoutMs - how long it may stay unused once released.
  * @returns the lease.
  */
-export declare function reserveGpu(dataRoot: string, id: string, create: () => LlamaServer, idleTimeoutMs: number): Promise<ServerLease>;
+export declare function reserveGpu(dataRoot: string, id: string, create: () => LlamaServer, idleTimeoutMs: number, keepAliveSeconds?: number): Promise<ServerLease>;
 /**
  * Restart the idle countdown for the model in use.
  * @param dataRoot - plugin data directory.

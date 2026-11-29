@@ -76,6 +76,9 @@ export async function readZip(archive: string): Promise<ZipEntry[]> {
     const name = buffer.toString('utf8', cursor + 46, cursor + 46 + nameLength)
     cursor += 46 + nameLength + extraLength + commentLength
     if (name.endsWith('/')) continue
+    if (compressedSize === 0xffffffff || localOffset === 0xffffffff) {
+      throw new Error(`${archive} entry ${name} needs the zip64 extra field, which speech-multi does not read`)
+    }
     if (buffer.readUInt32LE(localOffset) !== LOCAL_HEADER) {
       throw new Error(`${archive} has a damaged local header for ${name}`)
     }

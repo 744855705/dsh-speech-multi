@@ -1,4 +1,4 @@
-import type { GpuBackend } from './backend.ts';
+import { type GpuBackend } from './backend.ts';
 /** One running process whose command line names a runtime this plugin starts. */
 export interface ProcessEntry {
     /** Operating-system process id. */
@@ -28,6 +28,32 @@ export interface PlatformProfile {
      * @param binary - the runtime executable.
      */
     libraryEnvironment(binary: string): Record<string, string>;
+    /**
+     * Device memory of the Vulkan adapter, when the summary does not state it.
+     *
+     * Vulkan's own summary never reports memory, so each platform has its own cheapest source: the
+     * kernel on Linux, the detailed report everywhere else.
+     * @returns bytes, or zero when nothing could be read.
+     */
+    vulkanMemory(): number;
+    /**
+     * CMake arguments that select a generator capable of compiling GPU code.
+     *
+     * The Visual Studio generator hands every `.cu` file to `cl.exe` regardless of the language the
+     * project declares, so a HIP build there fails with a hundred compiler errors instead of compiling
+     * with `hipcc`. The generators that implement CMake's HIP language are the single-configuration
+     * ones, so one of those is required.
+     * @returns generator arguments, or undefined when the platform has no usable one.
+     */
+    generatorArguments(buildEnvironment?: Record<string, string> | undefined): readonly string[] | undefined;
+    /**
+     * Environment a build needs, when the host process is not enough.
+     *
+     * Single-configuration generators on Windows need the compiler on PATH and the SDK variables set,
+     * which a process started from the desktop does not have.
+     * @returns entries to merge into the build environment, or undefined when nothing extra is needed.
+     */
+    buildEnvironment(): Record<string, string> | undefined;
     /**
      * Extra configure arguments for a backend build.
      * @param backend - backend being compiled.
@@ -171,6 +197,41 @@ export declare function listProcesses(name: string): readonly ProcessEntry[];
  * @returns true when it is gone.
  */
 export declare function terminateTree(pid: number, graceMs?: number): Promise<boolean>;
+/**
+ * Import the MSVC environment, if this machine has Visual Studio.
+ *
+ * A process started from the desktop has neither `cl.exe` on its path nor the SDK variables set, and
+ * the single-configuration generators need both. `vswhere` locates the installation and `VsDevCmd`
+ * prints the environment it would have set.
+ * @param environment - environment to search for `vswhere`.
+ * @returns the variables to merge, or undefined when Visual Studio is absent.
+ */
+export declare function windowsBuildEnvironment(environment?: NodeJS.ProcessEnv): Record<string, string> | undefined;
+/**
+ * Largest device-local heap a full `vulkaninfo` run reports.
+ *
+ * The summary says nothing about memory, and Windows has no sysfs to fall back on, so the detailed
+ * report is the only source left: each heap prints its size, and the device-local one is the card's
+ * own memory rather than host-visible staging memory.
+ * @param stdout - output of `vulkaninfo` without `--summary`.
+ * @returns bytes, or undefined when no heap was found.
+ */
+export declare function parseVulkanHeaps(stdout: string): number | undefined;
+/**
+ * Device memory from the detailed Vulkan report.
+ *
+ * The summary only describes adapters, so the sizes are read from a full run; `vulkaninfo` prints one
+ * block per memory heap and marks the device-local one.
+ * @returns bytes, or zero when the report cannot be read.
+ */
+export declare function vulkanHeapBytes(): number;
+/**
+ * Compare two version-like directory names numerically.
+ * @param left - first name.
+ * @param right - second name.
+ * @returns negative, zero or positive, as a sort comparator expects.
+ */
+export declare function compareVersions(left: string, right: string): number;
 /**
  * The profile for a platform.
  * @param platform - host platform, injectable for tests.

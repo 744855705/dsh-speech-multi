@@ -4,16 +4,16 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import { Config } from '../src/config.ts'
-import { METAL_USABLE_RATIO, detectGpu, isIntegratedName, kernelVramBytes, parseHipInfo, parseMacDevices, parseMacMemory, parseVulkanHeaps, pickDiscreteDevice } from '../src/gpu/backend.ts'
+import { METAL_USABLE_RATIO, detectGpu, isIntegratedName, kernelVramBytes, parseHipInfo, parseMacDevices, parseMacMemory, pickDiscreteDevice } from '../src/gpu/backend.ts'
 import { adoptSource, builtBinary, discardOtherVersions, findRuntimeSync, isUsableBinary, llamaVersion, notifyRuntimeAvailable, onRuntimeAvailable, resolveRuntime, runtimePaths, sharedBuild, sourceDirectory } from '../src/gpu/build.ts'
 import { progressState } from '../src/gpu/provider.ts'
 import { audioPrompt } from '../src/gpu/server.ts'
 import { BUILTIN_HOTWORDS, HOTWORD_CONFIG_LIMIT, mergeHotwords } from '../src/hotwords.ts'
-import { acquireGpu, activeGpu, noteCpuUse, reserveGpu } from '../src/gpu/registry.ts'
+import { acquireGpu, activeGpu, keepAliveRunning, noteCpuUse, releaseAll, reserveGpu } from '../src/gpu/registry.ts'
 import { cleanupOrphans, ledgerPath, looksLikeOurServer, readLedger, writeLedger } from '../src/gpu/ledger.ts'
 import { failurePath, recordFailure } from '../src/gpu/failures.ts'
-import { defaultBuildJobs } from '../src/config.ts'
-import { conventionalFor, currentPlatform, executableNames, locateTool, which } from '../src/gpu/platform.ts'
+import { defaultBuildJobs, defaultKeepAliveSeconds } from '../src/config.ts'
+import { compareVersions, conventionalFor, currentPlatform, executableNames, locateTool, parseVulkanHeaps, which, windowsBuildEnvironment } from '../src/gpu/platform.ts'
 import { delimiter } from 'node:path'
 import { deflateRawSync } from 'node:zlib'
 import { extractZip } from '../src/runtime/zip.ts'
@@ -841,7 +841,9 @@ describe('platform profiles', () => {
 
   it('names the GPU architectures only where the build needs them', () => {
     expect(currentPlatform('linux').configureArguments('hip', 'gfx1100')).toEqual([])
-    expect(currentPlatform('win32').configureArguments('hip', 'gfx1100')).toEqual(['-DAMDGPU_TARGETS=gfx1100'])
+    // Both names: llama.cpp reads the first, newer hip-config reads the second.
+    expect(currentPlatform('win32').configureArguments('hip', 'gfx1100'))
+      .toEqual(['-DAMDGPU_TARGETS=gfx1100', '-DGPU_TARGETS=gfx1100'])
     // Naming an architecture is meaningless for a backend that does not compile kernels for one.
     expect(currentPlatform('win32').configureArguments('vulkan', 'gfx1100')).toEqual([])
     expect(currentPlatform('win32').configureArguments('hip', undefined)).toEqual([])
@@ -1099,5 +1101,119 @@ describe('zip extraction', () => {
     const archive = join(root, 'evil.zip')
     await writeFile(archive, Buffer.concat([local, name, data, central, name, end]))
     await expect(extractZip(archive, join(root, 'out'))).rejects.toThrow(/escapes/u)
+  })
+})
+
+describe('keepalive policy', () => {
+  const created: string[] = []
+
+  afterEach(async () => {
+    for (const directory of created.splice(0)) await rm(directory, { recursive: true, force: true })
+  })
+
+  it('is on only where the driver reclaims an idle model', () => {
+    expect(defaultKeepAliveSeconds('darwin', 'x64')).toBe(3)
+    // Apple Silicon keeps the weights itself, and the vendor stacks elsewhere never evict them.
+    expect(defaultKeepAliveSeconds('darwin', 'arm64')).toBe(0)
+    expect(defaultKeepAliveSeconds('linux', 'x64')).toBe(0)
+    expect(defaultKeepAliveSeconds('win32', 'x64')).toBe(0)
+  })
+
+  it('runs while the server is resident and stops when it is released', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'keepalive-'))
+    created.push(root)
+    const log: string[] = []
+    const server = {
+      ping: async (): Promise<void> => {
+        log.push('ping')
+      },
+      async start(): Promise<number> {
+        return 1
+      },
+      async stop(): Promise<void> {
+        log.push('stop')
+      },
+      get running(): boolean {
+        return true
+      },
+      get pid(): number {
+        return 1
+      },
+      get port(): number {
+        return 1
+      },
+    } as never
+    await acquireGpu(root, 'gpu-a', () => server, 0, 1)
+    expect(keepAliveRunning(root)).toBe(true)
+    // The interval is a whole number of seconds.
+    await new Promise((resolve) => setTimeout(resolve, 1_300))
+    expect(log.filter((entry) => entry === 'ping').length).toBeGreaterThan(0)
+    await releaseAll(root)
+    expect(keepAliveRunning(root)).toBe(false)
+    const pings = log.filter((entry) => entry === 'ping').length
+    await new Promise((resolve) => setTimeout(resolve, 1_300))
+    expect(log.filter((entry) => entry === 'ping').length).toBe(pings)
+  })
+
+  it('never refreshes the idle countdown, so an unused model is still released', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'keepalive-'))
+    created.push(root)
+    const log: string[] = []
+    const server = {
+      ping: async (): Promise<void> => {
+        log.push('ping')
+      },
+      async start(): Promise<number> {
+        return 1
+      },
+      async stop(): Promise<void> {
+        log.push('stop')
+      },
+      get running(): boolean {
+        return true
+      },
+      get pid(): number {
+        return 1
+      },
+      get port(): number {
+        return 1
+      },
+    } as never
+    // Idle period shorter than the keepalive interval: the model must still be released.
+    await acquireGpu(root, 'gpu-a', () => server, 60, 1)
+    await new Promise((resolve) => setTimeout(resolve, 150))
+    expect(activeGpu(root)).toBeUndefined()
+    expect(log).toContain('stop')
+  })
+})
+
+describe('review findings', () => {
+  it('orders versioned install directories numerically', () => {
+    // As text, "9.1" sorts after "10.2" and the older toolkit would be chosen.
+    expect(['6.4', '7.1', '10.2'].sort(compareVersions)).toEqual(['6.4', '7.1', '10.2'])
+    expect(['10.2', '9.1'].sort(compareVersions).reverse()[0]).toBe('10.2')
+  })
+
+  it('trusts the driver when it says the device is discrete', () => {
+    // A discrete card can report a generic name; the class the driver gave must win.
+    const devices = [
+      { name: 'AMD Radeon Graphics', vramBytes: 25_753_026_560, integrated: false },
+      { name: 'AMD Radeon(TM) Graphics', vramBytes: 2_147_483_648, integrated: true },
+    ]
+    expect(pickDiscreteDevice(devices)?.name).toBe('AMD Radeon Graphics')
+  })
+
+  it('still falls back to the name when the driver gave no class', () => {
+    const devices = [
+      { name: 'AMD Ryzen 7 9700X 8-Core Processor', vramBytes: 2_147_483_648 },
+      { name: 'AMD Radeon RX 7900 XTX', vramBytes: 25_753_026_560 },
+    ]
+    expect(pickDiscreteDevice(devices)?.name).toBe('AMD Radeon RX 7900 XTX')
+  })
+
+  it('matches environment names case-insensitively, as Windows stores them', () => {
+    // The manifest lists PATH, Windows writes Path; a case-sensitive match dropped the whole path.
+    const merged = windowsBuildEnvironment({ 'ProgramFiles(x86)': '/nonexistent' })
+    expect(merged).toBeUndefined()
   })
 })

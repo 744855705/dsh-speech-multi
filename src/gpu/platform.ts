@@ -10,7 +10,7 @@
 import { execFileSync } from 'node:child_process'
 import { existsSync, readdirSync, readFileSync } from 'node:fs'
 import { delimiter, dirname, join } from 'node:path'
-import type { GpuBackend } from './backend.ts'
+import { kernelVramBytes, type GpuBackend } from './backend.ts'
 
 /** One running process whose command line names a runtime this plugin starts. */
 export interface ProcessEntry {
@@ -39,6 +39,32 @@ export interface PlatformProfile {
    * @param binary - the runtime executable.
    */
   libraryEnvironment(binary: string): Record<string, string>
+  /**
+   * Device memory of the Vulkan adapter, when the summary does not state it.
+   *
+   * Vulkan's own summary never reports memory, so each platform has its own cheapest source: the
+   * kernel on Linux, the detailed report everywhere else.
+   * @returns bytes, or zero when nothing could be read.
+   */
+  vulkanMemory(): number
+  /**
+   * CMake arguments that select a generator capable of compiling GPU code.
+   *
+   * The Visual Studio generator hands every `.cu` file to `cl.exe` regardless of the language the
+   * project declares, so a HIP build there fails with a hundred compiler errors instead of compiling
+   * with `hipcc`. The generators that implement CMake's HIP language are the single-configuration
+   * ones, so one of those is required.
+   * @returns generator arguments, or undefined when the platform has no usable one.
+   */
+  generatorArguments(buildEnvironment?: Record<string, string> | undefined): readonly string[] | undefined
+  /**
+   * Environment a build needs, when the host process is not enough.
+   *
+   * Single-configuration generators on Windows need the compiler on PATH and the SDK variables set,
+   * which a process started from the desktop does not have.
+   * @returns entries to merge into the build environment, or undefined when nothing extra is needed.
+   */
+  buildEnvironment(): Record<string, string> | undefined
   /**
    * Extra configure arguments for a backend build.
    * @param backend - backend being compiled.
@@ -182,7 +208,8 @@ export function locateTool(search: ToolSearch, environment: NodeJS.ProcessEnv = 
   for (const root of search.versionedRoots ?? []) {
     let versions: string[]
     try {
-      versions = readdirSync(root.path).sort().reverse()
+      // Numeric order: as text, "9.1" sorts after "10.2" and the older toolkit would win.
+      versions = readdirSync(root.path).sort(compareVersions).reverse()
     } catch {
       continue
     }
@@ -384,6 +411,100 @@ export async function terminateTree(pid: number, graceMs = 5_000): Promise<boole
 }
 
 /**
+ * Environment variables worth taking from a developer command prompt.
+ *
+ * Only the ones the compiler needs to find its headers, libraries and tools; the rest of the
+ * environment belongs to the caller.
+ */
+const BUILD_VARIABLES: readonly string[] = ['PATH', 'INCLUDE', 'LIB', 'LIBPATH', 'VCToolsInstallDir', 'WindowsSdkDir']
+
+/**
+ * Import the MSVC environment, if this machine has Visual Studio.
+ *
+ * A process started from the desktop has neither `cl.exe` on its path nor the SDK variables set, and
+ * the single-configuration generators need both. `vswhere` locates the installation and `VsDevCmd`
+ * prints the environment it would have set.
+ * @param environment - environment to search for `vswhere`.
+ * @returns the variables to merge, or undefined when Visual Studio is absent.
+ */
+export function windowsBuildEnvironment(environment: NodeJS.ProcessEnv = process.env): Record<string, string> | undefined {
+  const vswhere = join(environment['ProgramFiles(x86)'] ?? 'C:\\Program Files (x86)',
+    'Microsoft Visual Studio', 'Installer', 'vswhere.exe')
+  if (!existsSync(vswhere)) return undefined
+  const install = probe(vswhere, ['-latest', '-products', '*', '-property', 'installationPath'])?.trim()
+  if (install === undefined || install.length === 0) return undefined
+  const command = join(install, 'Common7', 'Tools', 'VsDevCmd.bat')
+  if (!existsSync(command)) return undefined
+  const stdout = probe('cmd.exe', ['/c', `"${command}" -arch=amd64 -host_arch=amd64 && set`])
+  if (stdout === undefined) return undefined
+  const merged: Record<string, string> = {}
+  for (const line of stdout.split(/\r?\n/u)) {
+    const separator = line.indexOf('=')
+    if (separator <= 0) continue
+    const key = line.slice(0, separator)
+    // Windows stores the search path as `Path`, so the comparison cannot be case-sensitive and the
+    // name kept is the one already in the environment, so merging actually overrides it.
+    const wanted = BUILD_VARIABLES.find((variable) => variable.toLowerCase() === key.toLowerCase())
+    if (wanted === undefined) continue
+    const existing = Object.keys(environment).find((name) => name.toLowerCase() === wanted.toLowerCase())
+    merged[existing ?? wanted] = line.slice(separator + 1)
+  }
+  return Object.keys(merged).length === 0 ? undefined : merged
+}
+
+/**
+ * Largest device-local heap a full `vulkaninfo` run reports.
+ *
+ * The summary says nothing about memory, and Windows has no sysfs to fall back on, so the detailed
+ * report is the only source left: each heap prints its size, and the device-local one is the card's
+ * own memory rather than host-visible staging memory.
+ * @param stdout - output of `vulkaninfo` without `--summary`.
+ * @returns bytes, or undefined when no heap was found.
+ */
+export function parseVulkanHeaps(stdout: string): number | undefined {
+  let largest: number | undefined
+  const blocks = stdout.split(/memoryHeaps\[\d+\]:/u).slice(1)
+  for (const block of blocks) {
+    if (!block.includes('DEVICE_LOCAL')) continue
+    const size = /size\s*=\s*(\d+)/u.exec(block)?.[1]
+    if (size === undefined) continue
+    const bytes = Number(size)
+    if (!Number.isFinite(bytes) || bytes <= 0) continue
+    if (largest === undefined || bytes > largest) largest = bytes
+  }
+  return largest
+}
+
+/**
+ * Device memory from the detailed Vulkan report.
+ *
+ * The summary only describes adapters, so the sizes are read from a full run; `vulkaninfo` prints one
+ * block per memory heap and marks the device-local one.
+ * @returns bytes, or zero when the report cannot be read.
+ */
+export function vulkanHeapBytes(): number {
+  const stdout = probe('vulkaninfo', [])
+  return stdout === undefined ? 0 : parseVulkanHeaps(stdout) ?? 0
+}
+
+/**
+ * Compare two version-like directory names numerically.
+ * @param left - first name.
+ * @param right - second name.
+ * @returns negative, zero or positive, as a sort comparator expects.
+ */
+export function compareVersions(left: string, right: string): number {
+  const parts = (value: string): number[] => value.split(/[.\-_]/u).map((part) => Number.parseInt(part, 10))
+  const a = parts(left)
+  const b = parts(right)
+  for (let index = 0; index < Math.max(a.length, b.length); index += 1) {
+    const difference = (a[index] ?? 0) - (b[index] ?? 0)
+    if (difference !== 0 && Number.isFinite(difference)) return difference
+  }
+  return left.localeCompare(right)
+}
+
+/**
  * The profile for a platform.
  * @param platform - host platform, injectable for tests.
  * @returns the matching profile.
@@ -395,8 +516,11 @@ export function currentPlatform(platform: NodeJS.Platform = process.platform): P
 /** Linux: the sinks the plugin was first written against. */
 const LINUX: PlatformProfile = {
   id: 'linux',
+  vulkanMemory: () => kernelVramBytes() || vulkanHeapBytes(),
   executableSuffix: '',
   minimumBinaryBytes: 1,
+  generatorArguments: () => [],
+  buildEnvironment: () => undefined,
   rocmBin: () => rocmBin(process.env, 'linux'),
   cudaBin: () => cudaBin(process.env, 'linux'),
   vulkanTools: () => vulkanTools(process.env, 'linux'),
@@ -421,8 +545,11 @@ const LINUX: PlatformProfile = {
 /** macOS: Metal ships with the system, there is no toolchain to look for. */
 const DARWIN: PlatformProfile = {
   id: 'darwin',
+  vulkanMemory: () => vulkanHeapBytes(),
   executableSuffix: '',
   minimumBinaryBytes: 1,
+  generatorArguments: () => [],
+  buildEnvironment: () => undefined,
   rocmBin: () => undefined,
   cudaBin: () => undefined,
   vulkanTools: () => ({ glslc: undefined, vulkaninfo: undefined }),
@@ -437,7 +564,18 @@ const DARWIN: PlatformProfile = {
 /** Windows: executable suffix, PATH lookup, multi-config CMake, taskkill. */
 const WINDOWS: PlatformProfile = {
   id: 'win32',
+  vulkanMemory: () => vulkanHeapBytes(),
   executableSuffix: '.exe',
+  // Ninja first because it is a single command, then the makefile generator that ships with MSVC.
+  generatorArguments: (buildEnvironment) => {
+    // Searched against the build environment, because that is where nmake appears.
+    const searchPath = buildEnvironment?.PATH ?? buildEnvironment?.Path ?? process.env.PATH
+    const environment = { ...process.env, ...buildEnvironment, PATH: searchPath }
+    if (which('ninja', environment, 'win32') !== undefined) return ['-G', 'Ninja']
+    if (which('nmake', environment, 'win32') !== undefined) return ['-G', 'NMake Makefiles']
+    return undefined
+  },
+  buildEnvironment: () => windowsBuildEnvironment(),
   // Windows treats any existing file as executable, so a truncated link would pass the permission
   // check; a real runtime is megabytes.
   minimumBinaryBytes: 1024 * 1024,
@@ -447,8 +585,11 @@ const WINDOWS: PlatformProfile = {
   libraryEnvironment: (binary) => libraryPath('PATH', ';', binary),
   // HIP builds every architecture by default on Windows, which is minutes of work per card nobody
   // owns; the target is named explicitly instead.
-  configureArguments: (backend, amdTargets) =>
-    backend === 'hip' && amdTargets !== undefined ? [`-DAMDGPU_TARGETS=${amdTargets}`] : [],
+  // Two names for the same thing: llama.cpp reads AMDGPU_TARGETS, and newer hip-config reads
+  // GPU_TARGETS and warns that the first is deprecated.
+  configureArguments: (backend, amdTargets) => backend === 'hip' && amdTargets !== undefined
+    ? [`-DAMDGPU_TARGETS=${amdTargets}`, `-DGPU_TARGETS=${amdTargets}`]
+    : [],
   // Visual Studio generators ignore CMAKE_BUILD_TYPE and want the configuration at build time.
   buildArguments: () => ['--config', 'Release'],
   commandLine: (pid) => listProcesses('llama-server').find((entry) => entry.pid === pid)?.commandLine,

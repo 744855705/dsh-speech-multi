@@ -216,7 +216,7 @@ export class GpuProvider implements SpeechPreparation {
         threads: this.config.threads,
         hotwords: this.config.hotwordsEnabled ? mergeHotwords(this.config.hotwords) : [],
         onLog: (line) => this.ctx.logger.debug?.(`speech-multi ${this.spec.id}: ${line}`),
-      }), this.config.idleTimeoutMs)
+      }), this.config.idleTimeoutMs, this.config.keepAliveSeconds)
       try {
         if (!lease.server.running) await lease.server.start(signal)
         touchGpu(this.config.dataRoot, this.config.idleTimeoutMs)
@@ -273,6 +273,7 @@ export class GpuProvider implements SpeechPreparation {
         config: this.config,
         manifest: this.manifest,
         backend: this.device.backend,
+        deviceName: this.device.name,
         signal,
         onStep: (step) => {
           if (step === 'download') this.download = { resource: LLAMA_SOURCE_ARCHIVE, completedBytes: 0 }

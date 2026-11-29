@@ -100,6 +100,15 @@ export interface Config {
     /** An already-built `llama-mtmd-cli`; setting it skips compiling the runtime. */
     gpuBinary?: string | undefined;
     /**
+     * Seconds between minimal requests that keep a GPU model resident.
+     *
+     * On Intel Macs the Metal driver reclaims the weights about five seconds after the last GPU
+     * command, so the next recording pays roughly a second to load them again. A one-token request
+     * costs milliseconds and keeps them in place. Zero disables it; the default is on only where that
+     * reclamation happens.
+     */
+    keepAliveSeconds: number;
+    /**
      * Device memory to assume instead of the detected figure.
      *
      * The detection estimates how much of the nominal memory a model may use; on a small card that
@@ -115,6 +124,17 @@ export interface Config {
      */
     gpuBackend?: GpuBackend | undefined;
 }
+/**
+ * Keepalive interval appropriate for this machine.
+ *
+ * Only the Intel Mac Metal path needs it: the driver there reclaims an idle model, which costs about
+ * a second on the next recording. Apple Silicon and the vendor stacks on other systems keep the
+ * weights themselves, so the default is off rather than paying to hold memory nobody asked for.
+ * @param platform - host platform.
+ * @param architecture - host architecture.
+ * @returns seconds between keepalive requests, or zero when it is not needed.
+ */
+export declare function defaultKeepAliveSeconds(platform?: NodeJS.Platform, architecture?: string): number;
 /**
  * Compiler processes to use by default.
  *

@@ -23,6 +23,13 @@ export interface BuildInput {
     readonly config: Config;
     readonly manifest: AssetManifest;
     readonly backend: GpuBackend;
+    /**
+     * Name of the device the user selected.
+     *
+     * A HIP build compiles one kernel set per architecture it is told about, and asking for every
+     * architecture the toolkit knows doubles the build for cards the machine does not have.
+     */
+    readonly deviceName?: string | undefined;
     readonly signal: AbortSignal;
     /** Reports a human-readable step, so the settings page can show what is happening. */
     readonly onStep?: ((step: string) => void) | undefined;

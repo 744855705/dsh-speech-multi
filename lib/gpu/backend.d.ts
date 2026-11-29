@@ -45,16 +45,6 @@ export declare function pickDiscreteDevice(devices: readonly RawDevice[]): RawDe
  */
 export declare function parseHipInfo(stdout: string): readonly RawDevice[] | undefined;
 /**
- * Largest device-local heap a full `vulkaninfo` run reports.
- *
- * The summary says nothing about memory, and Windows has no sysfs to fall back on, so the detailed
- * report is the only source left: each heap prints its size, and the device-local one is the card's
- * own memory rather than host-visible staging memory.
- * @param stdout - output of `vulkaninfo` without `--summary`.
- * @returns bytes, or undefined when no heap was found.
- */
-export declare function parseVulkanHeaps(stdout: string): number | undefined;
-/**
  * Parse the memory string the macOS profiler prints, such as `4 GB` or `1536 MB`.
  *
  * The units are binary on this platform, and the difference matters: reading "4 GB" as four billion
@@ -108,4 +98,4 @@ export declare function detectGpu(prefer?: GpuBackend | undefined, platform?: Pl
  * @param platform - profile supplying the tool location.
  * @returns the architecture list, or undefined when it cannot be read.
  */
-export declare function amdGpuTargets(platform?: PlatformProfile): string | undefined;
+export declare function amdGpuTargets(platform?: PlatformProfile, deviceName?: string | undefined): string | undefined;
