@@ -100,3 +100,21 @@ describe('dictation command vocabulary', () => {
     expect(prompt.startsWith('执行、确认、取消')).toBe(true)
   })
 })
+
+describe('developer tools group', () => {
+  it('names the tools people say, and nothing they do not', () => {
+    for (const tool of ['GitHub', 'IDEA', 'WebStorm', 'DataGrip', 'npm', 'pnpm', 'uv', 'Gradle', 'Maven',
+      'CMake', 'Ninja', 'GCC', 'Clang', 'curl', 'htop', 'Xcode', 'Android Studio', 'Postman',
+      'Insomnia', 'Wireshark', 'Proxyman', 'Charles', 'DBeaver', 'Navicat', 'RedisInsight']) {
+      expect(BUILTIN_HOTWORDS).toContain(tool)
+    }
+    // Removed on request: the list keeps only terms the user wants biased.
+    expect(BUILTIN_HOTWORDS).not.toContain('GitLab')
+    expect(BUILTIN_HOTWORDS).not.toContain('VSCode')
+  })
+
+  it('ends the AI list with the runtime this plugin drives', () => {
+    const index = BUILTIN_HOTWORDS.indexOf('llama.cpp')
+    expect(index).toBeGreaterThan(BUILTIN_HOTWORDS.indexOf('转写'))
+  })
+})

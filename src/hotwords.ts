@@ -53,7 +53,7 @@ export const BUILTIN_HOTWORDS: readonly string[] = [
   'benchmark', '单元测试', '集成测试', '压测', '回归', '埋点', '告警', '日志', '堆栈',
   '超时', '并发', '线程池', '死锁', '降级', '熔断',
   // Terms and tools.
-  'GitHub', 'GitLab', 'VSCode', 'CLI', 'API', 'SDK', 'JSON', 'YAML', 'HTTP', 'REST',
+  'CLI', 'API', 'SDK', 'JSON', 'YAML', 'HTTP', 'REST',
   'gRPC', 'WebSocket', '前端', '后端', '接口', '序列化',
   // 版本控制与协作.
   'worktree', 'reflog', 'force push', 'squash', 'cherry pick', 'code review',
@@ -95,7 +95,7 @@ export const BUILTIN_HOTWORDS: readonly string[] = [
   '推理框架', '推理服务', '上下文长度', '提示词工程', '少样本', '零样本',
   '思维链', '温度参数', 'beam search', 'token', 'tokenizer', '嵌入模型',
   '向量数据库', 'RAG', 'rerank', 'LoRA', 'SFT', 'RLHF',
-  'KV 缓存', '量化感知训练', '多模态', '语音识别', '转写',
+  'KV 缓存', '量化感知训练', '多模态', '语音识别', '转写', 'llama.cpp',
   // Frontend.
   'Webpack', 'Vite', '首屏', '水合', '虚拟 DOM', '状态管理',
   '组件化', '响应式', '打包体积', '懒加载', '服务端渲染', '跨域',
@@ -110,6 +110,12 @@ export const BUILTIN_HOTWORDS: readonly string[] = [
   '回滚预案', '变更窗口',
   // Languages and frameworks.
   'Python', 'JavaScript', 'TypeScript', 'Rust', 'Go', 'Java', 'React', 'Vue', 'Node', 'ONNX', 'WebAssembly',
+  // Developer tools, by the names people actually say.
+  'GitHub', 'IDEA', 'WebStorm', 'DataGrip',
+  'npm', 'pnpm', 'uv', 'Gradle', 'Maven', 'CMake', 'Ninja',
+  'GCC', 'Clang', 'curl', 'htop',
+  'Xcode', 'Android Studio',
+  'Postman', 'Insomnia', 'Wireshark', 'Proxyman', 'Charles', 'DBeaver', 'Navicat', 'RedisInsight',
   // The name of this feature itself, which dictation keeps mangling.
   '热词',
 ]
