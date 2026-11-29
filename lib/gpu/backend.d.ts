@@ -5,6 +5,15 @@ export type GpuBackend = 'metal' | 'hip' | 'cuda' | 'vulkan';
 export interface GpuDevice {
     /** Backend to build llama.cpp with. */
     readonly backend: GpuBackend;
+    /**
+     * What the device can do, when it was determined.
+     *
+     * Absent means unknown, and unknown never restricts the catalogue: only a device that definitely
+     * lacks a feature is treated as unable to run the models that need it.
+     */
+    readonly capabilities?: {
+        readonly integerDotProduct?: boolean | undefined;
+    } | undefined;
     /** Total device memory in bytes; 0 when the driver will not say. */
     readonly vramBytes: number;
     /** Driver-provided device name, for the log line only. */

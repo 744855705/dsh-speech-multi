@@ -25,9 +25,10 @@ import type { GpuDevice } from './backend.ts'
 import { installedGpuFiles, resolveGpuFiles, type GpuFilePaths } from './files.ts'
 import { transcribeWithLlama } from './run.ts'
 import { LlamaServer } from './server.ts'
-import { reserveGpu, touchGpu } from './registry.ts'
+import { releaseAll, reserveGpu, touchGpu } from './registry.ts'
+import { hostProfile } from './host.ts'
 import { recordFailure } from './failures.ts'
-import type { GpuModelSpec } from './spec.ts'
+import { unsupportedReason, type GpuModelSpec } from './spec.ts'
 import type { AssetManifest } from '../runtime/assets.ts'
 
 /**
@@ -64,10 +65,14 @@ const LONGEST_RECORDING_SECONDS = 300
 const STEP_KINDS = ['check', 'model', 'verify', 'load'] as const
 
 /** Info the settings page renders for one GPU model. */
-export function gpuProviderInfo(spec: GpuModelSpec): SpeechProviderInfo {
+export function gpuProviderInfo(spec: GpuModelSpec,
+  capabilities?: { readonly integerDotProduct?: boolean | undefined } | undefined): SpeechProviderInfo {
+  const reason = unsupportedReason(spec, capabilities)
   return {
     id: spec.id as never,
-    name: spec.label,
+    // A device that cannot run the quantised kernels is named as such rather than hidden: the
+    // choice stays with the user, who may prefer a slower correct answer to no answer.
+    name: reason === undefined ? spec.label : `${spec.label} — ${reason}`,
     location: 'host-local',
     languages: ['auto', 'zh', 'en'],
     setupEstimate: {
@@ -214,7 +219,10 @@ export class GpuProvider implements SpeechPreparation {
         binary,
         files,
         threads: this.config.threads,
-        hotwords: this.config.hotwordsEnabled ? mergeHotwords(this.config.hotwords) : [],
+        tuning: hostProfile(this.config).serverTuning(),
+        hotwords: this.config.hotwordsEnabled
+          ? hostProfile(this.config).hotwordLimit(mergeHotwords(this.config.hotwords))
+          : [],
         onLog: (line) => this.ctx.logger.debug?.(`speech-multi ${this.spec.id}: ${line}`),
       }), this.config.idleTimeoutMs, this.config.keepAliveSeconds)
       try {
@@ -229,9 +237,18 @@ export class GpuProvider implements SpeechPreparation {
       }
     } catch (error) {
       if (signal.aborted) throw error
+      // A device that lost its context answers every later request the same way; stopping the server
+      // lets the next attempt start clean instead of repeating the failure.
+      await releaseAll(this.config.dataRoot).catch(() => undefined)
       this.ctx.logger.warn(`speech-multi ${this.spec.id} resident server unavailable, transcribing in batch: ${String(error)}`)
+      // The batch path reads the same configuration the server did, so a missing runtime is the same
+      // failure; naming both paths is what makes the message actionable instead of an empty spawn.
+      const batch = await resolveRuntime(this.config, this.device.backend, 'batch')
+      if (batch === undefined) {
+        throw new Error(`speech-multi has no batch runtime for ${this.device.backend}; set gpuBinary or gpuRuntimeDir`)
+      }
       return await transcribeWithLlama({
-        binary: await resolveRuntime(this.config, this.device.backend, 'batch') ?? '',
+        binary: batch,
         files,
         audio: input.audio,
         audioSeconds,

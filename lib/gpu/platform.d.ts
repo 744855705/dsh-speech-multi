@@ -22,7 +22,39 @@ export interface ConfigureContext {
 /** Everything the GPU path needs from the operating system. */
 export interface PlatformProfile {
     /** Platform id, for logs and tests. */
-    readonly id: 'linux' | 'darwin' | 'win32';
+    readonly id: 'linux' | 'darwin' | 'win32' | 'android';
+    /**
+     * Whether a runtime is compiled here or supplied ready-made.
+     *
+     * Where the driver is only reachable through a loader the build host cannot use, compiling
+     * produces a binary that never sees the GPU, so the runtime has to come from outside.
+     */
+    readonly runtimeSource: 'build' | 'external';
+    /**
+     * Extra environment for probe commands.
+     *
+     * A probe on a platform whose loader differs from the host's needs to be told where the driver
+     * libraries are; everywhere else this is empty.
+     * @param runtimeDirectory - unpacked runtime, when one is configured.
+     */
+    probeEnvironment(runtimeDirectory?: string | undefined): Record<string, string>;
+    /**
+     * Extra arguments for the resident server.
+     *
+     * Only platforms with a known driver quirk set these; an empty object adds nothing.
+     */
+    serverTuning(): {
+        readonly ubatch?: number | undefined;
+        readonly warmup?: boolean | undefined;
+    };
+    /**
+     * Terms to actually send to a model.
+     *
+     * A long list costs prompt tokens the device may not have; platforms where that matters trim it,
+     * and everywhere else the list passes through unchanged.
+     * @param terms - merged hotword list.
+     */
+    hotwordLimit(terms: readonly string[]): readonly string[];
     /** Suffix an executable carries here. */
     readonly executableSuffix: string;
     /**
@@ -107,6 +139,7 @@ export interface PlatformProfile {
  */
 export declare function probe(command: string, argv: readonly string[], options?: {
     readonly windowsVerbatimArguments?: boolean;
+    readonly env?: Record<string, string>;
 }): string | undefined;
 /**
  * Look a command up the way the shell would.
@@ -245,7 +278,18 @@ export declare function parseVulkanHeaps(stdout: string): number | undefined;
  * block per memory heap and marks the device-local one.
  * @returns bytes, or zero when the report cannot be read.
  */
-export declare function vulkanHeapBytes(): number;
+export declare function vulkanHeapBytes(tool?: string | undefined, environment?: Record<string, string>): number;
+/**
+ * Read the integer-dot-product feature of the Vulkan device.
+ *
+ * Without it a quantised model produces garbage rather than an error, so the models that need it are
+ * marked unusable instead of failing mid-recognition. Absent from the report means unknown, which is
+ * treated as supported: only a definite `false` restricts the catalogue.
+ * @param tool - vulkaninfo executable.
+ * @param environment - environment the probe needs.
+ * @returns false when the device definitely lacks the feature, true or undefined otherwise.
+ */
+export declare function vulkanIntegerDotProduct(tool?: string | undefined, environment?: Record<string, string>): boolean | undefined;
 /**
  * Whether a file is a Windows executable or DLL.
  *
@@ -268,3 +312,5 @@ export declare function compareVersions(left: string, right: string): number;
  * @returns the matching profile.
  */
 export declare function currentPlatform(platform?: NodeJS.Platform): PlatformProfile;
+/** Linux: the sinks the plugin was first written against. */
+export declare const LINUX: PlatformProfile;

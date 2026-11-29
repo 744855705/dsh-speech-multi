@@ -148,7 +148,7 @@ export async function resolveRuntime(config: Config, backend: GpuBackend, kind: 
   const key = `${config.dataRoot}|${backend}|${kind}`
   const cached = RESOLVED.get(key)
   if (cached !== undefined && (await isUsableBinary(cached))) return cached
-  for (const candidate of runtimePaths(config, backend, kind)) {
+  for (const candidate of runtimeCandidates(config, backend, kind)) {
     if (await isUsableBinary(candidate)) {
       RESOLVED.set(key, candidate)
       return candidate
@@ -159,13 +159,36 @@ export async function resolveRuntime(config: Config, backend: GpuBackend, kind: 
 }
 
 /**
+ * Everything a runtime may be, in the order it should be tried.
+ *
+ * An explicitly configured binary wins: on a machine that cannot build one, that is the only path
+ * that works, and the batch fallback used to ignore it and hand an empty string to a spawn.
+ * @param config - plugin configuration.
+ * @param backend - backend it serves.
+ * @param kind - which runtime.
+ * @returns candidate paths, most specific first.
+ */
+export function runtimeCandidates(config: Config, backend: GpuBackend, kind: RuntimeKind): string[] {
+  const supplied = config.gpuBinary
+  const runtime = config.gpuRuntimeDir
+  const stem = RUNTIME_STEMS[kind]
+  const suffix = currentPlatform().executableSuffix
+  return [
+    ...supplied === undefined ? [] : [supplied],
+    ...runtime === undefined ? [] : [join(runtime, 'bin', `${stem}${suffix}`)],
+    ...runtimePaths(config, backend, kind),
+  ]
+}
+
+/**
  * The path the build is expected to produce.
  * @param config - plugin configuration.
  * @param backend - backend it was built for.
  * @returns the preferred path, whether or not it exists.
  */
 export function builtBinary(config: Config, backend: GpuBackend): string {
-  return runtimePaths(config, backend, 'server')[0] ?? join(buildDirectory(config, backend), 'bin', 'llama-server')
+  return runtimeCandidates(config, backend, 'server')[0]
+    ?? join(buildDirectory(config, backend), 'bin', 'llama-server')
 }
 
 /**
@@ -175,7 +198,8 @@ export function builtBinary(config: Config, backend: GpuBackend): string {
  * @returns the absolute path to `llama-mtmd-cli`.
  */
 export function batchBinary(config: Config, backend: GpuBackend): string {
-  return runtimePaths(config, backend, 'batch')[0] ?? join(buildDirectory(config, backend), 'bin', 'llama-mtmd-cli')
+  return runtimeCandidates(config, backend, 'batch')[0]
+    ?? join(buildDirectory(config, backend), 'bin', 'llama-mtmd-cli')
 }
 
 /**
@@ -432,6 +456,18 @@ async function buildOnce(input: BuildInput): Promise<string> {
   }
   const build = buildDirectory(input.config, input.backend)
   const platform = currentPlatform()
+  if (platform.runtimeSource === 'external') {
+    // Compiling here would produce a binary that binds this host's loader and never sees the GPU,
+    // so a supplied runtime is required and its absence is reported as such.
+    const supplied = await resolveRuntime(input.config, input.backend, 'server')
+      ?? await resolveRuntime(input.config, input.backend, 'batch')
+    if (supplied === undefined) {
+      throw new Error('speech-multi needs a supplied GPU runtime on this host: set gpuRuntimeDir or gpuBinary')
+    }
+    input.onStep?.('done')
+    notifyRuntimeAvailable()
+    return supplied
+  }
   // The build environment comes first: on Windows nmake lives inside it, so choosing a generator
   // against the caller's PATH would miss the one that is actually available.
   const environment = platform.buildEnvironment()

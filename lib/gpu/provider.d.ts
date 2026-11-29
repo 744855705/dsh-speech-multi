@@ -9,7 +9,7 @@ import type { Context } from '@deepseek-ai/cordis';
 import type { SpeechPreparation, SpeechPreparationOptions, SpeechPreparationState, SpeechProviderInfo, SpeechInput, Transcript } from '@deepseek-ai/dsh-experimental-speech-to-text/types';
 import type { Config } from '../config.ts';
 import type { GpuDevice } from './backend.ts';
-import type { GpuModelSpec } from './spec.ts';
+import { type GpuModelSpec } from './spec.ts';
 import type { AssetManifest } from '../runtime/assets.ts';
 /**
  * Turn the two concurrent jobs into one preparation state.
@@ -28,7 +28,9 @@ export declare function progressState(download: {
     readonly totalBytes?: number | undefined;
 } | undefined, buildStartedAt: number): SpeechPreparationState;
 /** Info the settings page renders for one GPU model. */
-export declare function gpuProviderInfo(spec: GpuModelSpec): SpeechProviderInfo;
+export declare function gpuProviderInfo(spec: GpuModelSpec, capabilities?: {
+    readonly integerDotProduct?: boolean | undefined;
+} | undefined): SpeechProviderInfo;
 /** One GPU-backed recognizer. */
 export declare class GpuProvider implements SpeechPreparation {
     private readonly ctx;

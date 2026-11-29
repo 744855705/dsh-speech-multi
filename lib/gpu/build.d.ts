@@ -73,6 +73,17 @@ export declare function findRuntimeSync(config: Config, backend: GpuBackend, kin
  */
 export declare function resolveRuntime(config: Config, backend: GpuBackend, kind: RuntimeKind): Promise<string | undefined>;
 /**
+ * Everything a runtime may be, in the order it should be tried.
+ *
+ * An explicitly configured binary wins: on a machine that cannot build one, that is the only path
+ * that works, and the batch fallback used to ignore it and hand an empty string to a spawn.
+ * @param config - plugin configuration.
+ * @param backend - backend it serves.
+ * @param kind - which runtime.
+ * @returns candidate paths, most specific first.
+ */
+export declare function runtimeCandidates(config: Config, backend: GpuBackend, kind: RuntimeKind): string[];
+/**
  * The path the build is expected to produce.
  * @param config - plugin configuration.
  * @param backend - backend it was built for.

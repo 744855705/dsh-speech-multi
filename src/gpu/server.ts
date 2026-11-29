@@ -41,6 +41,8 @@ export interface ServerOptions {
   readonly onLog?: ((line: string) => void) | undefined
   /** Terms to bias towards; already trimmed to the prompt limit by the caller. */
   readonly hotwords?: readonly string[] | undefined
+  /** Driver-specific arguments; absent means the defaults are fine. */
+  readonly tuning?: { readonly ubatch?: number | undefined; readonly warmup?: boolean | undefined } | undefined
 }
 
 /**
@@ -174,6 +176,10 @@ export class LlamaServer {
       '-c', String(CONTEXT_LONG),
       '-t', String(this.options.threads),
       '--no-webui',
+      // Driver quirks are the platform's business: only one that needs them supplies them, so the
+      // command line on every other platform is unchanged.
+      ...this.options.tuning?.ubatch === undefined ? [] : ['-ub', String(this.options.tuning.ubatch)],
+      ...this.options.tuning?.warmup === false ? ['--no-warmup'] : [],
     ], {
       stdio: ['ignore', 'pipe', 'pipe'],
       env: { ...process.env, ...libraryEnvironment(this.options.binary) },

@@ -38,7 +38,36 @@ export interface ConfigureContext {
 /** Everything the GPU path needs from the operating system. */
 export interface PlatformProfile {
   /** Platform id, for logs and tests. */
-  readonly id: 'linux' | 'darwin' | 'win32'
+  readonly id: 'linux' | 'darwin' | 'win32' | 'android'
+  /**
+   * Whether a runtime is compiled here or supplied ready-made.
+   *
+   * Where the driver is only reachable through a loader the build host cannot use, compiling
+   * produces a binary that never sees the GPU, so the runtime has to come from outside.
+   */
+  readonly runtimeSource: 'build' | 'external'
+  /**
+   * Extra environment for probe commands.
+   *
+   * A probe on a platform whose loader differs from the host's needs to be told where the driver
+   * libraries are; everywhere else this is empty.
+   * @param runtimeDirectory - unpacked runtime, when one is configured.
+   */
+  probeEnvironment(runtimeDirectory?: string | undefined): Record<string, string>
+  /**
+   * Extra arguments for the resident server.
+   *
+   * Only platforms with a known driver quirk set these; an empty object adds nothing.
+   */
+  serverTuning(): { readonly ubatch?: number | undefined; readonly warmup?: boolean | undefined }
+  /**
+   * Terms to actually send to a model.
+   *
+   * A long list costs prompt tokens the device may not have; platforms where that matters trim it,
+   * and everywhere else the list passes through unchanged.
+   * @param terms - merged hotword list.
+   */
+  hotwordLimit(terms: readonly string[]): readonly string[]
   /** Suffix an executable carries here. */
   readonly executableSuffix: string
   /**
@@ -120,13 +149,15 @@ export interface PlatformProfile {
  * @returns standard output, or undefined when the command is missing or fails.
  */
 export function probe(command: string, argv: readonly string[],
-  options: { readonly windowsVerbatimArguments?: boolean } = {}): string | undefined {
+  options: { readonly windowsVerbatimArguments?: boolean; readonly env?: Record<string, string> } = {}): string | undefined {
   try {
+    const { env, ...rest } = options
     return execFileSync(command, [...argv], {
       encoding: 'utf8',
       timeout: 20_000,
       stdio: ['ignore', 'pipe', 'ignore'],
-      ...options,
+      ...rest,
+      ...env === undefined ? {} : { env: { ...process.env, ...env } },
     })
   } catch {
     return undefined
@@ -518,9 +549,31 @@ export function parseVulkanHeaps(stdout: string): number | undefined {
  * block per memory heap and marks the device-local one.
  * @returns bytes, or zero when the report cannot be read.
  */
-export function vulkanHeapBytes(): number {
-  const stdout = probe('vulkaninfo', [])
+export function vulkanHeapBytes(tool?: string | undefined,
+  environment: Record<string, string> = {}): number {
+  const command = tool ?? 'vulkaninfo'
+  const stdout = probe(command, [], { env: environment })
   return stdout === undefined ? 0 : parseVulkanHeaps(stdout) ?? 0
+}
+
+/**
+ * Read the integer-dot-product feature of the Vulkan device.
+ *
+ * Without it a quantised model produces garbage rather than an error, so the models that need it are
+ * marked unusable instead of failing mid-recognition. Absent from the report means unknown, which is
+ * treated as supported: only a definite `false` restricts the catalogue.
+ * @param tool - vulkaninfo executable.
+ * @param environment - environment the probe needs.
+ * @returns false when the device definitely lacks the feature, true or undefined otherwise.
+ */
+export function vulkanIntegerDotProduct(tool?: string | undefined,
+  environment: Record<string, string> = {}): boolean | undefined {
+  const command = tool ?? 'vulkaninfo'
+  const stdout = probe(command, [], { env: environment })
+  if (stdout === undefined) return undefined
+  const value = /shaderIntegerDotProduct\s*=\s*(\w+)/iu.exec(stdout)?.[1]?.toLowerCase()
+  if (value === undefined) return undefined
+  return value === 'true' ? true : value === 'false' ? false : undefined
 }
 
 /** Magic bytes that start an ELF image. */
@@ -617,8 +670,12 @@ export function currentPlatform(platform: NodeJS.Platform = process.platform): P
 }
 
 /** Linux: the sinks the plugin was first written against. */
-const LINUX: PlatformProfile = {
+export const LINUX: PlatformProfile = {
   id: 'linux',
+  runtimeSource: 'build',
+  probeEnvironment: () => ({}),
+  serverTuning: () => ({}),
+  hotwordLimit: (terms) => terms,
   vulkanMemory: () => kernelVramBytes() || vulkanHeapBytes(),
   executableSuffix: '',
   isRunnableImage: async (path) => await hasImage(path, ELF_MAGIC, '#!'),
@@ -648,6 +705,10 @@ const LINUX: PlatformProfile = {
 /** macOS: Metal ships with the system, there is no toolchain to look for. */
 const DARWIN: PlatformProfile = {
   id: 'darwin',
+  runtimeSource: 'build',
+  probeEnvironment: () => ({}),
+  serverTuning: () => ({}),
+  hotwordLimit: (terms) => terms,
   vulkanMemory: () => vulkanHeapBytes(),
   executableSuffix: '',
   isRunnableImage: async (path) => await hasImage(path, MACHO_MAGICS, '#!'),
@@ -667,6 +728,10 @@ const DARWIN: PlatformProfile = {
 /** Windows: executable suffix, PATH lookup, multi-config CMake, taskkill. */
 const WINDOWS: PlatformProfile = {
   id: 'win32',
+  runtimeSource: 'build',
+  probeEnvironment: () => ({}),
+  serverTuning: () => ({}),
+  hotwordLimit: (terms) => terms,
   vulkanMemory: () => vulkanHeapBytes(),
   executableSuffix: '.exe',
   isRunnableImage: async (path) => await hasPortableExecutable(path),

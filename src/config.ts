@@ -142,6 +142,14 @@ export interface Config {
    */
   gpuDeviceClass: 'auto' | 'discrete' | 'integrated'
   /**
+   * An already unpacked GPU runtime, with its binaries in `bin` and its libraries in `lib`.
+   *
+   * Set where the machine cannot build one — a phone, whose Vulkan driver is only reachable through
+   * the Android loader — so the plugin uses what is there instead of compiling something that would
+   * never see the GPU.
+   */
+  gpuRuntimeDir?: string | undefined
+  /**
    * Device memory to assume instead of the detected figure.
    *
    * The detection estimates how much of the nominal memory a model may use; on a small card that
@@ -228,6 +236,7 @@ export const Config: z<Partial<Config>, Config> = z.object({
   gpuBinary: z.union([z.string().min(1), z.const(undefined)]),
   keepAliveSeconds: z.natural().max(60).default(defaultKeepAliveSeconds()),
   gpuDeviceClass: z.union([z.const('auto'), z.const('discrete'), z.const('integrated')]).default('auto'),
+  gpuRuntimeDir: z.union([z.string().min(1), z.const(undefined)]),
   gpuBackend: z.union([z.const('metal'), z.const('hip'), z.const('cuda'), z.const('vulkan'), z.const(undefined)]),
   gpuVramOverrideBytes: z.union([z.natural(), z.const(undefined)]),
 })

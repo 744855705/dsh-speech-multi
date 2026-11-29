@@ -20,6 +20,7 @@ import { runnableGpuModels } from './gpu/spec.ts'
 import { shutdownGpu } from './gpu/registry.ts'
 import { onRuntimeAvailable } from './gpu/build.ts'
 import { cleanupOrphans } from './gpu/ledger.ts'
+import { hostProfile } from './gpu/host.ts'
 import { loadManifest, type AssetManifest } from './runtime/assets.ts'
 
 export { Config } from './config.ts'
@@ -61,7 +62,7 @@ export function apply(ctx: Context, config: Config): void {
   const lock = readLock(config.lockFile, ctx.logger, runnable)
   ctx.effect(() => {
     const gpuRegistrations = gpu.map((provider) => ctx.speechToText.register({
-      info: gpuProviderInfo(provider.spec),
+      info: gpuProviderInfo(provider.spec, provider.device.capabilities),
       preparation: provider,
       transcribe: async (input, signal) => await provider.transcribe(input, signal),
     }))
@@ -116,7 +117,8 @@ export function apply(ctx: Context, config: Config): void {
  */
 function enabledGpuProviders(ctx: Context, config: Config, manifest: AssetManifest): GpuProvider[] {
   if (!config.gpuEnabled) return []
-  const detected = detectGpu(config.gpuBackend, undefined, config.gpuDeviceClass)
+  const profile = hostProfile(config)
+  const detected = detectGpu(config.gpuBackend, profile, config.gpuDeviceClass)
   if (detected === undefined) {
     // Silence here reads as "this plugin has no GPU support", which is not the same as "this machine
     // has no usable GPU" — the difference decides whether the user goes looking for a driver.
@@ -126,11 +128,13 @@ function enabledGpuProviders(ctx: Context, config: Config, manifest: AssetManife
   const device = config.gpuVramOverrideBytes === undefined
     ? detected
     : { ...detected, vramBytes: config.gpuVramOverrideBytes }
-  const runnable = runnableGpuModels(device.vramBytes)
+  const runnable = runnableGpuModels(device.vramBytes, device.capabilities)
   if (runnable.length === 0) {
     ctx.logger.warn(`speech-multi found ${device.name} with ${(device.vramBytes / 1e9).toFixed(1)} GB, too small for any GPU model`)
     return []
   }
-  ctx.logger.info(`speech-multi gpu: ${device.name} via ${device.backend}, ${(device.vramBytes / 1e9).toFixed(1)} GB, ${runnable.length} model(s) offered`)
+  const withheld = runnableGpuModels(device.vramBytes).length - runnable.length
+  const note = withheld > 0 ? `, ${withheld} withheld by capability` : ''
+  ctx.logger.info(`speech-multi gpu: ${device.name} via ${device.backend} on ${profile.id}, ${(device.vramBytes / 1e9).toFixed(1)} GB, ${runnable.length} model(s) offered${note}`)
   return runnable.map((spec) => new GpuProvider(ctx, config, spec, device, manifest))
 }

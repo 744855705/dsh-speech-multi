@@ -11,6 +11,11 @@ export interface ServerOptions {
     readonly onLog?: ((line: string) => void) | undefined;
     /** Terms to bias towards; already trimmed to the prompt limit by the caller. */
     readonly hotwords?: readonly string[] | undefined;
+    /** Driver-specific arguments; absent means the defaults are fine. */
+    readonly tuning?: {
+        readonly ubatch?: number | undefined;
+        readonly warmup?: boolean | undefined;
+    } | undefined;
 }
 /**
  * Build the prompt that carries a recording.

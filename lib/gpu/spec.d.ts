@@ -20,6 +20,8 @@ export interface GpuModelSpec {
     readonly modelFile: string;
     /** Audio tower file name inside the archive. */
     readonly mmprojFile: string;
+    /** Weight precision, which decides whether the device must support integer dot product. */
+    readonly quant: GpuQuant;
     /**
      * GPU bytes the weights, KV cache and compute buffers need at the 300 s ceiling.
      *
@@ -60,4 +62,26 @@ export declare function contextFor(audioSeconds: number): number;
  * @param availableBytes - total GPU memory reported by the driver.
  * @returns the runnable specs, largest first.
  */
-export declare function runnableGpuModels(availableBytes: number): readonly GpuModelSpec[];
+export declare function runnableGpuModels(availableBytes: number, capabilities?: DeviceCapabilities | undefined): readonly GpuModelSpec[];
+/** What a device can do, as far as it could be determined. */
+export interface DeviceCapabilities {
+    /** Shader integer dot product, which the quantised kernels rely on. */
+    readonly integerDotProduct?: boolean | undefined;
+}
+/**
+ * Whether a model can run on a device with these capabilities.
+ *
+ * Only a definite `false` excludes anything: unknown means the feature was not reported, and
+ * assuming the worst would hide models on devices that run them perfectly well.
+ * @param spec - model under consideration.
+ * @param capabilities - what the device reported.
+ * @returns true when the model may be offered.
+ */
+export declare function supports(spec: GpuModelSpec, capabilities?: DeviceCapabilities | undefined): boolean;
+/**
+ * Why a model is not offered, for the provider's label.
+ * @param spec - model under consideration.
+ * @param capabilities - what the device reported.
+ * @returns a short reason, or undefined when it is fine.
+ */
+export declare function unsupportedReason(spec: GpuModelSpec, capabilities?: DeviceCapabilities | undefined): string | undefined;

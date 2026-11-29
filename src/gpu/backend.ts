@@ -18,7 +18,7 @@
 import { readFileSync } from 'node:fs'
 import { totalmem } from 'node:os'
 import { join } from 'node:path'
-import { currentPlatform, probe, type PlatformProfile } from './platform.ts'
+import { currentPlatform, probe, vulkanIntegerDotProduct, type PlatformProfile } from './platform.ts'
 
 /** Backend llama.cpp is built against. */
 export type GpuBackend = 'metal' | 'hip' | 'cuda' | 'vulkan'
@@ -27,6 +27,13 @@ export type GpuBackend = 'metal' | 'hip' | 'cuda' | 'vulkan'
 export interface GpuDevice {
   /** Backend to build llama.cpp with. */
   readonly backend: GpuBackend
+  /**
+   * What the device can do, when it was determined.
+   *
+   * Absent means unknown, and unknown never restricts the catalogue: only a device that definitely
+   * lacks a feature is treated as unable to run the models that need it.
+   */
+  readonly capabilities?: { readonly integerDotProduct?: boolean | undefined } | undefined
   /** Total device memory in bytes; 0 when the driver will not say. */
   readonly vramBytes: number
   /** Driver-provided device name, for the log line only. */
@@ -342,7 +349,12 @@ export function kernelVramBytes(read: (path: string) => string = (path) => readF
  * @returns per-device name, memory and class, or undefined when vulkaninfo is absent.
  */
 function vulkanDevices(platform: PlatformProfile): readonly RawDevice[] | undefined {
-  const stdout = probe('vulkaninfo', ['--summary'])
+  const tool = platform.vulkanTools().vulkaninfo
+  if (tool === undefined) return undefined
+  // The path and the environment both come from the profile: on Android the probe has to run under
+  // the Android loader with the runtime's libraries on the path, and the guest's own binary would
+  // only ever see the software rasterizer.
+  const stdout = probe(tool, ['--summary'], { env: platform.probeEnvironment() })
   if (stdout === undefined) return undefined
   const devices: RawDevice[] = []
   const blocks = stdout.split(/GPU\d+:/u)
@@ -421,7 +433,10 @@ export function detectGpu(prefer?: GpuBackend | undefined,
     // The selection already normalized each device against the memory budget.
     const device = pickDevice(devices, deviceClass, systemMemoryBytes)
     if (device === undefined) return undefined
-    return { backend: candidate.backend, vramBytes: device.vramBytes, name: device.name }
+    const capabilities = candidate.backend === 'vulkan'
+      ? { integerDotProduct: vulkanIntegerDotProduct(platform.vulkanTools().vulkaninfo, platform.probeEnvironment()) }
+      : undefined
+    return { backend: candidate.backend, vramBytes: device.vramBytes, name: device.name, ...capabilities === undefined ? {} : { capabilities } }
   }
   if (prefer !== undefined) {
     const chosen = candidates.find((candidate) => candidate.backend === prefer)

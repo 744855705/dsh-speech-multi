@@ -117,6 +117,14 @@ export interface Config {
      */
     gpuDeviceClass: 'auto' | 'discrete' | 'integrated';
     /**
+     * An already unpacked GPU runtime, with its binaries in `bin` and its libraries in `lib`.
+     *
+     * Set where the machine cannot build one — a phone, whose Vulkan driver is only reachable through
+     * the Android loader — so the plugin uses what is there instead of compiling something that would
+     * never see the GPU.
+     */
+    gpuRuntimeDir?: string | undefined;
+    /**
      * Device memory to assume instead of the detected figure.
      *
      * The detection estimates how much of the nominal memory a model may use; on a small card that

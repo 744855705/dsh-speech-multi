@@ -5,21 +5,23 @@ import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import { Config } from '../src/config.ts'
 import { METAL_USABLE_RATIO, cudaArchitecture, detectGpu, deviceKind, isIntegratedDevice, isIntegratedName, kernelVramBytes, parseHipInfo, parseMacDevices, parseMacMemory, pickDevice, pickDiscreteDevice, usableDeviceMemory } from '../src/gpu/backend.ts'
-import { adoptSource, builtBinary, cachedGenerator, discardOtherVersions, findRuntimeSync, forgetIncompatibleCache, isUsableBinary, llamaVersion, notifyRuntimeAvailable, onRuntimeAvailable, resolveRuntime, runtimePaths, sharedBuild, sourceDirectory } from '../src/gpu/build.ts'
+import { adoptSource, builtBinary, cachedGenerator, discardOtherVersions, findRuntimeSync, forgetIncompatibleCache, isUsableBinary, llamaVersion, notifyRuntimeAvailable, onRuntimeAvailable, resolveRuntime, runtimeCandidates, runtimePaths, sharedBuild, sourceDirectory } from '../src/gpu/build.ts'
 import { progressState } from '../src/gpu/provider.ts'
 import { audioPrompt } from '../src/gpu/server.ts'
 import { BUILTIN_HOTWORDS, HOTWORD_CONFIG_LIMIT, mergeHotwords } from '../src/hotwords.ts'
+import { GPU_MODELS, runnableGpuModels, unsupportedReason } from '../src/gpu/spec.ts'
 import { acquireGpu, activeGpu, keepAliveRunning, noteCpuUse, releaseAll, reserveGpu } from '../src/gpu/registry.ts'
 import { cleanupOrphans, ledgerPath, looksLikeOurServer, readLedger, writeLedger } from '../src/gpu/ledger.ts'
 import { failurePath, recordFailure } from '../src/gpu/failures.ts'
 import { defaultBuildJobs, defaultKeepAliveSeconds } from '../src/config.ts'
-import { compareVersions, conventionalFor, currentPlatform, executableNames, hasPortableExecutable, locateTool, parseVulkanHeaps, rocmBin, which, windowsBuildEnvironment } from '../src/gpu/platform.ts'
+import { LINUX, compareVersions, conventionalFor, currentPlatform, executableNames, hasPortableExecutable, locateTool, parseVulkanHeaps, rocmBin, which, windowsBuildEnvironment } from '../src/gpu/platform.ts'
+import { ANDROID_LIBRARY_DIRECTORIES, androidLibraryPath, androidProfile, isAndroidHost } from '../src/gpu/platform/android.ts'
 import { delimiter } from 'node:path'
 import { deflateRawSync } from 'node:zlib'
 import { extractZip } from '../src/runtime/zip.ts'
 import { gpuModelRoot, installedGpuFiles, resolveGpuFiles } from '../src/gpu/files.ts'
 import { parseTranscript } from '../src/gpu/run.ts'
-import { CONTEXT_LONG, CONTEXT_SHORT, GPU_MODELS, contextFor, runnableGpuModels } from '../src/gpu/spec.ts'
+import { CONTEXT_LONG, CONTEXT_SHORT, contextFor } from '../src/gpu/spec.ts'
 import { loadManifest } from '../src/runtime/assets.ts'
 
 const GB = 1_000_000_000
@@ -1446,5 +1448,114 @@ describe('device kinds', () => {
   it('falls back to the name when the probe says nothing about the class', () => {
     expect(deviceKind({ name: 'AMD Radeon(TM) Graphics', vramBytes: 1 })).toBe('integrated')
     expect(deviceKind({ name: 'AMD Radeon RX 7900 XTX', vramBytes: 1 })).toBe('discrete')
+  })
+})
+
+describe('android host', () => {
+  it('is recognised by the system image, not by process.platform', () => {
+    const android = (path: string): boolean => path === '/system/lib64/libc.so' || path === '/vendor/lib64/hw'
+    expect(isAndroidHost(android)).toBe(true)
+    // A plain desktop has neither, and a half-configured one must not be mistaken for a phone.
+    expect(isAndroidHost(() => false)).toBe(false)
+    expect(isAndroidHost((path) => path === '/system/lib64/libc.so')).toBe(false)
+  })
+
+  it('overrides only what the driver forces, and keeps the Linux behaviour otherwise', () => {
+    const profile = androidProfile(LINUX, '/data/runtime')
+    expect(profile.id).toBe('android')
+    expect(profile.runtimeSource).toBe('external')
+    // Process handling and file layout are inherited unchanged.
+    expect(profile.executableSuffix).toBe(LINUX.executableSuffix)
+    expect(profile.isRunnableImage).toBe(LINUX.isRunnableImage)
+    // And the driver quirk is added only here.
+    expect(profile.serverTuning()).toEqual({ ubatch: 128, warmup: false })
+    expect(LINUX.serverTuning()).toEqual({})
+  })
+
+  it('puts the runtime and the Android library directories on the search path', () => {
+    const path = androidLibraryPath('/data/runtime', '/guest/lib').LD_LIBRARY_PATH ?? ''
+    expect(path.startsWith('/data/runtime/lib')).toBe(true)
+    for (const directory of ANDROID_LIBRARY_DIRECTORIES) expect(path).toContain(directory)
+    expect(path).toContain('/guest/lib')
+  })
+
+  it('trims the hotword list to what a phone can carry, leaving other platforms untouched', () => {
+    const terms = Array.from({ length: 200 }, (_, index) => `词${index}`)
+    expect(androidProfile(LINUX).hotwordLimit(terms)).toHaveLength(32)
+    expect(LINUX.hotwordLimit(terms)).toHaveLength(200)
+  })
+})
+
+describe('supplied runtime', () => {
+  const created: string[] = []
+
+  afterEach(async () => {
+    for (const directory of created.splice(0)) await rm(directory, { recursive: true, force: true })
+  })
+
+  it('prefers a configured binary over anything the build produced', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'supplied-'))
+    created.push(root)
+    const binary = join(root, 'wrapper')
+    await writeFile(binary, Buffer.from([0x7f, 0x45, 0x4c, 0x46]), { mode: 0o755 })
+    const config = Config({ dataRoot: join(root, 'data'), gpuBinary: binary })
+    expect(runtimeCandidates(config, 'vulkan', 'server')[0]).toBe(binary)
+    expect(await resolveRuntime(config, 'vulkan', 'server')).toBe(binary)
+    // The batch path used to ignore it and hand an empty string to a spawn.
+    expect(await resolveRuntime(config, 'vulkan', 'batch')).toBe(binary)
+  })
+
+  it('reads a supplied runtime directory when no single binary is named', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'runtime-'))
+    created.push(root)
+    const bin = join(root, 'bin')
+    await mkdir(bin, { recursive: true })
+    const server = join(bin, `llama-server${currentPlatform().executableSuffix}`)
+    await writeFile(server, Buffer.from([0x7f, 0x45, 0x4c, 0x46]), { mode: 0o755 })
+    const config = Config({ dataRoot: join(root, 'data'), gpuRuntimeDir: root })
+    expect(await resolveRuntime(config, 'vulkan', 'server')).toBe(server)
+  })
+})
+
+describe('device capabilities gating', () => {
+  const bytes = 24 * 1_000_000_000
+
+  it('withholds the quantised models from a device without integer dot product', () => {
+    // Adreno reports int dot: 0, and a Q8 model there returns mojibake rather than an error.
+    const offered = runnableGpuModels(bytes, { integerDotProduct: false }).map((spec) => spec.id)
+    expect(offered).toContain('multi-gpu-qwen3-1.7b-bf16')
+    expect(offered).toContain('multi-gpu-qwen3-06b-bf16')
+    expect(offered).not.toContain('multi-gpu-qwen3-1.7b-q8')
+    expect(offered).not.toContain('multi-gpu-qwen3-06b-q8')
+  })
+
+  it('offers everything when the feature was not reported', () => {
+    // Unknown is not the same as absent; assuming the worst would hide models that run fine.
+    expect(runnableGpuModels(bytes).map((spec) => spec.id)).toHaveLength(GPU_MODELS.length)
+    expect(runnableGpuModels(bytes, {}).map((spec) => spec.id)).toHaveLength(GPU_MODELS.length)
+    expect(runnableGpuModels(bytes, { integerDotProduct: true })).toHaveLength(GPU_MODELS.length)
+  })
+
+  it('says why a model is withheld, for the label', () => {
+    const q8 = GPU_MODELS.find((spec) => spec.id === 'multi-gpu-qwen3-06b-q8')
+    const bf16 = GPU_MODELS.find((spec) => spec.id === 'multi-gpu-qwen3-06b-bf16')
+    if (q8 === undefined || bf16 === undefined) throw new Error('catalog changed')
+    expect(unsupportedReason(q8, { integerDotProduct: false })).toMatch(/integer dot product/u)
+    expect(unsupportedReason(bf16, { integerDotProduct: false })).toBeUndefined()
+    expect(unsupportedReason(q8, undefined)).toBeUndefined()
+  })
+})
+
+describe('server tuning', () => {
+  it('adds no arguments on a platform that needs none', () => {
+    expect(currentPlatform('linux').serverTuning()).toEqual({})
+    expect(currentPlatform('win32').serverTuning()).toEqual({})
+    expect(currentPlatform('darwin').serverTuning()).toEqual({})
+  })
+
+  it('adds the Adreno arguments only on Android', () => {
+    const tuning = androidProfile(LINUX).serverTuning()
+    expect(tuning.ubatch).toBe(128)
+    expect(tuning.warmup).toBe(false)
   })
 })
