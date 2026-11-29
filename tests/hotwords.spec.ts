@@ -118,3 +118,11 @@ describe('developer tools group', () => {
     expect(index).toBeGreaterThan(BUILTIN_HOTWORDS.indexOf('转写'))
   })
 })
+
+describe('model vocabulary', () => {
+  it('includes the word for a conversation and keeps the runtime last', () => {
+    const index = BUILTIN_HOTWORDS.indexOf('会话')
+    expect(index).toBeGreaterThan(BUILTIN_HOTWORDS.indexOf('转写'))
+    expect(index).toBeLessThan(BUILTIN_HOTWORDS.indexOf('llama.cpp'))
+  })
+})

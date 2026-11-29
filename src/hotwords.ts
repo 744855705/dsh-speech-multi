@@ -95,7 +95,7 @@ export const BUILTIN_HOTWORDS: readonly string[] = [
   '推理框架', '推理服务', '上下文长度', '提示词工程', '少样本', '零样本',
   '思维链', '温度参数', 'beam search', 'token', 'tokenizer', '嵌入模型',
   '向量数据库', 'RAG', 'rerank', 'LoRA', 'SFT', 'RLHF',
-  'KV 缓存', '量化感知训练', '多模态', '语音识别', '转写', 'llama.cpp',
+  'KV 缓存', '量化感知训练', '多模态', '语音识别', '转写', '会话', 'llama.cpp',
   // Frontend.
   'Webpack', 'Vite', '首屏', '水合', '虚拟 DOM', '状态管理',
   '组件化', '响应式', '打包体积', '懒加载', '服务端渲染', '跨域',
