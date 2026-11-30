@@ -7,7 +7,6 @@
  * dictations. Results go to stdout while every log line goes to stderr, which is what makes the
  * transcript readable without post-processing heuristics.
  */
-import { libraryEnvironment } from './env.ts'
 import { spawn } from 'node:child_process'
 import { mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
@@ -30,6 +29,8 @@ export interface LlamaRequest {
   readonly threads: number
   /** Cancels the process. */
   readonly signal: AbortSignal
+  /** Library path the runtime needs; the caller knows the platform. */
+  readonly environment?: Record<string, string> | undefined
 }
 
 /** One transcription result. */
@@ -76,7 +77,7 @@ export async function transcribeWithLlama(request: LlamaRequest): Promise<LlamaR
       '-t', String(request.threads),
       '-c', String(contextFor(request.audioSeconds)),
     ]
-    const stdout = await runProcess(request.binary, argv, request.signal)
+    const stdout = await runProcess(request.binary, argv, request.signal, request.environment)
     return { text: parseTranscript(stdout), inferenceSeconds: (Date.now() - started) / 1000 }
   } finally {
     await rm(directory, { recursive: true, force: true })
@@ -93,12 +94,13 @@ export async function transcribeWithLlama(request: LlamaRequest): Promise<LlamaR
  * @param signal - cancellation; the process is killed when it fires.
  * @returns standard output.
  */
-async function runProcess(binary: string, argv: readonly string[], signal: AbortSignal): Promise<string> {
+async function runProcess(binary: string, argv: readonly string[], signal: AbortSignal,
+  environment?: Record<string, string> | undefined): Promise<string> {
   signal.throwIfAborted()
   return await new Promise<string>((resolve, reject) => {
     const child = spawn(binary, [...argv], {
       stdio: ['ignore', 'pipe', 'pipe'],
-      env: { ...process.env, ...libraryEnvironment(binary) },
+      env: { ...process.env, ...environment ?? {} },
     })
     const out: Buffer[] = []
     let stderr = ''

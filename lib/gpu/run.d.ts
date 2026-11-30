@@ -13,6 +13,8 @@ export interface LlamaRequest {
     readonly threads: number;
     /** Cancels the process. */
     readonly signal: AbortSignal;
+    /** Library path the runtime needs; the caller knows the platform. */
+    readonly environment?: Record<string, string> | undefined;
 }
 /** One transcription result. */
 export interface LlamaResult {

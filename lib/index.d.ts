@@ -8,4 +8,4 @@ export declare const inject: string[];
  * @param ctx - host registry, subprocess owner and logger.
  * @param config - validated configuration.
  */
-export declare function apply(ctx: Context, config: Config): void;
+export declare function apply(ctx: Context, given: Config): void;

@@ -421,7 +421,10 @@ export function detectGpu(prefer?: GpuBackend | undefined,
       backend: 'vulkan',
       ready: () => {
         const tools = platform.vulkanTools()
-        return tools.glslc !== undefined && tools.vulkaninfo !== undefined
+        if (tools.vulkaninfo === undefined) return false
+        // glslc only matters where the shaders are compiled from source; a supplied runtime carries
+        // its backend already built, and requiring the compiler would hide a working GPU.
+        return platform.runtimeSource === 'external' || tools.glslc !== undefined
       },
       list: () => vulkanDevices(platform),
     },

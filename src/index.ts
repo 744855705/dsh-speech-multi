@@ -20,7 +20,7 @@ import { runnableGpuModels } from './gpu/spec.ts'
 import { shutdownGpu } from './gpu/registry.ts'
 import { onRuntimeAvailable } from './gpu/build.ts'
 import { cleanupOrphans } from './gpu/ledger.ts'
-import { hostProfile } from './gpu/host.ts'
+import { hostProfile, withSuppliedRuntime } from './gpu/host.ts'
 import { loadManifest, type AssetManifest } from './runtime/assets.ts'
 
 export { Config } from './config.ts'
@@ -41,7 +41,10 @@ function resolveTier(config: Config): DeviceTier {
  * @param ctx - host registry, subprocess owner and logger.
  * @param config - validated configuration.
  */
-export function apply(ctx: Context, config: Config): void {
+export function apply(ctx: Context, given: Config): void {
+  // The App may hand over a bionic runtime through the environment; folding it in here means the
+  // probe, the build and the runtime lookup all see the same directory.
+  const config = withSuppliedRuntime(given)
   validateConfig(config)
   const manifest = loadManifest()
   const tier = resolveTier(config)

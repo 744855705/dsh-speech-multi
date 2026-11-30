@@ -247,6 +247,13 @@ export const Config: z<Partial<Config>, Config> = z.object({
  * @throws when a path is relative, a model id is unknown, or the release URL is unusable.
  */
 export function validateConfig(config: Config): void {
+  // A relative path would resolve against wherever the engine was started, which is not a place the
+  // user chose; the runtime and the data directory both have to be named outright.
+  for (const path of [config.dataRoot, config.lockFile, config.gpuRuntimeDir, config.gpuBinary]
+    .filter((value): value is string => value !== undefined)) {
+    if (!isAbsolute(path)) throw new Error(`speech-multi paths must be absolute: ${path}`)
+  }
+
   for (const path of [config.dataRoot, config.lockFile]) {
     if (!isAbsolute(path)) throw new Error(`speech-multi paths must be absolute: ${path}`)
   }

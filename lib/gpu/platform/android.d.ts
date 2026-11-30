@@ -17,7 +17,7 @@ export declare function isAndroidHost(exists?: (path: string) => boolean): boole
  * @param existing - library path already in force.
  * @returns the entries to merge into a child environment.
  */
-export declare function androidLibraryPath(runtimeDirectory: string | undefined, existing: string | undefined): Record<string, string>;
+export declare function androidLibraryPath(runtimeDirectory: string | undefined, existing: string | undefined, binaryDirectory?: string | undefined): Record<string, string>;
 /**
  * Build the Android profile out of the Linux one.
  *

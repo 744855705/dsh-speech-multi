@@ -16,6 +16,7 @@ import { failurePath, recordFailure } from '../src/gpu/failures.ts'
 import { defaultBuildJobs, defaultKeepAliveSeconds } from '../src/config.ts'
 import { LINUX, compareVersions, conventionalFor, currentPlatform, executableNames, hasPortableExecutable, locateTool, parseVulkanHeaps, rocmBin, which, windowsBuildEnvironment } from '../src/gpu/platform.ts'
 import { ANDROID_LIBRARY_DIRECTORIES, androidLibraryPath, androidProfile, isAndroidHost } from '../src/gpu/platform/android.ts'
+import { runtimeDirectoryFromEnvironment, withSuppliedRuntime } from '../src/gpu/host.ts'
 import { delimiter } from 'node:path'
 import { deflateRawSync } from 'node:zlib'
 import { extractZip } from '../src/runtime/zip.ts'
@@ -1557,5 +1558,61 @@ describe('server tuning', () => {
     const tuning = androidProfile(LINUX).serverTuning()
     expect(tuning.ubatch).toBe(128)
     expect(tuning.warmup).toBe(false)
+  })
+})
+
+describe('runtime discovery on android', () => {
+  const created: string[] = []
+
+  afterEach(async () => {
+    for (const directory of created.splice(0)) await rm(directory, { recursive: true, force: true })
+  })
+
+  it('takes the runtime the App hands over, and only on Android', () => {
+    const env = { DSH_GPU_RUNTIME: '/opt/dsh-gpu/runtime' }
+    expect(runtimeDirectoryFromEnvironment(env, true)).toBe('/opt/dsh-gpu/runtime')
+    // Outside Android the variable must not redirect an install at a runtime nobody configured.
+    expect(runtimeDirectoryFromEnvironment(env, false)).toBeUndefined()
+    expect(runtimeDirectoryFromEnvironment({}, true)).toBeUndefined()
+  })
+
+  it('folds the supplied runtime into the configuration once', () => {
+    const config = Config({ dataRoot: '/tmp/speech', lockFile: '/tmp/speech/lock.json' })
+    const resolved = withSuppliedRuntime(config, { DSH_GPU_RUNTIME: '/opt/dsh-gpu/runtime' })
+    // The test host is not Android, so this configuration keeps what it had.
+    expect(resolved.gpuRuntimeDir).toBe(config.gpuRuntimeDir)
+    // An explicit setting always wins over the environment.
+    const explicit = Config({ dataRoot: '/tmp/speech', lockFile: '/tmp/speech/lock.json', gpuRuntimeDir: '/chosen' })
+    expect(withSuppliedRuntime(explicit, { DSH_GPU_RUNTIME: '/opt/dsh-gpu/runtime' }).gpuRuntimeDir).toBe('/chosen')
+  })
+
+  it('finds both Vulkan tools inside the runtime, where the system image has neither', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'android-runtime-'))
+    created.push(root)
+    const bin = join(root, 'bin')
+    await mkdir(bin, { recursive: true })
+    for (const name of ['vulkaninfo', 'glslc']) await writeFile(join(bin, name), 'binary')
+    const profile = androidProfile(LINUX, root)
+    expect(profile.vulkanTools().vulkaninfo).toBe(join(bin, 'vulkaninfo'))
+    expect(profile.vulkanTools().glslc).toBe(join(bin, 'glslc'))
+  })
+})
+
+describe('spawn environment', () => {
+  it('gives a bionic runtime the directories it cannot resolve anything without', () => {
+    const profile = androidProfile(LINUX, '/opt/dsh-gpu/runtime')
+    const path = profile.libraryEnvironment('/opt/dsh-gpu/runtime/bin/llama-server').LD_LIBRARY_PATH ?? ''
+    expect(path).toContain('/opt/dsh-gpu/runtime/lib')
+    for (const directory of ANDROID_LIBRARY_DIRECTORIES) expect(path).toContain(directory)
+    // A wrapper placed outside the runtime still finds the libraries beside it.
+    expect(path).toContain('/opt/dsh-gpu/runtime/bin')
+  })
+
+  it('leaves the other platforms' + ' environment exactly as it was', () => {
+    for (const id of ['linux', 'darwin', 'win32'] as const) {
+      const profile = currentPlatform(id)
+      const inherited = profile.libraryEnvironment('/opt/build/bin/llama-server')
+      expect(Object.keys(inherited)).toHaveLength(1)
+    }
   })
 })

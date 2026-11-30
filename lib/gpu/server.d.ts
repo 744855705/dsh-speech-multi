@@ -7,6 +7,8 @@ export interface ServerOptions {
     readonly files: GpuFilePaths;
     /** CPU threads for the audio tower and prompt work. */
     readonly threads: number;
+    /** Library path the runtime needs; supplied by the caller, which knows the platform. */
+    readonly environment?: Record<string, string> | undefined;
     /** Receives diagnostic lines; the caller decides where they go. */
     readonly onLog?: ((line: string) => void) | undefined;
     /** Terms to bias towards; already trimmed to the prompt limit by the caller. */

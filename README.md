@@ -51,6 +51,12 @@ conventional install locations. A fixed path is the last resort on purpose: dist
 things, vendor tarballs unpack wherever the user chose, and Windows installs ROCm side by side per
 version rather than in one place.
 
+On Android the GPU is only reachable through the Android loader, so the plugin takes the runtime the
+App supplies — `gpuRuntimeDir`, or the `DSH_GPU_RUNTIME` variable the App sets — instead of building
+one, reads its `vulkaninfo` and `glslc`, and starts child processes with the runtime's libraries and
+the system directories on the loader path. None of that applies elsewhere: other hosts keep building
+their own runtime and pass a library path with one entry in it.
+
 Where there is no discrete card the integrated one is used instead: a phone has nothing else, and
 refusing it would leave the plugin without a GPU. `gpuDeviceClass` overrides that — `discrete`
 refuses the integrated part, `integrated` chooses it on purpose.

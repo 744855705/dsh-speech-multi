@@ -8,7 +8,6 @@
  *
  * One process serves exactly one model, so changing models restarts it rather than reloading.
  */
-import { libraryEnvironment } from './env.ts'
 import { spawn, type ChildProcess } from 'node:child_process'
 import { createServer } from 'node:net'
 import type { GpuFilePaths } from './files.ts'
@@ -37,6 +36,8 @@ export interface ServerOptions {
   readonly files: GpuFilePaths
   /** CPU threads for the audio tower and prompt work. */
   readonly threads: number
+  /** Library path the runtime needs; supplied by the caller, which knows the platform. */
+  readonly environment?: Record<string, string> | undefined
   /** Receives diagnostic lines; the caller decides where they go. */
   readonly onLog?: ((line: string) => void) | undefined
   /** Terms to bias towards; already trimmed to the prompt limit by the caller. */
@@ -182,7 +183,7 @@ export class LlamaServer {
       ...this.options.tuning?.warmup === false ? ['--no-warmup'] : [],
     ], {
       stdio: ['ignore', 'pipe', 'pipe'],
-      env: { ...process.env, ...libraryEnvironment(this.options.binary) },
+      env: { ...process.env, ...this.options.environment ?? {} },
     })
     this.child = child
     const exited = new Promise<void>((resolve) => {
