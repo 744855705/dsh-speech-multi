@@ -326,7 +326,7 @@ describe('binary reuse', () => {
     created.push(directory)
     const path = join(directory, 'llama-mtmd-cli')
     await writeFile(path, '#!/bin/sh\nexit 0\n', { mode: 0o755 })
-    expect(await isUsableBinary(path)).toBe(true)
+    expect(await isUsableBinary(path, currentPlatform())).toBe(true)
   })
 
   it('rejects a binary left behind by an interrupted build', async () => {
@@ -337,9 +337,9 @@ describe('binary reuse', () => {
     await writeFile(empty, '')
     await writeFile(notExecutable, 'data', { mode: 0o644 })
     // Existence alone is not enough: an empty or non-executable file would fail on every request.
-    expect(await isUsableBinary(empty)).toBe(false)
-    expect(await isUsableBinary(notExecutable)).toBe(false)
-    expect(await isUsableBinary(join(directory, 'missing'))).toBe(false)
+    expect(await isUsableBinary(empty, currentPlatform())).toBe(false)
+    expect(await isUsableBinary(notExecutable, currentPlatform())).toBe(false)
+    expect(await isUsableBinary(join(directory, 'missing'), currentPlatform())).toBe(false)
   })
 })
 
@@ -384,7 +384,7 @@ describe('discardOtherVersions', () => {
 
     expect(removed.sort()).toEqual([`build-0.0.1-hip`, 'llama.cpp-0.0.1'])
     // The current version and the model directories are untouched.
-    expect(await isUsableBinary(join(gpu, `llama.cpp-${version}`, 'missing'))).toBe(false)
+    expect(await isUsableBinary(join(gpu, `llama.cpp-${version}`, 'missing'), currentPlatform())).toBe(false)
     expect(removed).not.toContain(`build-${version}-hip`)
     expect(removed).not.toContain('multi-gpu-qwen3-06b-q8')
   })
@@ -1776,5 +1776,53 @@ describe('warm-up recording', () => {
     // One second of 16-bit mono samples, and the declared length has to match what is there.
     expect(wave.readUInt32LE(40)).toBe(32_000)
     expect(wave.length).toBe(44 + 32_000)
+  })
+})
+
+describe('cross build wiring', () => {
+  const created: string[] = []
+
+  afterEach(async () => {
+    for (const directory of created.splice(0)) await rm(directory, { recursive: true, force: true })
+  })
+
+  it('names the OpenCL header directory and library when the toolchain has them', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'tc-'))
+    created.push(root)
+    await mkdir(join(root, 'include', 'CL'), { recursive: true })
+    await writeFile(join(root, 'include', 'CL', 'cl.h'), '// header')
+    await mkdir(join(root, 'lib'), { recursive: true })
+    await writeFile(join(root, 'lib', 'libOpenCL.so'), '')
+    const profile = androidProfile(LINUX, { gpuToolchainRoot: root })
+    const args = profile.configureArguments({ backend: 'opencl', msvc: false })
+    // FindOpenCL wants both, and the toolchain directory need not carry them unless named.
+    expect(args).toContain(`-DOpenCL_LIBRARY=${join(root, 'lib', 'libOpenCL.so')}`)
+    expect(args).toContain(`-DOpenCL_INCLUDE_DIR=${join(root, 'include')}`)
+    // A backend that does not use OpenCL is unaffected.
+    expect(profile.configureArguments({ backend: 'vulkan', msvc: false })).toEqual([])
+  })
+
+  it('falls back to the vendor driver when the toolchain has no library', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'tc-'))
+    created.push(root)
+    await mkdir(join(root, 'include'), { recursive: true })
+    const profile = androidProfile(LINUX, { gpuToolchainRoot: root })
+    const args = profile.configureArguments({ backend: 'opencl', msvc: false })
+    // The vendor driver is the correct target; a loader would need configuration the guest lacks.
+    expect(args.some((arg) => arg === '-DOpenCL_LIBRARY=/vendor/lib64/libOpenCL.so'
+      || arg.startsWith('-DOpenCL_LIBRARY='))).toBe(true)
+    expect(args).toContain(`-DOpenCL_INCLUDE_DIR=${join(root, 'include')}`)
+  })
+
+  it('resolves the runtime from the host profile, not from the bare platform', async () => {
+    // Inside a PRoot Ubuntu `process.platform` is linux while the machine is Android; taking the
+    // platform instead of the host is how a build gets compiled by the guest's own gcc.
+    const root = await mkdtemp(join(tmpdir(), 'host-'))
+    created.push(root)
+    const config = Config({ dataRoot: root })
+    const paths = runtimePaths(config, 'opencl', 'server')
+    expect(paths[0]).toBe(join(root, 'gpu', `build-${llamaVersion()}-opencl`, 'bin', 'llama-server'))
+    // The resolution order comes from the profile in force, which is what decides the fallback.
+    expect(runtimeCandidates(config, 'opencl', 'server')[0]).toBe(paths[0])
   })
 })

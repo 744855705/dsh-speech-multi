@@ -55,7 +55,9 @@ On Android the GPU is only reachable through the Android loader and, in practice
 OpenCL: the Vulkan backend returns correct text for BF16 alone on Adreno, while OpenCL handles every
 precision the models ship in. The plugin therefore cross-compiles llama.cpp with a bionic toolchain
 whose output names `/system/bin/linker64`, builds the OpenCL backend and leaves Vulkan out, and
-places the two library links a finished runtime cannot find for itself. A runtime supplied through
+places the two library links a finished runtime cannot find for itself. The build resolves its
+platform from the host rather than from `process.platform`, which inside the guest reports linux;
+taking the platform instead is what compiles a bionic target with the guest's own gcc. A runtime supplied through
 `gpuRuntimeDir`, or the `DSH_GPU_RUNTIME` variable the App sets, is the fallback when that build
 cannot be had.
 

@@ -253,6 +253,23 @@ export function androidProfile(base: PlatformProfile,
     probeEnvironment: () => androidLibraryPath(runtimeDirectory, process.env.LD_LIBRARY_PATH),
     toolchain: async (scratchDirectory) => await prepareBionicToolchain(scratchDirectory, toolchainRoot),
     afterBuild: async (directory) => await linkAndroidLibraries(directory),
+    // FindOpenCL wants a header directory and a library, and the toolchain directory the App ships
+    // need not carry either. Naming them removes that dependency: the header comes from the
+    // toolchain, and the library is the vendor driver itself rather than a loader that would have to
+    // be configured — a loader enumerated from inside the guest sees no platform at all.
+    configureArguments: ({ backend }) => {
+      if (backend !== 'opencl') return []
+      // The vendor driver is a property of the platform rather than of this toolchain, so it is
+      // named even when the toolchain carries no copy of its own.
+      const library = existsSync(join(toolchainRoot, 'lib', 'libOpenCL.so'))
+        ? join(toolchainRoot, 'lib', 'libOpenCL.so')
+        : ANDROID_OPENCL_DRIVER
+      const include = join(toolchainRoot, 'include')
+      return [
+        `-DOpenCL_LIBRARY=${library}`,
+        ...existsSync(include) ? [`-DOpenCL_INCLUDE_DIR=${include}`] : [],
+      ]
+    },
     // A runtime compiled by the guest's compiler binds the guest's loader and can never open the
     // driver, so the interpreter is the one property that separates a usable build from a broken one.
     isRunnableImage: async (path) => await hasAndroidInterpreter(path),

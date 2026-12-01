@@ -1,6 +1,7 @@
 import type { Config } from '../config.ts';
 import { type AssetManifest } from '../runtime/assets.ts';
 import { type GpuBackend } from './backend.ts';
+import { type PlatformProfile } from './platform.ts';
 /** Pinned runtime source, published beside the models. */
 export declare const LLAMA_SOURCE_ARCHIVE = "llama.cpp-1.1.0.zip";
 /**
@@ -132,7 +133,7 @@ export declare function buildDirectory(config: Config, backend: GpuBackend): str
  * @param path - absolute path.
  * @returns true when the file exists and carries the execute bit.
  */
-export declare function isUsableBinary(path: string): Promise<boolean>;
+export declare function isUsableBinary(path: string, platform: PlatformProfile): Promise<boolean>;
 /**
  * Read the generator a build directory was configured with.
  * @param build - CMake binary directory.

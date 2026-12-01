@@ -16,6 +16,7 @@ import { fetchArchive } from '../runtime/prepare.ts'
 import { extractZip } from '../runtime/zip.ts'
 import { amdGpuTargets, cudaArchitecture, type GpuBackend } from './backend.ts'
 import { currentPlatform, terminateTree, type PlatformProfile } from './platform.ts'
+import { hostProfile } from './host.ts'
 
 /** Pinned runtime source, published beside the models. */
 export const LLAMA_SOURCE_ARCHIVE = 'llama.cpp-1.1.0.zip'
@@ -44,6 +45,20 @@ export function llamaVersion(): string {
  */
 export function sourceDirectory(config: Config): string {
   return join(config.dataRoot, 'gpu', `${SOURCE_PREFIX}${llamaVersion()}`)
+}
+
+/**
+ * The profile that governs this host.
+ *
+ * Not `currentPlatform()`: inside a PRoot Ubuntu the platform is linux while the machine is
+ * Android, and every one of those differences — the cross toolchain, the loader check, a supplied
+ * runtime being the fallback — lives in the profile. Asking the platform instead of the host is how
+ * a build ends up compiled by the guest's gcc, which cannot reach the GPU.
+ * @param config - plugin configuration.
+ * @returns the profile to use.
+ */
+function hostProfileFor(config: Config): PlatformProfile {
+  return hostProfile(config)
 }
 
 /** CMake flags per backend. */
@@ -133,7 +148,7 @@ const OUTPUT_DIRECTORIES: readonly (readonly string[])[] = [
  */
 export function runtimePaths(config: Config, backend: GpuBackend, kind: RuntimeKind): string[] {
   const root = buildDirectory(config, backend)
-  const file = `${RUNTIME_STEMS[kind]}${currentPlatform().executableSuffix}`
+  const file = `${RUNTIME_STEMS[kind]}${hostProfileFor(config).executableSuffix}`
   return OUTPUT_DIRECTORIES.map((segments) => join(root, ...segments, file))
 }
 
@@ -174,18 +189,20 @@ const RESOLVED = new Map<string, string>()
  */
 export async function resolveBuiltRuntime(config: Config, backend: GpuBackend,
   kind: RuntimeKind): Promise<string | undefined> {
+  const platform = hostProfileFor(config)
   for (const candidate of runtimePaths(config, backend, kind)) {
-    if (await isUsableBinary(candidate)) return candidate
+    if (await isUsableBinary(candidate, platform)) return candidate
   }
   return undefined
 }
 
 export async function resolveRuntime(config: Config, backend: GpuBackend, kind: RuntimeKind): Promise<string | undefined> {
   const key = `${config.dataRoot}|${backend}|${kind}`
+  const platform = hostProfileFor(config)
   const cached = RESOLVED.get(key)
-  if (cached !== undefined && (await isUsableBinary(cached))) return cached
+  if (cached !== undefined && (await isUsableBinary(cached, platform))) return cached
   for (const candidate of runtimeCandidates(config, backend, kind)) {
-    if (await isUsableBinary(candidate)) {
+    if (await isUsableBinary(candidate, platform)) {
       RESOLVED.set(key, candidate)
       return candidate
     }
@@ -208,7 +225,7 @@ export function runtimeCandidates(config: Config, backend: GpuBackend, kind: Run
   const supplied = config.gpuBinary
   const runtime = config.gpuRuntimeDir
   const stem = RUNTIME_STEMS[kind]
-  const suffix = currentPlatform().executableSuffix
+  const suffix = hostProfileFor(config).executableSuffix
   const fromBuild = runtimePaths(config, backend, kind)
   const fromOffer = [
     ...supplied === undefined ? [] : [supplied],
@@ -216,7 +233,7 @@ export function runtimeCandidates(config: Config, backend: GpuBackend, kind: Run
   ]
   // A host that cross-compiles exists to produce its own runtime, so a supplied one only stands in
   // when the build cannot be had; everywhere else what the user supplied is the deliberate choice.
-  return currentPlatform().runtimePreference === 'build-first'
+  return hostProfileFor(config).runtimePreference === 'build-first'
     ? [...fromBuild, ...fromOffer]
     : [...fromOffer, ...fromBuild]
 }
@@ -258,7 +275,8 @@ export function buildDirectory(config: Config, backend: GpuBackend): string {
  * @param path - absolute path.
  * @returns true when the file exists and carries the execute bit.
  */
-export async function isUsableBinary(path: string): Promise<boolean> {
+export async function isUsableBinary(path: string,
+  platform: PlatformProfile): Promise<boolean> {
   try {
     // A build interrupted half way leaves a file behind. Treating mere existence as success would
     // hand that file to the runtime and fail on every transcription instead of rebuilding once.
@@ -267,7 +285,7 @@ export async function isUsableBinary(path: string): Promise<boolean> {
     if (!stats.isFile() || stats.size === 0) return false
     // The format decides, not the size: a Windows launcher is a few kilobytes with the engine in a
     // DLL beside it, so a size floor rejects a build that runs perfectly well.
-    return await currentPlatform().isRunnableImage(path)
+    return await platform.isRunnableImage(path)
   } catch {
     return false
   }
@@ -463,7 +481,7 @@ async function buildOnce(input: BuildInput): Promise<string> {
     if (input.signal.aborted) throw error
     // Only a host that cross-compiles treats a supplied runtime as the fallback, and only it reaches
     // here with one to fall back to; on every other platform a build failure is the answer.
-    if (currentPlatform().runtimePreference !== 'build-first') throw error
+    if (hostProfileFor(input.config).runtimePreference !== 'build-first') throw error
     const supplied = await resolveRuntime(input.config, input.backend, 'server')
     if (supplied === undefined) throw error
     input.onNotice?.(`speech-multi could not build the GPU runtime, using the supplied one: ${String(error)}`)
@@ -512,7 +530,7 @@ async function compileRuntime(input: BuildInput): Promise<string> {
     throw new Error('speech-multi needs the Metal shader compiler: install Xcode, then prepare again')
   }
   const build = buildDirectory(input.config, input.backend)
-  const platform = currentPlatform()
+  const platform = hostProfileFor(input.config)
   if (platform.runtimeSource === 'external') {
     // Compiling here would produce a binary that binds this host's loader and never sees the GPU,
     // so a supplied runtime is required and its absence is reported as such.
@@ -564,7 +582,7 @@ async function compileRuntime(input: BuildInput): Promise<string> {
   if (produced === undefined) {
     throw new Error(`llama.cpp build finished without producing any of: ${runtimePaths(input.config, input.backend, 'server').join(', ')}`)
   }
-  await currentPlatform().afterBuild(dirname(produced))
+  await platform.afterBuild(dirname(produced))
   await discardOtherVersions(input.config)
   notifyRuntimeAvailable()
   return produced
