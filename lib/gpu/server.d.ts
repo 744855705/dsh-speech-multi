@@ -1,4 +1,5 @@
 import type { GpuFilePaths } from './files.ts';
+import type { ServerTuning } from './platform.ts';
 /** Where a resident server listens. */
 export interface ServerOptions {
     /** Path to `llama-server` inside the built tree. */
@@ -14,10 +15,7 @@ export interface ServerOptions {
     /** Terms to bias towards; already trimmed to the prompt limit by the caller. */
     readonly hotwords?: readonly string[] | undefined;
     /** Driver-specific arguments; absent means the defaults are fine. */
-    readonly tuning?: {
-        readonly ubatch?: number | undefined;
-        readonly warmup?: boolean | undefined;
-    } | undefined;
+    readonly tuning?: ServerTuning | undefined;
 }
 /**
  * Build the prompt that carries a recording.

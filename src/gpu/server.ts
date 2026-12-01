@@ -12,6 +12,7 @@ import { spawn, type ChildProcess } from 'node:child_process'
 import { createServer } from 'node:net'
 import type { GpuFilePaths } from './files.ts'
 import { CONTEXT_LONG } from './spec.ts'
+import type { ServerTuning } from './platform.ts'
 
 /** How long the server may take to answer its health endpoint. */
 const START_TIMEOUT_MS = 120_000
@@ -34,7 +35,7 @@ export interface ServerOptions {
   /** Terms to bias towards; already trimmed to the prompt limit by the caller. */
   readonly hotwords?: readonly string[] | undefined
   /** Driver-specific arguments; absent means the defaults are fine. */
-  readonly tuning?: { readonly ubatch?: number | undefined; readonly warmup?: boolean | undefined } | undefined
+  readonly tuning?: ServerTuning | undefined
 }
 
 /**
@@ -173,6 +174,9 @@ export class LlamaServer {
       // command line on every other platform is unchanged.
       ...this.options.tuning?.ubatch === undefined ? [] : ['-ub', String(this.options.tuning.ubatch)],
       ...this.options.tuning?.warmup === false ? ['--no-warmup'] : [],
+      // Placing the audio tower on the device faults the Adreno driver during load, so a platform
+      // that reports the limitation keeps it on the processor.
+      ...this.options.tuning?.mmprojOffload === false ? ['--no-mmproj-offload'] : [],
     ], {
       stdio: ['ignore', 'pipe', 'pipe'],
       env: { ...process.env, ...this.options.environment ?? {} },

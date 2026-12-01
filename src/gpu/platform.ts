@@ -35,6 +35,21 @@ export interface ConfigureContext {
   readonly msvc: boolean
 }
 
+/** Arguments the resident server takes beyond the ones every platform gets. */
+export interface ServerTuning {
+  /** Micro-batch size, when the default loses the device. */
+  readonly ubatch?: number | undefined
+  /** Whether the runtime should run its own warm-up pass. */
+  readonly warmup?: boolean | undefined
+  /**
+   * Whether the audio tower may be placed on the GPU.
+   *
+   * False keeps it on the processor, which is where it is budgeted to run; a driver that faults
+   * while loading it onto the device is what makes the distinction matter.
+   */
+  readonly mmprojOffload?: boolean | undefined
+}
+
 /** A compiler that targets a different runtime than the one running the build. */
 export interface CrossToolchain {
   /** C compiler wrapper, which knows how to start the real one. */
@@ -96,7 +111,7 @@ export interface PlatformProfile {
    *
    * Only platforms with a known driver quirk set these; an empty object adds nothing.
    */
-  serverTuning(): { readonly ubatch?: number | undefined; readonly warmup?: boolean | undefined }
+  serverTuning(): ServerTuning
   /**
    * Terms to actually send to a model.
    *

@@ -1479,7 +1479,7 @@ describe('android host', () => {
     // Process handling and file layout are inherited unchanged.
     expect(profile.executableSuffix).toBe(LINUX.executableSuffix)
     // And the driver quirk is added only here.
-    expect(profile.serverTuning()).toEqual({ ubatch: 128, warmup: false })
+    expect(profile.serverTuning()).toEqual({ ubatch: 128, warmup: false, mmprojOffload: false })
     expect(LINUX.serverTuning()).toEqual({})
   })
 
@@ -1568,6 +1568,12 @@ describe('server tuning', () => {
     const tuning = androidProfile(LINUX).serverTuning()
     expect(tuning.ubatch).toBe(128)
     expect(tuning.warmup).toBe(false)
+    // Loading the audio tower onto the device faults this driver before the model is usable.
+    expect(tuning.mmprojOffload).toBe(false)
+    // Everywhere else the command line gains nothing at all.
+    for (const id of ['linux', 'darwin', 'win32'] as const) {
+      expect(currentPlatform(id).serverTuning()).toEqual({})
+    }
   })
 })
 

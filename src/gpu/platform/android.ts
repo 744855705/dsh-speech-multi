@@ -263,7 +263,9 @@ export function androidProfile(base: PlatformProfile,
     // Adreno loses the device with the default ubatch. Warmup is suppressed here and performed once
     // at preparation instead: the OpenCL kernels compile on first use, which takes the better part
     // of a minute and would otherwise be charged to the first dictation.
-    serverTuning: () => ({ ubatch: 128, warmup: false }),
+    // The Adreno driver faults while loading the audio tower onto the device, before the model is
+    // even usable, so it stays on the processor here.
+    serverTuning: () => ({ ubatch: 128, warmup: false, mmprojOffload: false }),
     // A phone has little headroom for prompt tokens; the tail is dropped rather than provoking a
     // device loss in the middle of a dictation.
     hotwordLimit: (terms) => terms.slice(0, 32),
