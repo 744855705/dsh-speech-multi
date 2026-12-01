@@ -221,7 +221,7 @@ export class LlamaServer {
    * @returns the transcript.
    * @throws when the server is not running or answers with an error.
    */
-  async transcribe(audio: Uint8Array, signal: AbortSignal): Promise<string> {
+  async transcribe(audio: Uint8Array, signal: AbortSignal, maxTokens = 2048): Promise<string> {
     const port = this.portNumber
     const marker = this.marker
     if (port === undefined || marker === undefined || !this.running) throw new Error('speech-multi llama-server is not running')
@@ -231,7 +231,7 @@ export class LlamaServer {
       body: JSON.stringify({
         prompt: { prompt_string: audioPrompt(marker, this.options.hotwords ?? []), multimodal_data: [Buffer.from(audio).toString('base64')] },
         temperature: 0,
-        n_predict: 2048,
+        n_predict: maxTokens,
       }),
       signal,
     })

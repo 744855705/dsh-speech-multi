@@ -9,7 +9,7 @@
 import { execFileSync, spawn } from 'node:child_process'
 import { existsSync, readFileSync } from 'node:fs'
 import { access, constants, mkdir, readdir, rm, stat } from 'node:fs/promises'
-import { basename, join } from 'node:path'
+import { basename, dirname, join } from 'node:path'
 import type { Config } from '../config.ts'
 import { assetFor, type AssetManifest } from '../runtime/assets.ts'
 import { fetchArchive } from '../runtime/prepare.ts'
@@ -47,11 +47,26 @@ export function sourceDirectory(config: Config): string {
 }
 
 /** CMake flags per backend. */
+/** Every backend a runtime can be built for. */
+export const GPU_BACKENDS: readonly GpuBackend[] = ['metal', 'hip', 'cuda', 'vulkan', 'opencl']
+
 const BACKEND_FLAGS: Readonly<Record<GpuBackend, readonly string[]>> = {
   metal: ['-DGGML_METAL=ON', '-DCMAKE_BUILD_RPATH_USE_ORIGIN=ON'],
   hip: ['-DGGML_HIP=ON'],
   cuda: ['-DGGML_CUDA=ON'],
   vulkan: ['-DGGML_VULKAN=ON'],
+  // OpenCL is the only backend that produces correct results on Adreno: the Vulkan quantised
+  // kernels mangle Q8 and Q4 there, while OpenCL handles every precision.
+  opencl: ['-DGGML_OPENCL=ON', '-DGGML_VULKAN=OFF'],
+}
+
+/**
+ * CMake flags that select one backend.
+ * @param backend - backend to build.
+ * @returns the flags, or an empty list for a backend that needs none.
+ */
+export function backendFlags(backend: GpuBackend): readonly string[] {
+  return BACKEND_FLAGS[backend] ?? []
 }
 
 /** Inputs for resolving the runtime binary. */
@@ -69,6 +84,8 @@ export interface BuildInput {
   readonly signal: AbortSignal
   /** Reports a human-readable step, so the settings page can show what is happening. */
   readonly onStep?: ((step: string) => void) | undefined
+  /** Reports something the user should know about but which did not stop the build. */
+  readonly onNotice?: ((message: string) => void) | undefined
 }
 
 /**
@@ -144,6 +161,25 @@ const RESOLVED = new Map<string, string>()
  * @param kind - which runtime.
  * @returns the path, or undefined when it is not built.
  */
+/**
+ * Resolve a runtime from this build only, ignoring anything supplied.
+ *
+ * The distinction matters on a host that cross-compiles: there, a supplied runtime is a fallback,
+ * and asking the preference-ordered resolver whether the build is done would answer yes whenever the
+ * fallback exists and skip the build entirely.
+ * @param config - plugin configuration.
+ * @param backend - backend it serves.
+ * @param kind - which runtime.
+ * @returns the built binary, or undefined when the build has not produced one.
+ */
+export async function resolveBuiltRuntime(config: Config, backend: GpuBackend,
+  kind: RuntimeKind): Promise<string | undefined> {
+  for (const candidate of runtimePaths(config, backend, kind)) {
+    if (await isUsableBinary(candidate)) return candidate
+  }
+  return undefined
+}
+
 export async function resolveRuntime(config: Config, backend: GpuBackend, kind: RuntimeKind): Promise<string | undefined> {
   const key = `${config.dataRoot}|${backend}|${kind}`
   const cached = RESOLVED.get(key)
@@ -173,11 +209,16 @@ export function runtimeCandidates(config: Config, backend: GpuBackend, kind: Run
   const runtime = config.gpuRuntimeDir
   const stem = RUNTIME_STEMS[kind]
   const suffix = currentPlatform().executableSuffix
-  return [
+  const fromBuild = runtimePaths(config, backend, kind)
+  const fromOffer = [
     ...supplied === undefined ? [] : [supplied],
     ...runtime === undefined ? [] : [join(runtime, 'bin', `${stem}${suffix}`)],
-    ...runtimePaths(config, backend, kind),
   ]
+  // A host that cross-compiles exists to produce its own runtime, so a supplied one only stands in
+  // when the build cannot be had; everywhere else what the user supplied is the deliberate choice.
+  return currentPlatform().runtimePreference === 'build-first'
+    ? [...fromBuild, ...fromOffer]
+    : [...fromOffer, ...fromBuild]
 }
 
 /**
@@ -416,9 +457,25 @@ export async function ensureLlamaBinary(input: BuildInput): Promise<string> {
  * @returns the absolute path to `llama-mtmd-cli`.
  */
 async function buildOnce(input: BuildInput): Promise<string> {
+  try {
+    return await compileRuntime(input)
+  } catch (error) {
+    if (input.signal.aborted) throw error
+    // Only a host that cross-compiles treats a supplied runtime as the fallback, and only it reaches
+    // here with one to fall back to; on every other platform a build failure is the answer.
+    if (currentPlatform().runtimePreference !== 'build-first') throw error
+    const supplied = await resolveRuntime(input.config, input.backend, 'server')
+    if (supplied === undefined) throw error
+    input.onNotice?.(`speech-multi could not build the GPU runtime, using the supplied one: ${String(error)}`)
+    notifyRuntimeAvailable()
+    return supplied
+  }
+}
+
+async function compileRuntime(input: BuildInput): Promise<string> {
   if (input.config.gpuBinary !== undefined) return input.config.gpuBinary
-  const server = await resolveRuntime(input.config, input.backend, 'server')
-  const batch = await resolveRuntime(input.config, input.backend, 'batch')
+  const server = await resolveBuiltRuntime(input.config, input.backend, 'server')
+  const batch = await resolveBuiltRuntime(input.config, input.backend, 'batch')
   if (server !== undefined && batch !== undefined) {
     notifyRuntimeAvailable()
     return server
@@ -478,12 +535,15 @@ async function buildOnce(input: BuildInput): Promise<string> {
     // them, and the failure arrives twenty minutes later with no mention of the cause.
     throw new Error('speech-multi needs ninja or nmake to build the GPU runtime on Windows; install one and prepare again')
   }
+  // A cross build names its compilers in a toolchain file; a native one has none and is unaffected.
+  const toolchain = await platform.toolchain(join(root, 'toolchain'))
   await run('cmake', [
     '-S', source,
     '-B', build,
     ...generator,
     '-DCMAKE_BUILD_TYPE=Release',
     '-DLLAMA_CURL=OFF',
+    ...toolchain === undefined ? [] : [`-DCMAKE_TOOLCHAIN_FILE=${toolchain.toolchainFile}`],
     ...BACKEND_FLAGS[input.backend],
     ...platform.configureArguments({
       backend: input.backend,
@@ -504,6 +564,7 @@ async function buildOnce(input: BuildInput): Promise<string> {
   if (produced === undefined) {
     throw new Error(`llama.cpp build finished without producing any of: ${runtimePaths(input.config, input.backend, 'server').join(', ')}`)
   }
+  await currentPlatform().afterBuild(dirname(produced))
   await discardOtherVersions(input.config)
   notifyRuntimeAvailable()
   return produced
@@ -520,7 +581,12 @@ async function buildOnce(input: BuildInput): Promise<string> {
  */
 export async function discardOtherVersions(config: Config): Promise<string[]> {
   const root = join(config.dataRoot, 'gpu')
-  const keep = new Set([`${SOURCE_PREFIX}${llamaVersion()}`, ...(['metal', 'hip', 'cuda', 'vulkan'] as const).map((backend) => `build-${llamaVersion()}-${backend}`)])
+  // Derived from the backend union rather than listed by hand: a backend added later would
+  // otherwise be cleaned up as an unknown directory right after it finished building.
+  const keep = new Set<string>([
+    `${SOURCE_PREFIX}${llamaVersion()}`,
+    ...GPU_BACKENDS.map((backend) => `build-${llamaVersion()}-${backend}`),
+  ])
   const entries = await readdir(root, { withFileTypes: true }).catch(() => [])
   const removed: string[] = []
   for (const entry of entries) {

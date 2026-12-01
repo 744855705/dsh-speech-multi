@@ -51,11 +51,22 @@ conventional install locations. A fixed path is the last resort on purpose: dist
 things, vendor tarballs unpack wherever the user chose, and Windows installs ROCm side by side per
 version rather than in one place.
 
-On Android the GPU is only reachable through the Android loader, so the plugin takes the runtime the
-App supplies — `gpuRuntimeDir`, or the `DSH_GPU_RUNTIME` variable the App sets — instead of building
-one, reads its `vulkaninfo` and `glslc`, and starts child processes with the runtime's libraries and
-the system directories on the loader path. None of that applies elsewhere: other hosts keep building
-their own runtime and pass a library path with one entry in it.
+On Android the GPU is only reachable through the Android loader and, in practice, only through
+OpenCL: the Vulkan backend returns correct text for BF16 alone on Adreno, while OpenCL handles every
+precision the models ship in. The plugin therefore cross-compiles llama.cpp with a bionic toolchain
+whose output names `/system/bin/linker64`, builds the OpenCL backend and leaves Vulkan out, and
+places the two library links a finished runtime cannot find for itself. A runtime supplied through
+`gpuRuntimeDir`, or the `DSH_GPU_RUNTIME` variable the App sets, is the fallback when that build
+cannot be had.
+
+Two consequences follow that do not exist elsewhere. A binary from the guest's own compiler binds the
+guest's loader and can never open the driver, so a build is only accepted when its ELF interpreter is
+the Android linker — the file format alone cannot tell the two apart. And the GPU cannot be named
+until the runtime exists, because only the runtime can enumerate it, so on such a host every model is
+registered up front and the device is resolved during preparation.
+
+None of that applies elsewhere: other hosts keep building their own runtime, prefer a supplied one
+over it, and pass a library path with one entry in it.
 
 Where there is no discrete card the integrated one is used instead: a phone has nothing else, and
 refusing it would leave the plugin without a GPU. `gpuDeviceClass` overrides that — `discrete`

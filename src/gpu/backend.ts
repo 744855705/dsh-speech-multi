@@ -21,7 +21,7 @@ import { join } from 'node:path'
 import { currentPlatform, probe, vulkanIntegerDotProduct, type PlatformProfile } from './platform.ts'
 
 /** Backend llama.cpp is built against. */
-export type GpuBackend = 'metal' | 'hip' | 'cuda' | 'vulkan'
+export type GpuBackend = 'metal' | 'hip' | 'cuda' | 'vulkan' | 'opencl'
 
 /** What the machine can offer. */
 export interface GpuDevice {
@@ -66,6 +66,11 @@ const INTEGRATED_PATTERNS: readonly RegExp[] = [
   /\bAPU\b/iu,
   /Radeon(?:\(TM\)|™)?\s*Graphics\b/iu,
   /\bVega\s+\d+\b/iu,
+  // A phone's GPU is part of the same package as the processor and shares its memory; the OpenCL
+  // report says nothing about the class, so the name is what identifies it.
+  /\bAdreno\b/iu,
+  /\bMali\b/iu,
+  /\bPowerVR\b/iu,
 ]
 
 /**
@@ -379,6 +384,40 @@ function vulkanDevices(platform: PlatformProfile): readonly RawDevice[] | undefi
 }
 
 /**
+ * Parse the device list llama.cpp prints for its OpenCL backend.
+ *
+ * The runtime is the only thing that can enumerate the vendor device, so its own report is the
+ * source: one line per device, with the name and the memory it may use.
+ * @param stdout - output of `--list-devices`.
+ * @returns per-device name and memory, or undefined when no OpenCL device was listed.
+ */
+export function parseOpenClDevices(stdout: string): readonly RawDevice[] | undefined {
+  const devices: RawDevice[] = []
+  for (const line of stdout.split('\n')) {
+    const match = /^\s*GPUOpenCL:\s*(.+?)\s*\((\d+)\s*MiB,\s*(\d+)\s*MiB free\)/u.exec(line)
+    if (match?.[1] === undefined) continue
+    const name = match[1].trim()
+    const vramBytes = Number(match[2]) * 1024 * 1024
+    if (!Number.isFinite(vramBytes) || vramBytes <= 0) continue
+    // A phone's GPU shares memory with the processor; the driver reports it that way.
+    devices.push({ name, vramBytes, kind: kindFromName(name) })
+  }
+  return devices.length > 0 ? devices : undefined
+}
+
+/**
+ * Ask the runtime which OpenCL devices it can see.
+ * @param platform - platform profile supplying the probe environment.
+ * @param binary - runtime executable.
+ * @returns the devices, or undefined when the probe failed.
+ */
+function openclDevices(platform: PlatformProfile, binary: string | undefined): readonly RawDevice[] | undefined {
+  if (binary === undefined) return undefined
+  const stdout = probe(binary, ['--list-devices'], { env: platform.probeEnvironment() })
+  return stdout === undefined ? undefined : parseOpenClDevices(stdout)
+}
+
+/**
  * Probe the machine for a usable discrete GPU.
  *
  * Preference order is HIP, then CUDA, then Vulkan: the first two build against the vendor's own
@@ -397,7 +436,8 @@ function vulkanDevices(platform: PlatformProfile): readonly RawDevice[] | undefi
 export function detectGpu(prefer?: GpuBackend | undefined,
   platform: PlatformProfile = currentPlatform(),
   deviceClass: DeviceClass = 'auto',
-  systemMemoryBytes = totalmem()): GpuDevice | undefined {
+  systemMemoryBytes = totalmem(),
+  openclBinary?: string | undefined): GpuDevice | undefined {
   const hipDevices = (): readonly RawDevice[] | undefined =>
     platform.id === 'win32' ? windowsHipDevices(platform) : rocmDevices()
   const candidates: readonly {
@@ -420,6 +460,9 @@ export function detectGpu(prefer?: GpuBackend | undefined,
     {
       backend: 'vulkan',
       ready: () => {
+        // A host that cross-compiles does not build Vulkan at all: on Adreno its quantised kernels
+        // return garbled text for everything but BF16, while OpenCL is correct at every precision.
+        if (platform.runtimeSource === 'build') return false
         const tools = platform.vulkanTools()
         if (tools.vulkaninfo === undefined) return false
         // glslc only matters where the shaders are compiled from source; a supplied runtime carries
@@ -427,6 +470,13 @@ export function detectGpu(prefer?: GpuBackend | undefined,
         return platform.runtimeSource === 'external' || tools.glslc !== undefined
       },
       list: () => vulkanDevices(platform),
+    },
+    {
+      backend: 'opencl',
+      // The only way to enumerate an OpenCL device is to ask the runtime, because no standalone tool
+      // reports the vendor driver on this platform.
+      ready: () => openclBinary !== undefined,
+      list: () => openclDevices(platform, openclBinary),
     },
   ]
   const usable = (candidate: (typeof candidates)[number]): GpuDevice | undefined => {
@@ -436,6 +486,8 @@ export function detectGpu(prefer?: GpuBackend | undefined,
     // The selection already normalized each device against the memory budget.
     const device = pickDevice(devices, deviceClass, systemMemoryBytes)
     if (device === undefined) return undefined
+    // Only the Vulkan path needs the feature probe: on OpenCL the quantised kernels are correct, so
+    // withholding them there would hide models the device runs perfectly well.
     const capabilities = candidate.backend === 'vulkan'
       ? { integerDotProduct: vulkanIntegerDotProduct(platform.vulkanTools().vulkaninfo, platform.probeEnvironment()) }
       : undefined

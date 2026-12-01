@@ -16,7 +16,7 @@ import { installLock, readLock } from './lock.ts'
 import { ModelProvider, providerInfo, type SharedRuntime } from './provider.ts'
 import { detectGpu } from './gpu/backend.ts'
 import { GpuProvider, gpuProviderInfo } from './gpu/provider.ts'
-import { runnableGpuModels } from './gpu/spec.ts'
+import { GPU_MODELS, runnableGpuModels } from './gpu/spec.ts'
 import { shutdownGpu } from './gpu/registry.ts'
 import { onRuntimeAvailable } from './gpu/build.ts'
 import { cleanupOrphans } from './gpu/ledger.ts'
@@ -121,6 +121,15 @@ export function apply(ctx: Context, given: Config): void {
 function enabledGpuProviders(ctx: Context, config: Config, manifest: AssetManifest): GpuProvider[] {
   if (!config.gpuEnabled) return []
   const profile = hostProfile(config)
+  if (profile.runtimeSource === 'build' && profile.runtimePreference === 'build-first') {
+    // The runtime has to be compiled before anything can enumerate the GPU, so the device cannot be
+    // known yet. Registering every model and resolving the device during preparation is what puts
+    // the settings page in front of the user instead of leaving them with CPU decoders alone.
+    const backend = config.gpuBackend ?? 'opencl'
+    const pending = { backend, name: 'pending', vramBytes: 0 } as const
+    ctx.logger.info(`speech-multi gpu: ${profile.id} host, ${backend} runtime will be built; models offered for preparation`)
+    return [...GPU_MODELS].map((spec) => new GpuProvider(ctx, config, spec, pending, manifest))
+  }
   const detected = detectGpu(config.gpuBackend, profile, config.gpuDeviceClass)
   if (detected === undefined) {
     // Silence here reads as "this plugin has no GPU support", which is not the same as "this machine

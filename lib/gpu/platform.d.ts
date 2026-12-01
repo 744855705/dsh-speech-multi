@@ -19,6 +19,17 @@ export interface ConfigureContext {
     /** Whether the vendor compiler environment was imported. */
     readonly msvc: boolean;
 }
+/** A compiler that targets a different runtime than the one running the build. */
+export interface CrossToolchain {
+    /** C compiler wrapper, which knows how to start the real one. */
+    readonly cc: string;
+    /** C++ compiler wrapper. */
+    readonly cxx: string;
+    /** CMake file naming the compilers and the search roots. */
+    readonly toolchainFile: string;
+    /** Prefix the toolchain was built for. */
+    readonly root: string;
+}
 /** Everything the GPU path needs from the operating system. */
 export interface PlatformProfile {
     /** Platform id, for logs and tests. */
@@ -30,6 +41,31 @@ export interface PlatformProfile {
      * produces a binary that never sees the GPU, so the runtime has to come from outside.
      */
     readonly runtimeSource: 'build' | 'external';
+    /**
+     * Which runtime wins when both a supplied one and a build are available.
+     *
+     * Every desktop platform prefers what the user supplied, because that is a deliberate choice. A
+     * host that must cross-compile is the reverse: the supplied runtime is the fallback, and the build
+     * is what the platform exists for.
+     */
+    readonly runtimePreference: 'supplied-first' | 'build-first';
+    /**
+     * The cross-compiler a host cannot build with its own compiler needs.
+     *
+     * Undefined everywhere a native build works. Where it is defined the build also becomes a cross
+     * build, with the toolchain file the returned record names.
+     * @param scratchDirectory - directory the build owns for generated files.
+     */
+    toolchain(scratchDirectory: string): Promise<CrossToolchain | undefined>;
+    /**
+     * Finish the runtime once it is built.
+     *
+     * A cross build targets a system whose libraries live outside the tree, so a few of them have to
+     * be pointed at before the binary can start. Everywhere else this does nothing.
+     * @param directory - the directory holding the built executables.
+     * @returns what was placed there.
+     */
+    afterBuild(directory: string): Promise<readonly string[]>;
     /**
      * Extra environment for probe commands.
      *

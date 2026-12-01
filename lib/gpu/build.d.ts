@@ -18,6 +18,15 @@ export declare function llamaVersion(): string;
  * @returns the absolute path.
  */
 export declare function sourceDirectory(config: Config): string;
+/** CMake flags per backend. */
+/** Every backend a runtime can be built for. */
+export declare const GPU_BACKENDS: readonly GpuBackend[];
+/**
+ * CMake flags that select one backend.
+ * @param backend - backend to build.
+ * @returns the flags, or an empty list for a backend that needs none.
+ */
+export declare function backendFlags(backend: GpuBackend): readonly string[];
 /** Inputs for resolving the runtime binary. */
 export interface BuildInput {
     readonly config: Config;
@@ -33,6 +42,8 @@ export interface BuildInput {
     readonly signal: AbortSignal;
     /** Reports a human-readable step, so the settings page can show what is happening. */
     readonly onStep?: ((step: string) => void) | undefined;
+    /** Reports something the user should know about but which did not stop the build. */
+    readonly onNotice?: ((message: string) => void) | undefined;
 }
 /**
  * Where the resident runtime lives for one backend.
@@ -71,6 +82,18 @@ export declare function findRuntimeSync(config: Config, backend: GpuBackend, kin
  * @param kind - which runtime.
  * @returns the path, or undefined when it is not built.
  */
+/**
+ * Resolve a runtime from this build only, ignoring anything supplied.
+ *
+ * The distinction matters on a host that cross-compiles: there, a supplied runtime is a fallback,
+ * and asking the preference-ordered resolver whether the build is done would answer yes whenever the
+ * fallback exists and skip the build entirely.
+ * @param config - plugin configuration.
+ * @param backend - backend it serves.
+ * @param kind - which runtime.
+ * @returns the built binary, or undefined when the build has not produced one.
+ */
+export declare function resolveBuiltRuntime(config: Config, backend: GpuBackend, kind: RuntimeKind): Promise<string | undefined>;
 export declare function resolveRuntime(config: Config, backend: GpuBackend, kind: RuntimeKind): Promise<string | undefined>;
 /**
  * Everything a runtime may be, in the order it should be tried.

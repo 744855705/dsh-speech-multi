@@ -8,7 +8,7 @@
 import type { Context } from '@deepseek-ai/cordis';
 import type { SpeechPreparation, SpeechPreparationOptions, SpeechPreparationState, SpeechProviderInfo, SpeechInput, Transcript } from '@deepseek-ai/dsh-experimental-speech-to-text/types';
 import type { Config } from '../config.ts';
-import type { GpuDevice } from './backend.ts';
+import { type GpuDevice } from './backend.ts';
 import { type GpuModelSpec } from './spec.ts';
 import type { AssetManifest } from '../runtime/assets.ts';
 /**
@@ -36,7 +36,6 @@ export declare class GpuProvider implements SpeechPreparation {
     private readonly ctx;
     private readonly config;
     readonly spec: GpuModelSpec;
-    readonly device: GpuDevice;
     private readonly manifest;
     private state;
     private readonly listeners;
@@ -44,6 +43,15 @@ export declare class GpuProvider implements SpeechPreparation {
     private files;
     /** Download in flight, so the page can show bytes while the build runs beside it. */
     private download;
+    /**
+     * The device this provider runs on.
+     *
+     * On a host that has to compile its runtime first, the GPU cannot be identified until that
+     * runtime exists — the only thing that can enumerate the device is the runtime itself. The
+     * provider is therefore registered with a placeholder and this is replaced during preparation.
+     */
+    device: GpuDevice;
+    private readonly devicePending;
     /** When the current build phase started, for the spinning indicator. */
     private buildStartedAt;
     private running;
@@ -109,6 +117,31 @@ export declare class GpuProvider implements SpeechPreparation {
      * @param signal - cancellation.
      */
     private install;
+    /**
+     * Compile the backend's kernels once, so the first dictation does not pay for it.
+     *
+     * Best effort by design: a failing warm-up says nothing about whether a real request would work,
+     * and refusing to finish preparing over it would turn a slow start into an unusable model.
+     * @param binary - the runtime that was just built.
+     * @param files - model and audio tower.
+     * @param signal - cancellation.
+     */
+    private warmUp;
+    /**
+     * Identify the device now that the runtime exists.
+     *
+     * The runtime is the only thing that can enumerate the GPU on a host that compiles it, so the
+     * provider was registered before its device was known. A device too small for this model is a
+     * failure worth naming: the model stays installed and simply cannot run.
+     * @param binary - the runtime that was just built.
+     * @throws when no device answers, or the one found has no room for this model.
+     */
+    private resolveDevice;
+    /**
+     * Refuse a model the device has no room for.
+     * @throws when the resolved device is smaller than this model needs.
+     */
+    private confirmCapacity;
     /** Report whichever job has something to say right now. */
     private report;
     /**

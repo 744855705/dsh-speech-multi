@@ -125,6 +125,13 @@ export interface Config {
      */
     gpuRuntimeDir?: string | undefined;
     /**
+     * Root of the cross-compilation toolchain, where a host cannot compile for itself.
+     *
+     * A bionic toolchain bakes its own prefix into the compiler, so the directory cannot be chosen
+     * freely; naming it here keeps the guess out of the build code.
+     */
+    gpuToolchainRoot?: string | undefined;
+    /**
      * Device memory to assume instead of the detected figure.
      *
      * The detection estimates how much of the nominal memory a model may use; on a small card that

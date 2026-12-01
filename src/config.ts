@@ -150,6 +150,13 @@ export interface Config {
    */
   gpuRuntimeDir?: string | undefined
   /**
+   * Root of the cross-compilation toolchain, where a host cannot compile for itself.
+   *
+   * A bionic toolchain bakes its own prefix into the compiler, so the directory cannot be chosen
+   * freely; naming it here keeps the guess out of the build code.
+   */
+  gpuToolchainRoot?: string | undefined
+  /**
    * Device memory to assume instead of the detected figure.
    *
    * The detection estimates how much of the nominal memory a model may use; on a small card that
@@ -237,7 +244,8 @@ export const Config: z<Partial<Config>, Config> = z.object({
   keepAliveSeconds: z.natural().max(60).default(defaultKeepAliveSeconds()),
   gpuDeviceClass: z.union([z.const('auto'), z.const('discrete'), z.const('integrated')]).default('auto'),
   gpuRuntimeDir: z.union([z.string().min(1), z.const(undefined)]),
-  gpuBackend: z.union([z.const('metal'), z.const('hip'), z.const('cuda'), z.const('vulkan'), z.const(undefined)]),
+  gpuToolchainRoot: z.union([z.string().min(1), z.const(undefined)]),
+  gpuBackend: z.union([z.const('metal'), z.const('hip'), z.const('cuda'), z.const('vulkan'), z.const('opencl'), z.const(undefined)]),
   gpuVramOverrideBytes: z.union([z.natural(), z.const(undefined)]),
 })
 

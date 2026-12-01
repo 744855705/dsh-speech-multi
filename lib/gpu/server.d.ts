@@ -75,7 +75,7 @@ export declare class LlamaServer {
      * @returns the transcript.
      * @throws when the server is not running or answers with an error.
      */
-    transcribe(audio: Uint8Array, signal: AbortSignal): Promise<string>;
+    transcribe(audio: Uint8Array, signal: AbortSignal, maxTokens?: number): Promise<string>;
     /**
      * Send one minimal completion, purely to keep the device busy.
      *

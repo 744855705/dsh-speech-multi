@@ -17,13 +17,13 @@ import { currentPlatform, type PlatformProfile } from './platform.ts'
  * @param platform - host platform as Node reports it.
  * @returns the profile to use.
  */
-export function hostProfile(config?: Pick<Config, 'gpuRuntimeDir'> | undefined,
+export function hostProfile(config?: Pick<Config, 'gpuRuntimeDir' | 'gpuToolchainRoot'> | undefined,
   platform: NodeJS.Platform = process.platform): PlatformProfile {
   const base = currentPlatform(platform)
   if (base.id === 'linux' && isAndroidHost()) {
     // The Android profile supplies its own spawn environment; wrapping it in the Linux one would drop
     // the system directories the bionic loader needs and leave libc itself unresolved.
-    return androidProfile(base, config?.gpuRuntimeDir)
+    return androidProfile(base, config)
   }
   if (config?.gpuRuntimeDir === undefined) return base
   // A supplied runtime needs its libraries on the search path everywhere, not only on a phone.

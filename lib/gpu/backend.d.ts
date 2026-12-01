@@ -1,6 +1,6 @@
 import { type PlatformProfile } from './platform.ts';
 /** Backend llama.cpp is built against. */
-export type GpuBackend = 'metal' | 'hip' | 'cuda' | 'vulkan';
+export type GpuBackend = 'metal' | 'hip' | 'cuda' | 'vulkan' | 'opencl';
 /** What the machine can offer. */
 export interface GpuDevice {
     /** Backend to build llama.cpp with. */
@@ -139,6 +139,15 @@ export declare const METAL_USABLE_RATIO = 0.9;
 export declare function parseMacDevices(stdout: string, unified: boolean, systemMemoryBytes?: number): readonly RawDevice[] | undefined;
 export declare function kernelVramBytes(read?: (path: string) => string): number;
 /**
+ * Parse the device list llama.cpp prints for its OpenCL backend.
+ *
+ * The runtime is the only thing that can enumerate the vendor device, so its own report is the
+ * source: one line per device, with the name and the memory it may use.
+ * @param stdout - output of `--list-devices`.
+ * @returns per-device name and memory, or undefined when no OpenCL device was listed.
+ */
+export declare function parseOpenClDevices(stdout: string): readonly RawDevice[] | undefined;
+/**
  * Probe the machine for a usable discrete GPU.
  *
  * Preference order is HIP, then CUDA, then Vulkan: the first two build against the vendor's own
@@ -154,7 +163,7 @@ export declare function kernelVramBytes(read?: (path: string) => string): number
  * @param systemMemoryBytes - total system memory, the budget an integrated GPU shares.
  * @returns the chosen device, or undefined when no acceptable one is available.
  */
-export declare function detectGpu(prefer?: GpuBackend | undefined, platform?: PlatformProfile, deviceClass?: DeviceClass, systemMemoryBytes?: number): GpuDevice | undefined;
+export declare function detectGpu(prefer?: GpuBackend | undefined, platform?: PlatformProfile, deviceClass?: DeviceClass, systemMemoryBytes?: number, openclBinary?: string | undefined): GpuDevice | undefined;
 /**
  * Compute capability of the first NVIDIA card, in the form CMake wants.
  *

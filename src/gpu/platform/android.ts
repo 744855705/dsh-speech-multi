@@ -1,19 +1,24 @@
 /**
  * The Android host profile.
  *
- * The plugin's own process runs inside a PRoot Ubuntu on the phone, so `process.platform` says
- * linux and every tool the guest provides links against its own glibc loader. That loader cannot
- * reach the GPU driver: Adreno is only visible through Android's linker and `/vendor/lib64/hw`.
- * Probing with the guest's `vulkaninfo` therefore finds a software rasterizer and nothing else.
+ * The plugin's process runs inside a PRoot Ubuntu on the phone, so `process.platform` says linux and
+ * every tool the guest provides links against its own glibc loader. That loader cannot reach the GPU
+ * driver: Adreno is only visible through Android's linker and `/vendor/lib64/hw`. Two consequences
+ * follow, and both are handled here rather than in the build code.
  *
- * Everything here exists to close that gap, and nothing here runs on another platform: this module
- * is only reached when the host says it is Android, and the profile it builds differs from Linux in
- * exactly four places — the probe environment, the Vulkan tools, the runtime source, and the server
- * tuning the driver needs.
+ * A binary compiled by the guest's own compiler binds the guest's loader and can never open the
+ * driver, so the runtime is cross-compiled with a bionic toolchain whose output names
+ * `/system/bin/linker64`. And the GPU is only usable through OpenCL: the Vulkan quantised kernels
+ * return correct text for BF16 alone, while OpenCL handles every precision the models ship in.
+ *
+ * Nothing here runs on another platform. This module is only reached when the host says it is
+ * Android, and the profile it builds overrides only what the driver forces.
  */
-import { existsSync } from 'node:fs'
+import { closeSync, existsSync, openSync, readSync } from 'node:fs'
+import { mkdir, symlink, writeFile, chmod } from 'node:fs/promises'
 import { delimiter, dirname, join } from 'node:path'
-import type { PlatformProfile } from '../platform.ts'
+import type { Config } from '../../config.ts'
+import type { CrossToolchain, PlatformProfile } from '../platform.ts'
 
 /** Marker the Android system image always carries, absent on an ordinary Linux desktop. */
 const ANDROID_LIBC = '/system/lib64/libc.so'
@@ -21,7 +26,24 @@ const ANDROID_LIBC = '/system/lib64/libc.so'
 /** Directory where the Vulkan driver's vendor implementation lives. */
 const ANDROID_VENDOR_HW = '/vendor/lib64/hw'
 
-/** Directories the Android loader searches for the Vulkan driver and its dependencies. */
+/** Loader every bionic executable names as its interpreter. */
+export const ANDROID_LOADER = '/system/bin/linker64'
+
+/** Vendor OpenCL driver, which the runtime links rather than ships. */
+const ANDROID_OPENCL_DRIVER = '/vendor/lib64/libOpenCL.so'
+
+/** System C++ runtime the vendor driver itself depends on. */
+const ANDROID_LIBCXX = '/system/lib64/libc++.so'
+
+/**
+ * Prefix a Termux toolchain bakes into its compiler.
+ *
+ * The path is compiled into clang — it searches `${prefix}/include/c++` for the standard headers —
+ * so it cannot be relocated the way an ordinary toolchain can.
+ */
+const TERMUX_PREFIX = '/data/data/com.termux/files/usr'
+
+/** Directories the Android loader searches for the driver and its dependencies. */
 export const ANDROID_LIBRARY_DIRECTORIES: readonly string[] = [
   '/system/lib64',
   '/vendor/lib64',
@@ -42,9 +64,10 @@ export function isAndroidHost(exists: (path: string) => boolean = existsSync): b
 }
 
 /**
- * Library path that reaches the Android Vulkan driver.
+ * Library path that reaches the Android driver.
  * @param runtimeDirectory - unpacked runtime, when one is configured.
  * @param existing - library path already in force.
+ * @param binaryDirectory - directory holding the executable being started.
  * @returns the entries to merge into a child environment.
  */
 export function androidLibraryPath(runtimeDirectory: string | undefined,
@@ -60,40 +83,186 @@ export function androidLibraryPath(runtimeDirectory: string | undefined,
 }
 
 /**
+ * Read the interpreter an ELF executable names.
+ *
+ * The header layout is fixed by the format: the program header table offset sits at 0x20 and its
+ * entry size and count at 0x36 and 0x38 for the 64-bit form. The entry of type 3 carries a file
+ * offset and length for the interpreter path.
+ * @param header - the first bytes of the file, at least 64 long.
+ * @param read - reads a byte range of the file.
+ * @returns the interpreter path, or undefined when the file is not a 64-bit ELF with one.
+ */
+export function elfInterpreter(header: Buffer,
+  read: (offset: number, length: number) => Buffer | undefined): string | undefined {
+  if (header.length < 64) return undefined
+  if (header[0] !== 0x7f || header[1] !== 0x45 || header[2] !== 0x4c || header[3] !== 0x46) return undefined
+  if (header[4] !== 2) return undefined
+  const phoff = Number(header.readBigUInt64LE(0x20))
+  const phentsize = header.readUInt16LE(0x36)
+  const phnum = header.readUInt16LE(0x38)
+  if (phoff <= 0 || phentsize < 56 || phnum === 0) return undefined
+  const table = read(phoff, phentsize * phnum)
+  if (table === undefined || table.length < phentsize * phnum) return undefined
+  for (let index = 0; index < phnum; index += 1) {
+    const base = index * phentsize
+    if (table.readUInt32LE(base) !== 3) continue
+    const offset = Number(table.readBigUInt64LE(base + 8))
+    const length = Number(table.readBigUInt64LE(base + 32))
+    if (offset <= 0 || length <= 0 || length > 4096) return undefined
+    const value = read(offset, length)
+    if (value === undefined) return undefined
+    const end = value.indexOf(0)
+    return value.toString('utf8', 0, end < 0 ? value.length : end)
+  }
+  return undefined
+}
+
+/**
+ * Write the compiler wrappers and the CMake toolchain file a bionic build needs.
+ *
+ * The wrappers exist because the bionic library path cannot be exported to the whole build: cmake
+ * itself is a glibc program, and handing it Android's libc makes it fail to start. Only the compiler
+ * sees the path, through a script the toolchain file points at.
+ * @param scratchDirectory - directory the build owns, where the wrappers are written.
+ * @param root - toolchain prefix, the directory clang was built for.
+ * @returns the compiler paths and the toolchain file.
+ */
+export async function prepareBionicToolchain(scratchDirectory: string,
+  root: string): Promise<CrossToolchain> {
+  const binaries = join(scratchDirectory, 'tcbin')
+  await mkdir(binaries, { recursive: true })
+  const wrapper = (compiler: string): string =>
+    ['#!/bin/sh', `export LD_LIBRARY_PATH=${join(root, 'lib')}`, `exec ${join(root, 'bin', compiler)} "$@"`, ''].join('\n')
+  const cc = join(binaries, 'clang')
+  const cxx = join(binaries, 'clang++')
+  await writeFile(cc, wrapper('clang'), 'utf8')
+  await writeFile(cxx, wrapper('clang++'), 'utf8')
+  await chmod(cc, 0o755)
+  await chmod(cxx, 0o755)
+  const toolchainFile = join(scratchDirectory, 'bionic.cmake')
+  await writeFile(toolchainFile, bionicToolchainFile(root, cc, cxx), 'utf8')
+  return { cc, cxx, toolchainFile, root }
+}
+
+/**
+ * The CMake toolchain file for a bionic build.
+ *
+ * `SUBPROCESS_SPAWN_VIA_FORK` is not optional: bionic below API 28 has no
+ * `posix_spawn_file_actions_addchdir_np`, and the subprocess code will not compile without it.
+ * @param root - toolchain prefix.
+ * @param cc - C compiler wrapper.
+ * @param cxx - C++ compiler wrapper.
+ * @returns the file body.
+ */
+export function bionicToolchainFile(root: string, cc: string, cxx: string): string {
+  return [
+    'set(CMAKE_SYSTEM_NAME Linux)',
+    'set(CMAKE_SYSTEM_PROCESSOR aarch64)',
+    `set(TERMUX_PREFIX ${root})`,
+    `set(CMAKE_C_COMPILER ${cc})`,
+    `set(CMAKE_CXX_COMPILER ${cxx})`,
+    'set(CMAKE_FIND_ROOT_PATH ${TERMUX_PREFIX})',
+    'set(CMAKE_FIND_ROOT_PATH_MODE_PROGRAM NEVER)',
+    'set(CMAKE_FIND_ROOT_PATH_MODE_LIBRARY ONLY)',
+    'set(CMAKE_FIND_ROOT_PATH_MODE_INCLUDE ONLY)',
+    'set(CMAKE_C_FLAGS_INIT "-fPIC -D_GNU_SOURCE -DSUBPROCESS_SPAWN_VIA_FORK=1")',
+    'set(CMAKE_CXX_FLAGS_INIT "-fPIC -D_GNU_SOURCE -DSUBPROCESS_SPAWN_VIA_FORK=1")',
+    'set(CMAKE_EXE_LINKER_FLAGS_INIT "-landroid-spawn")',
+    'set(CMAKE_SHARED_LINKER_FLAGS_INIT "-landroid-spawn")',
+    '',
+  ].join('\n')
+}
+
+/**
+ * Place the two libraries a finished OpenCL runtime cannot find on its own.
+ *
+ * The vendor driver is a system file the runtime links but must not copy, and it in turn needs the
+ * system `libc++.so` — whose soname differs from the `libc++_shared.so` the toolchain ships, so a
+ * missing link surfaces as a symbol lookup failure rather than a missing file.
+ * @param directory - the runtime's `bin` directory.
+ * @param exists - file existence check, injected for tests.
+ * @returns the links that were made.
+ */
+export async function linkAndroidLibraries(directory: string,
+  exists: (path: string) => boolean = existsSync): Promise<string[]> {
+  const links = [
+    { name: 'libOpenCL.so', target: ANDROID_OPENCL_DRIVER },
+    { name: 'libc++.so', target: ANDROID_LIBCXX },
+  ]
+  const made: string[] = []
+  for (const link of links) {
+    if (!exists(link.target)) continue
+    const path = join(directory, link.name)
+    if (exists(path)) continue
+    await symlink(link.target, path).catch(() => undefined)
+    made.push(path)
+  }
+  return made
+}
+
+/**
+ * Whether an executable names the Android loader as its interpreter.
+ *
+ * The ELF magic alone cannot tell a bionic binary from a glibc one, and the difference is not
+ * cosmetic: a glibc build in the guest starts fine and then fails the moment it touches the GPU,
+ * because its loader has no access to `/vendor`. Checking the interpreter rejects it at the point
+ * the build claims success instead.
+ * @param path - candidate executable.
+ * @returns true when the file is a 64-bit ELF naming {@link ANDROID_LOADER}.
+ */
+export async function hasAndroidInterpreter(path: string): Promise<boolean> {
+  let fd: number | undefined
+  try {
+    fd = openSync(path, 'r')
+    const header = Buffer.alloc(64)
+    if (readSync(fd, header, 0, 64, 0) < 64) return false
+    const read = (offset: number, length: number): Buffer | undefined => {
+      const buffer = Buffer.alloc(length)
+      return readSync(fd as number, buffer, 0, length, offset) === length ? buffer : undefined
+    }
+    return elfInterpreter(header, read) === ANDROID_LOADER
+  } catch {
+    return false
+  } finally {
+    if (fd !== undefined) closeSync(fd)
+  }
+}
+
+/**
  * Build the Android profile out of the Linux one.
  *
  * Composition rather than a second implementation: process handling, file layout and the executable
  * suffix are identical, and only what the driver forces is overridden.
  * @param base - the Linux profile.
- * @param runtimeDirectory - unpacked runtime the caller configured, if any.
+ * @param config - configuration naming the runtime and the toolchain, when either is set.
  * @returns the Android profile.
  */
-export function androidProfile(base: PlatformProfile, runtimeDirectory?: string | undefined): PlatformProfile {
+export function androidProfile(base: PlatformProfile,
+  config?: Pick<Config, 'gpuRuntimeDir' | 'gpuToolchainRoot'> | undefined): PlatformProfile {
+  const runtimeDirectory = config?.gpuRuntimeDir
+  const toolchainRoot = config?.gpuToolchainRoot ?? TERMUX_PREFIX
   return {
     ...base,
     id: 'android',
-    // A binary compiled in the guest binds the guest's loader, which cannot see the driver.
-    runtimeSource: 'external',
+    // A build here is a cross-build against the bionic toolchain, so it is worth attempting; a
+    // supplied runtime is the fallback when that fails.
+    runtimeSource: 'build',
+    // Compiling is the point on this host, so a supplied runtime only stands in when the build
+    // cannot be had — the reverse of every other platform, where nothing is compiled if one is given.
+    runtimePreference: 'build-first',
     probeEnvironment: () => androidLibraryPath(runtimeDirectory, process.env.LD_LIBRARY_PATH),
-    // The probe has to run under Android's loader, so the runtime's own copy wins over anything the
-    // guest image carries, and the system image is the fallback.
-    vulkanTools: () => {
-      // The system image is read-only and ships neither of these, so the runtime is the only place
-      // they are actually found; the system paths stay as a fallback for an image that has them.
-      const fromRuntime = (name: string): readonly string[] =>
-        runtimeDirectory === undefined ? [] : [join(runtimeDirectory, 'bin', name)]
-      return {
-        vulkaninfo: [...fromRuntime('vulkaninfo'), '/system/bin/vulkaninfo']
-          .find((candidate) => existsSync(candidate)),
-        glslc: [...fromRuntime('glslc'), '/system/bin/glslc', '/vendor/bin/glslc']
-          .find((candidate) => existsSync(candidate)),
-      }
-    },
+    toolchain: async (scratchDirectory) => await prepareBionicToolchain(scratchDirectory, toolchainRoot),
+    afterBuild: async (directory) => await linkAndroidLibraries(directory),
+    // A runtime compiled by the guest's compiler binds the guest's loader and can never open the
+    // driver, so the interpreter is the one property that separates a usable build from a broken one.
+    isRunnableImage: async (path) => await hasAndroidInterpreter(path),
     // A bionic binary resolves nothing without the Android system directories, and the runtime's own
     // libraries come first; the binary's directory covers a wrapper placed outside the runtime.
     libraryEnvironment: (binary) => androidLibraryPath(runtimeDirectory, process.env.LD_LIBRARY_PATH,
       dirname(binary)),
-    // Adreno loses the device with the default ubatch and spends memory warming up.
+    // Adreno loses the device with the default ubatch. Warmup is suppressed here and performed once
+    // at preparation instead: the OpenCL kernels compile on first use, which takes the better part
+    // of a minute and would otherwise be charged to the first dictation.
     serverTuning: () => ({ ubatch: 128, warmup: false }),
     // A phone has little headroom for prompt tokens; the tail is dropped rather than provoking a
     // device loss in the middle of a dictation.

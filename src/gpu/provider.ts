@@ -21,12 +21,14 @@ import { checkTranscript, sanitize, trimShortTrailingMarks } from '../health.ts'
 import { mergeHotwords } from '../hotwords.ts'
 import { existsSync } from 'node:fs'
 import { LLAMA_SOURCE_ARCHIVE, ensureLlamaBinary, findRuntimeSync, resolveRuntime } from './build.ts'
-import type { GpuDevice } from './backend.ts'
 import { installedGpuFiles, resolveGpuFiles, type GpuFilePaths } from './files.ts'
 import { transcribeWithLlama } from './run.ts'
 import { LlamaServer } from './server.ts'
 import { releaseAll, reserveGpu, touchGpu } from './registry.ts'
 import { hostProfile } from './host.ts'
+import { silenceWave } from './wave.ts'
+import { detectGpu, type GpuDevice } from './backend.ts'
+import { totalmem } from 'node:os'
 import { recordFailure } from './failures.ts'
 import { unsupportedReason, type GpuModelSpec } from './spec.ts'
 import type { AssetManifest } from '../runtime/assets.ts'
@@ -92,6 +94,16 @@ export class GpuProvider implements SpeechPreparation {
   private files: GpuFilePaths | undefined
   /** Download in flight, so the page can show bytes while the build runs beside it. */
   private download: { resource: string; completedBytes: number; totalBytes?: number } | undefined
+  /**
+   * The device this provider runs on.
+   *
+   * On a host that has to compile its runtime first, the GPU cannot be identified until that
+   * runtime exists — the only thing that can enumerate the device is the runtime itself. The
+   * provider is therefore registered with a placeholder and this is replaced during preparation.
+   */
+  device: GpuDevice
+  private readonly devicePending: boolean
+
   /** When the current build phase started, for the spinning indicator. */
   private buildStartedAt = Date.now()
   private running: { abort: AbortController; task: Promise<void> } | undefined
@@ -100,9 +112,11 @@ export class GpuProvider implements SpeechPreparation {
     private readonly ctx: Context,
     private readonly config: Config,
     readonly spec: GpuModelSpec,
-    readonly device: GpuDevice,
+    device: GpuDevice,
     private readonly manifest: AssetManifest,
   ) {
+    this.device = device
+    this.devicePending = device.vramBytes <= 0
     this.state = { phase: 'unprepared', steps: STEP_KINDS.map((kind) => ({ kind, status: 'pending' })) }
   }
 
@@ -301,6 +315,7 @@ export class GpuProvider implements SpeechPreparation {
           if (step === 'download') this.download = { resource: LLAMA_SOURCE_ARCHIVE, completedBytes: 0 }
           this.report()
         },
+        onNotice: (message) => this.ctx.logger.warn(message),
       })
       const files = resolveGpuFiles({
         spec: this.spec,
@@ -316,6 +331,9 @@ export class GpuProvider implements SpeechPreparation {
       this.binary = binary
       this.files = paths
       this.download = undefined
+      if (this.devicePending) await this.resolveDevice(binary)
+      else await this.confirmCapacity()
+      await this.warmUp(binary, paths, signal)
       this.publish({ phase: 'ready' })
       this.ctx.logger.info(`speech-multi gpu ${this.spec.id} ready on ${this.device.backend} (${this.device.name})`)
     } catch (error) {
@@ -331,6 +349,75 @@ export class GpuProvider implements SpeechPreparation {
       // The UI line is gone as soon as the panel closes, which turns a definite failure into an
       // unexplained one. Keep the last reason on disk beside the models.
       await recordFailure(this.config.dataRoot, this.spec.id, message)
+    }
+  }
+
+  /**
+   * Compile the backend's kernels once, so the first dictation does not pay for it.
+   *
+   * Best effort by design: a failing warm-up says nothing about whether a real request would work,
+   * and refusing to finish preparing over it would turn a slow start into an unusable model.
+   * @param binary - the runtime that was just built.
+   * @param files - model and audio tower.
+   * @param signal - cancellation.
+   */
+  private async warmUp(binary: string, files: GpuFilePaths, signal: AbortSignal): Promise<void> {
+    const profile = hostProfile(this.config)
+    if (profile.serverTuning().warmup !== false) return
+    const started = Date.now()
+    try {
+      const lease = await reserveGpu(this.config.dataRoot, `${this.spec.id}-warmup`, () => new LlamaServer({
+        binary,
+        files,
+        threads: this.config.threads,
+        environment: profile.libraryEnvironment(binary),
+        tuning: profile.serverTuning(),
+        hotwords: [],
+        onLog: (line) => this.ctx.logger.debug?.(`speech-multi ${this.spec.id} warmup: ${line}`),
+      }), this.config.idleTimeoutMs, 0)
+      try {
+        if (!lease.server.running) await lease.server.start(signal)
+        await lease.server.transcribe(silenceWave(1), signal, 1)
+      } finally {
+        lease.release()
+      }
+      this.ctx.logger.info(`speech-multi gpu ${this.spec.id} warmed up in ${((Date.now() - started) / 1000).toFixed(1)}s`)
+    } catch (error) {
+      if (signal.aborted) throw error
+      this.ctx.logger.warn(`speech-multi gpu ${this.spec.id} warm-up did not finish, the first request will be slower: ${String(error)}`)
+    }
+  }
+
+  /**
+   * Identify the device now that the runtime exists.
+   *
+   * The runtime is the only thing that can enumerate the GPU on a host that compiles it, so the
+   * provider was registered before its device was known. A device too small for this model is a
+   * failure worth naming: the model stays installed and simply cannot run.
+   * @param binary - the runtime that was just built.
+   * @throws when no device answers, or the one found has no room for this model.
+   */
+  private async resolveDevice(binary: string): Promise<void> {
+    const profile = hostProfile(this.config)
+    const detected = detectGpu(this.device.backend, profile, this.config.gpuDeviceClass,
+      totalmem(), binary)
+    if (detected === undefined) {
+      throw new Error(`speech-multi could not find an ${this.device.backend} device: the runtime enumerated none`)
+    }
+    this.device = this.config.gpuVramOverrideBytes === undefined
+      ? detected
+      : { ...detected, vramBytes: this.config.gpuVramOverrideBytes }
+    this.ctx.logger.info(`speech-multi gpu ${this.spec.id} resolved ${this.device.name} via ${this.device.backend}, ${(this.device.vramBytes / 1e9).toFixed(1)} GB`)
+    await this.confirmCapacity()
+  }
+
+  /**
+   * Refuse a model the device has no room for.
+   * @throws when the resolved device is smaller than this model needs.
+   */
+  private async confirmCapacity(): Promise<void> {
+    if (this.device.vramBytes > 0 && this.spec.requiredBytes > this.device.vramBytes) {
+      throw new Error(`speech-multi needs ${(this.spec.requiredBytes / 1e9).toFixed(1)} GB for ${this.spec.label}, but ${this.device.name} offers ${(this.device.vramBytes / 1e9).toFixed(1)} GB`)
     }
   }
 

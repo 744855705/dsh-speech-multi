@@ -6,7 +6,7 @@ import { type PlatformProfile } from './platform.ts';
  * @param platform - host platform as Node reports it.
  * @returns the profile to use.
  */
-export declare function hostProfile(config?: Pick<Config, 'gpuRuntimeDir'> | undefined, platform?: NodeJS.Platform): PlatformProfile;
+export declare function hostProfile(config?: Pick<Config, 'gpuRuntimeDir' | 'gpuToolchainRoot'> | undefined, platform?: NodeJS.Platform): PlatformProfile;
 /**
  * The runtime directory the App hands over, when it does.
  *

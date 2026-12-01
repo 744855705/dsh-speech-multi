@@ -4,10 +4,13 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import { Config } from '../src/config.ts'
-import { METAL_USABLE_RATIO, cudaArchitecture, detectGpu, deviceKind, isIntegratedDevice, isIntegratedName, kernelVramBytes, parseHipInfo, parseMacDevices, parseMacMemory, pickDevice, pickDiscreteDevice, usableDeviceMemory } from '../src/gpu/backend.ts'
+import { METAL_USABLE_RATIO, cudaArchitecture, detectGpu, deviceKind, isIntegratedDevice, isIntegratedName, kernelVramBytes, parseHipInfo, parseMacDevices, parseMacMemory, parseOpenClDevices, pickDevice, pickDiscreteDevice, usableDeviceMemory } from '../src/gpu/backend.ts'
 import { adoptSource, builtBinary, cachedGenerator, discardOtherVersions, findRuntimeSync, forgetIncompatibleCache, isUsableBinary, llamaVersion, notifyRuntimeAvailable, onRuntimeAvailable, resolveRuntime, runtimeCandidates, runtimePaths, sharedBuild, sourceDirectory } from '../src/gpu/build.ts'
 import { progressState } from '../src/gpu/provider.ts'
 import { audioPrompt, freePort } from '../src/gpu/server.ts'
+import { GPU_BACKENDS, backendFlags } from '../src/gpu/build.ts'
+import { hasAndroidInterpreter } from '../src/gpu/platform/android.ts'
+import { silenceWave } from '../src/gpu/wave.ts'
 import { BUILTIN_HOTWORDS, HOTWORD_CONFIG_LIMIT, mergeHotwords } from '../src/hotwords.ts'
 import { GPU_MODELS, runnableGpuModels, unsupportedReason } from '../src/gpu/spec.ts'
 import { acquireGpu, activeGpu, keepAliveRunning, noteCpuUse, releaseAll, reserveGpu } from '../src/gpu/registry.ts'
@@ -1467,12 +1470,14 @@ describe('android host', () => {
   })
 
   it('overrides only what the driver forces, and keeps the Linux behaviour otherwise', () => {
-    const profile = androidProfile(LINUX, '/data/runtime')
+    const profile = androidProfile(LINUX, { gpuRuntimeDir: '/data/runtime' })
     expect(profile.id).toBe('android')
-    expect(profile.runtimeSource).toBe('external')
+    // Compiling is the point here, so the build wins and a supplied runtime is the fallback.
+    expect(profile.runtimeSource).toBe('build')
+    expect(profile.runtimePreference).toBe('build-first')
+    expect(LINUX.runtimePreference).toBe('supplied-first')
     // Process handling and file layout are inherited unchanged.
     expect(profile.executableSuffix).toBe(LINUX.executableSuffix)
-    expect(profile.isRunnableImage).toBe(LINUX.isRunnableImage)
     // And the driver quirk is added only here.
     expect(profile.serverTuning()).toEqual({ ubatch: 128, warmup: false })
     expect(LINUX.serverTuning()).toEqual({})
@@ -1591,21 +1596,29 @@ describe('runtime discovery on android', () => {
     expect(withSuppliedRuntime(explicit, { DSH_GPU_RUNTIME: '/opt/dsh-gpu/runtime' }).gpuRuntimeDir).toBe('/chosen')
   })
 
-  it('finds both Vulkan tools inside the runtime, where the system image has neither', async () => {
+  it('writes the compiler wrappers and the toolchain file a bionic build needs', async () => {
     const root = await mkdtemp(join(tmpdir(), 'android-runtime-'))
     created.push(root)
-    const bin = join(root, 'bin')
-    await mkdir(bin, { recursive: true })
-    for (const name of ['vulkaninfo', 'glslc']) await writeFile(join(bin, name), 'binary')
-    const profile = androidProfile(LINUX, root)
-    expect(profile.vulkanTools().vulkaninfo).toBe(join(bin, 'vulkaninfo'))
-    expect(profile.vulkanTools().glslc).toBe(join(bin, 'glslc'))
+    const profile = androidProfile(LINUX, { gpuToolchainRoot: '/data/data/com.termux/files/usr' })
+    const toolchain = await profile.toolchain(join(root, 'toolchain'))
+    if (toolchain === undefined) throw new Error('android must offer a cross toolchain')
+    expect(existsSync(toolchain.cc)).toBe(true)
+    expect(existsSync(toolchain.cxx)).toBe(true)
+    expect(existsSync(toolchain.toolchainFile)).toBe(true)
+    // The wrapper is what keeps the Android loader path away from cmake itself.
+    expect(readFileSync(toolchain.cc, 'utf8')).toContain('/data/data/com.termux/files/usr/bin/clang')
+    const file = readFileSync(toolchain.toolchainFile, 'utf8')
+    expect(file).toContain('CMAKE_C_COMPILER ' + toolchain.cc)
+    // Without this the subprocess code does not compile against bionic.
+    expect(file).toContain('SUBPROCESS_SPAWN_VIA_FORK=1')
+    // A desktop host has nothing to cross-compile for.
+    expect(await currentPlatform('linux').toolchain(join(root, 't'))).toBeUndefined()
   })
 })
 
 describe('spawn environment', () => {
   it('gives a bionic runtime the directories it cannot resolve anything without', () => {
-    const profile = androidProfile(LINUX, '/opt/dsh-gpu/runtime')
+    const profile = androidProfile(LINUX, { gpuRuntimeDir: '/opt/dsh-gpu/runtime' })
     const path = profile.libraryEnvironment('/opt/dsh-gpu/runtime/bin/llama-server').LD_LIBRARY_PATH ?? ''
     expect(path).toContain('/opt/dsh-gpu/runtime/lib')
     for (const directory of ANDROID_LIBRARY_DIRECTORIES) expect(path).toContain(directory)
@@ -1640,5 +1653,122 @@ describe('server port', () => {
     // Whatever the platform allocates is accepted, so a cursor above any upper bound cannot break it.
     const port = await freePort()
     expect(port).toBeGreaterThan(0)
+  })
+})
+
+describe('opencl backend', () => {
+  const created: string[] = []
+
+  afterEach(async () => {
+    for (const directory of created.splice(0)) await rm(directory, { recursive: true, force: true })
+  })
+
+  it('parses the device list the runtime prints', () => {
+    const sample = [
+      "ggml_opencl: device: 'QUALCOMM Adreno(TM) 830 (OpenCL 3.0 Adreno(TM) 830)'",
+      '',
+      'Available devices:',
+      '  GPUOpenCL: QUALCOMM Adreno(TM) 830 (11535 MiB, 10511 MiB free)',
+    ].join('\n')
+    const devices = parseOpenClDevices(sample)
+    expect(devices).toHaveLength(1)
+    expect(devices?.[0]?.name).toBe('QUALCOMM Adreno(TM) 830')
+    expect(devices?.[0]?.vramBytes).toBe(11_535 * 1024 * 1024)
+    // A phone GPU shares its memory with the processor, so it is not a discrete card.
+    expect(devices?.[0]?.kind).toBe('integrated')
+  })
+
+  it('reports nothing when the runtime listed no device', () => {
+    expect(parseOpenClDevices('Available devices:\n')).toBeUndefined()
+    expect(parseOpenClDevices('')).toBeUndefined()
+  })
+
+  it('compiles OpenCL and leaves Vulkan out of the build', () => {
+    // Building both would let ggml pick Vulkan, whose quantised kernels garble the output on Adreno.
+    const flags = backendFlags('opencl')
+    expect(flags).toContain('-DGGML_OPENCL=ON')
+    expect(flags).toContain('-DGGML_VULKAN=OFF')
+  })
+
+  it('keeps every backend build directory, including ones added later', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'keep-'))
+    created.push(root)
+    const gpu = join(root, 'gpu')
+    const names = GPU_BACKENDS.map((backend) => `build-1.1.0-${backend}`)
+    for (const name of [...names, 'build-0.9.0-vulkan', 'unrelated']) {
+      await mkdir(join(gpu, name), { recursive: true })
+    }
+    const config = Config({ dataRoot: root })
+    const removed = await discardOtherVersions(config)
+    // The old version and the stray directory go; every current backend stays.
+    expect(removed).toEqual(['build-0.9.0-vulkan'].sort())
+    for (const name of names) expect(existsSync(join(gpu, name))).toBe(true)
+    expect(existsSync(join(gpu, 'unrelated'))).toBe(true)
+  })
+})
+
+describe('bionic runtime', () => {
+  const created: string[] = []
+
+  afterEach(async () => {
+    for (const directory of created.splice(0)) await rm(directory, { recursive: true, force: true })
+  })
+
+  /** Build a 64-bit ELF whose interpreter is the path given. */
+  function elfWithInterpreter(interpreter: string): Buffer {
+    const headerSize = 64
+    const phoff = headerSize
+    const interpOffset = headerSize + 56
+    const interp = Buffer.from(`${interpreter}\u0000`, 'utf8')
+    const buffer = Buffer.alloc(interpOffset + interp.length)
+    buffer[0] = 0x7f
+    buffer[1] = 0x45
+    buffer[2] = 0x4c
+    buffer[3] = 0x46
+    buffer[4] = 2
+    buffer.writeBigUInt64LE(BigInt(phoff), 0x20)
+    buffer.writeUInt16LE(56, 0x36)
+    buffer.writeUInt16LE(1, 0x38)
+    buffer.writeUInt32LE(3, phoff)
+    buffer.writeBigUInt64LE(BigInt(interpOffset), phoff + 8)
+    buffer.writeBigUInt64LE(BigInt(interp.length), phoff + 32)
+    interp.copy(buffer, interpOffset)
+    return buffer
+  }
+
+  it('accepts only a binary that names the Android loader', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'bionic-'))
+    created.push(root)
+    const bionic = join(root, 'bionic')
+    const glibc = join(root, 'glibc')
+    await writeFile(bionic, elfWithInterpreter('/system/bin/linker64'), { mode: 0o755 })
+    await writeFile(glibc, elfWithInterpreter('/lib/ld-linux-aarch64.so.1'), { mode: 0o755 })
+    expect(await hasAndroidInterpreter(bionic)).toBe(true)
+    // A glibc build starts fine and only fails when it touches the driver, so it has to be refused here.
+    expect(await hasAndroidInterpreter(glibc)).toBe(false)
+  })
+
+  it('refuses anything that is not a 64-bit ELF', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'bionic-'))
+    created.push(root)
+    const text = join(root, 'script')
+    await writeFile(text, '#!/bin/sh\n')
+    expect(await hasAndroidInterpreter(text)).toBe(false)
+    expect(await hasAndroidInterpreter(join(root, 'missing'))).toBe(false)
+  })
+})
+
+describe('warm-up recording', () => {
+  it('builds a WAV a decoder accepts', () => {
+    const wave = Buffer.from(silenceWave(1))
+    expect(wave.toString('ascii', 0, 4)).toBe('RIFF')
+    expect(wave.toString('ascii', 8, 12)).toBe('WAVE')
+    expect(wave.readUInt16LE(20)).toBe(1)
+    expect(wave.readUInt16LE(22)).toBe(1)
+    expect(wave.readUInt32LE(24)).toBe(16_000)
+    expect(wave.readUInt16LE(34)).toBe(16)
+    // One second of 16-bit mono samples, and the declared length has to match what is there.
+    expect(wave.readUInt32LE(40)).toBe(32_000)
+    expect(wave.length).toBe(44 + 32_000)
   })
 })
