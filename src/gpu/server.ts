@@ -13,15 +13,6 @@ import { createServer } from 'node:net'
 import type { GpuFilePaths } from './files.ts'
 import { CONTEXT_LONG } from './spec.ts'
 
-/** Lowest port handed to the server; below this the developer stack lives. */
-const MIN_SERVER_PORT = 30_000
-
-/** Highest port considered. */
-const MAX_SERVER_PORT = 60_000
-
-/** Times to look for a free port before giving up. */
-const PORT_ATTEMPTS = 8
-
 /** How long the server may take to answer its health endpoint. */
 const START_TIMEOUT_MS = 120_000
 
@@ -69,26 +60,27 @@ export function audioPrompt(marker: string, hotwords: readonly string[]): string
  *
  * Binding port zero lets the kernel pick, but the server needs a number in advance, so a throwaway
  * listener finds one and is closed again. The race that leaves is handled by the start retry.
- * @returns a port at or above {@link MIN_SERVER_PORT}.
+ * @returns a free loopback port, as the operating system allocates it.
  */
-async function freePort(): Promise<number> {
-  for (let attempt = 0; attempt < PORT_ATTEMPTS; attempt += 1) {
-    const port = await new Promise<number>((resolve, reject) => {
-      const probe = createServer()
-      probe.once('error', reject)
-      probe.listen(0, '127.0.0.1', () => {
-        const address = probe.address()
-        probe.close()
-        if (address === null || typeof address === 'string') {
-          reject(new Error('speech-multi could not inspect a loopback port'))
-          return
-        }
-        resolve(address.port)
-      })
+export async function freePort(): Promise<number> {
+  // The kernel already answered the question this function asks: a port from `listen(0)` is free by
+  // construction. Comparing it against a chosen range only asserted that the kernel allocates inside
+  // that range, which it does not promise anywhere — macOS hands out ports from 49152 upward and its
+  // cursor walks past any upper bound, so every attempt was refused and the resident server could
+  // never start. The port is taken as given; the caller learns the address it must connect to.
+  return await new Promise<number>((resolve, reject) => {
+    const probe = createServer()
+    probe.once('error', reject)
+    probe.listen(0, '127.0.0.1', () => {
+      const address = probe.address()
+      probe.close()
+      if (address === null || typeof address === 'string') {
+        reject(new Error('speech-multi could not inspect a loopback port'))
+        return
+      }
+      resolve(address.port)
     })
-    if (port >= MIN_SERVER_PORT && port <= MAX_SERVER_PORT) return port
-  }
-  throw new Error(`speech-multi could not obtain a loopback port at or above ${MIN_SERVER_PORT}`)
+  })
 }
 
 /**

@@ -7,7 +7,7 @@ import { Config } from '../src/config.ts'
 import { METAL_USABLE_RATIO, cudaArchitecture, detectGpu, deviceKind, isIntegratedDevice, isIntegratedName, kernelVramBytes, parseHipInfo, parseMacDevices, parseMacMemory, pickDevice, pickDiscreteDevice, usableDeviceMemory } from '../src/gpu/backend.ts'
 import { adoptSource, builtBinary, cachedGenerator, discardOtherVersions, findRuntimeSync, forgetIncompatibleCache, isUsableBinary, llamaVersion, notifyRuntimeAvailable, onRuntimeAvailable, resolveRuntime, runtimeCandidates, runtimePaths, sharedBuild, sourceDirectory } from '../src/gpu/build.ts'
 import { progressState } from '../src/gpu/provider.ts'
-import { audioPrompt } from '../src/gpu/server.ts'
+import { audioPrompt, freePort } from '../src/gpu/server.ts'
 import { BUILTIN_HOTWORDS, HOTWORD_CONFIG_LIMIT, mergeHotwords } from '../src/hotwords.ts'
 import { GPU_MODELS, runnableGpuModels, unsupportedReason } from '../src/gpu/spec.ts'
 import { acquireGpu, activeGpu, keepAliveRunning, noteCpuUse, releaseAll, reserveGpu } from '../src/gpu/registry.ts'
@@ -177,11 +177,16 @@ describe('discrete GPU selection', () => {
     expect(chosen?.name).toBe('AMD Radeon RX 7900 XTX')
   })
 
-  it('finds this machine\'s discrete card, not its APU', () => {
-    const device = detectGpu()
-    // The host running the suite has both; a machine without a discrete GPU skips the assertion.
-    if (device === undefined) return
-    expect(isIntegratedName(device.name)).toBe(false)
+  it('never mistakes an APU for the discrete card', () => {
+    // The default preference may legitimately return the integrated part on a machine that has no
+    // discrete card, so the assertion is made where a discrete one was actually asked for.
+    const discrete = detectGpu(undefined, undefined, 'discrete')
+    if (discrete !== undefined) expect(isIntegratedName(discrete.name)).toBe(false)
+    const integrated = detectGpu(undefined, undefined, 'integrated')
+    if (discrete !== undefined && integrated !== undefined) {
+      expect(isIntegratedName(integrated.name)).toBe(true)
+      expect(integrated.name).not.toBe(discrete.name)
+    }
   })
 })
 
@@ -1614,5 +1619,26 @@ describe('spawn environment', () => {
       const inherited = profile.libraryEnvironment('/opt/build/bin/llama-server')
       expect(Object.keys(inherited)).toHaveLength(1)
     }
+  })
+})
+
+describe('server port', () => {
+  it('takes the port the operating system hands out', async () => {
+    // The previous implementation refused anything outside 30000–60000, which on macOS is a range the
+    // kernel's cursor leaves; the resident server then never started and every request fell back to
+    // the batch path.
+    const ports = [await freePort(), await freePort(), await freePort()]
+    for (const port of ports) {
+      expect(Number.isInteger(port)).toBe(true)
+      expect(port).toBeGreaterThan(0)
+      expect(port).toBeLessThanOrEqual(65_535)
+    }
+    expect(new Set(ports).size).toBe(ports.length)
+  })
+
+  it('does not consult the ephemeral range', async () => {
+    // Whatever the platform allocates is accepted, so a cursor above any upper bound cannot break it.
+    const port = await freePort()
+    expect(port).toBeGreaterThan(0)
   })
 })

@@ -30,6 +30,14 @@ export interface ServerOptions {
  * @returns the prompt string, ending where the answer begins.
  */
 export declare function audioPrompt(marker: string, hotwords: readonly string[]): string;
+/**
+ * Ask the kernel for a free loopback port in the high range.
+ *
+ * Binding port zero lets the kernel pick, but the server needs a number in advance, so a throwaway
+ * listener finds one and is closed again. The race that leaves is handled by the start retry.
+ * @returns a free loopback port, as the operating system allocates it.
+ */
+export declare function freePort(): Promise<number>;
 /** One resident model server. */
 export declare class LlamaServer {
     private readonly options;

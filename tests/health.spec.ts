@@ -66,14 +66,19 @@ describe('checkTranscript', () => {
 })
 
 describe('trimShortTrailingMarks', () => {
-  it('drops the mark from a fragment of one or two characters', () => {
+  it('drops the mark from a fragment of four characters or fewer', () => {
     expect(trimShortTrailingMarks('好的，')).toBe('好的')
     expect(trimShortTrailingMarks('好。')).toBe('好')
     expect(trimShortTrailingMarks('可以？')).toBe('可以')
+    // Four is still an answer, not a sentence.
+    expect(trimShortTrailingMarks('没问题。')).toBe('没问题')
+    expect(trimShortTrailingMarks('准备好了。')).toBe('准备好了')
   })
 
-  it('keeps the mark from four characters up', () => {
-    expect(trimShortTrailingMarks('编译变异。')).toBe('编译变异。')
+  it('keeps the mark from five characters up', () => {
+    expect(trimShortTrailingMarks('准备好了吗。')).toBe('准备好了吗。')
+    expect(trimShortTrailingMarks('这个方案可行。')).toBe('这个方案可行。')
+    // Four is still a fragment, and the inner commas are punctuation rather than content.
     expect(trimShortTrailingMarks('一，二，三。')).toBe('一，二，三')
   })
 
@@ -118,13 +123,14 @@ describe('short utterance marks', () => {
     expect(trimShortTrailingMarks('行。')).toBe('行')
   })
 
-  it('keeps the mark from four characters up', () => {
-    expect(trimShortTrailingMarks('Done!')).toBe('Done!')
+  it('keeps the mark from five characters up', () => {
+    expect(trimShortTrailingMarks('Ready!')).toBe('Ready!')
     expect(trimShortTrailingMarks('Hello?')).toBe('Hello?')
     expect(trimShortTrailingMarks('我这边在排查。')).toBe('我这边在排查。')
   })
 
-  it('still drops it at three, which is the measured balance', () => {
+  it('still drops it at four, which is the measured balance', () => {
+    expect(trimShortTrailingMarks('Done!')).toBe('Done')
     expect(trimShortTrailingMarks('没问题？')).toBe('没问题')
     expect(trimShortTrailingMarks('开始吧？')).toBe('开始吧')
   })

@@ -162,3 +162,9 @@ describe('package and environment vocabulary', () => {
     expect(BUILTIN_HOTWORDS).toContain('实装')
   })
 })
+
+describe('iteration vocabulary', () => {
+  it('names the act of walking a collection', () => {
+    expect(BUILTIN_HOTWORDS).toContain('遍历')
+  })
+})
