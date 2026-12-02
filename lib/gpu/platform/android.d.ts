@@ -34,6 +34,17 @@ export declare function androidLibraryPath(runtimeDirectory: string | undefined,
  */
 export declare function elfInterpreter(header: Buffer, read: (offset: number, length: number) => Buffer | undefined): string | undefined;
 /**
+ * Where the bionic toolchain lives.
+ *
+ * An explicit setting wins, then the variable the App injects, and only then the path a Termux
+ * install uses — which is a default, not a promise, and would go stale the moment the App installs
+ * its toolchain somewhere else.
+ * @param config - configuration that may name the root.
+ * @param environment - process environment.
+ * @returns the toolchain prefix.
+ */
+export declare function toolchainRootFor(config?: Pick<Config, 'gpuToolchainRoot'> | undefined, environment?: NodeJS.ProcessEnv): string;
+/**
  * Write the compiler wrappers and the CMake toolchain file a bionic build needs.
  *
  * The wrappers exist because the bionic library path cannot be exported to the whole build: cmake
@@ -65,7 +76,7 @@ export declare function bionicToolchainFile(root: string, cc: string, cxx: strin
  * @param exists - file existence check, injected for tests.
  * @returns the links that were made.
  */
-export declare function linkAndroidLibraries(directory: string, exists?: (path: string) => boolean): Promise<string[]>;
+export declare function linkAndroidLibraries(directory: string, toolchainRoot?: string, exists?: (path: string) => boolean): Promise<string[]>;
 /**
  * Whether an executable names the Android loader as its interpreter.
  *

@@ -70,6 +70,11 @@ registered up front and the device is resolved during preparation.
 None of that applies elsewhere: other hosts keep building their own runtime, prefer a supplied one
 over it, and pass a library path with one entry in it.
 
+The built product is searched before any supplied runtime, and it carries copies of the three
+libraries the toolchain provides, so it stands alone once built. A supplied runtime and a local build
+share sonames; searching the supplied one first loads an old implementation against a new ggml, which
+answers correctly and then aborts on exit.
+
 The Adreno driver also faults while loading the audio tower onto the device, so on that host the
 resident server is told to keep the tower on the processor. The option is part of the same tuning the
 platform profile supplies, and the other profiles supply nothing, so their command lines are

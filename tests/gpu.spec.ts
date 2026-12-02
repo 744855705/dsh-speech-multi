@@ -18,7 +18,7 @@ import { cleanupOrphans, ledgerPath, looksLikeOurServer, readLedger, writeLedger
 import { failurePath, recordFailure } from '../src/gpu/failures.ts'
 import { defaultBuildJobs, defaultKeepAliveSeconds } from '../src/config.ts'
 import { LINUX, compareVersions, conventionalFor, currentPlatform, executableNames, hasPortableExecutable, locateTool, parseVulkanHeaps, rocmBin, which, windowsBuildEnvironment } from '../src/gpu/platform.ts'
-import { ANDROID_LIBRARY_DIRECTORIES, androidLibraryPath, androidProfile, isAndroidHost } from '../src/gpu/platform/android.ts'
+import { ANDROID_LIBRARY_DIRECTORIES, androidLibraryPath, androidProfile, isAndroidHost, linkAndroidLibraries, toolchainRootFor } from '../src/gpu/platform/android.ts'
 import { runtimeDirectoryFromEnvironment, withSuppliedRuntime } from '../src/gpu/host.ts'
 import { delimiter } from 'node:path'
 import { deflateRawSync } from 'node:zlib'
@@ -1824,5 +1824,68 @@ describe('cross build wiring', () => {
     expect(paths[0]).toBe(join(root, 'gpu', `build-${llamaVersion()}-opencl`, 'bin', 'llama-server'))
     // The resolution order comes from the profile in force, which is what decides the fallback.
     expect(runtimeCandidates(config, 'opencl', 'server')[0]).toBe(paths[0])
+  })
+})
+
+describe('android library path order', () => {
+  it('searches the built product before a supplied runtime', () => {
+    // Both trees carry libraries with the same soname. Searching the supplied one first loaded an
+    // old implementation against the new ggml, and the process aborted on exit.
+    const path = androidLibraryPath('/opt/supplied', '/existing', '/build/bin').LD_LIBRARY_PATH ?? ''
+    const parts = path.split(':')
+    expect(parts[0]).toBe('/build/bin')
+    expect(parts[1]).toBe('/opt/supplied/lib')
+    for (const directory of ANDROID_LIBRARY_DIRECTORIES) expect(parts).toContain(directory)
+    expect(parts.at(-1)).toBe('/existing')
+  })
+
+  it('keeps the supplied runtime reachable when nothing was built', () => {
+    const path = androidLibraryPath('/opt/supplied', undefined).LD_LIBRARY_PATH ?? ''
+    expect(path.split(':')[0]).toBe('/opt/supplied/lib')
+  })
+})
+
+describe('runtime libraries', () => {
+  const created: string[] = []
+
+  afterEach(async () => {
+    for (const directory of created.splice(0)) await rm(directory, { recursive: true, force: true })
+  })
+
+  it('copies the toolchain libraries so the product stands alone', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'libs-'))
+    created.push(root)
+    const toolchain = join(root, 'toolchain', 'lib')
+    const product = join(root, 'build', 'bin')
+    await mkdir(toolchain, { recursive: true })
+    await mkdir(product, { recursive: true })
+    for (const name of ['libc++_shared.so', 'libandroid-spawn.so', 'libz.so.1.4']) {
+      await writeFile(join(toolchain, name), name)
+    }
+    const placed = await linkAndroidLibraries(product, join(root, 'toolchain'))
+    // The build links against these three, and none of them is a product of the build itself.
+    expect(placed).toContain(join(product, 'libc++_shared.so'))
+    expect(placed).toContain(join(product, 'libandroid-spawn.so'))
+    expect(placed).toContain(join(product, 'libz.so.1.4'))
+    expect(readFileSync(join(product, 'libc++_shared.so'), 'utf8')).toBe('libc++_shared.so')
+  })
+
+  it('copies nothing it cannot find', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'libs-'))
+    created.push(root)
+    const product = join(root, 'bin')
+    await mkdir(product, { recursive: true })
+    expect(await linkAndroidLibraries(product, join(root, 'absent'))).toEqual([])
+  })
+})
+
+describe('toolchain root', () => {
+  it('prefers the setting, then the variable the App injects, then the Termux default', () => {
+    const env = { DSH_TOOLCHAIN_ROOT: '/from/env' }
+    expect(toolchainRootFor({ gpuToolchainRoot: '/from/config' }, env)).toBe('/from/config')
+    expect(toolchainRootFor({}, env)).toBe('/from/env')
+    // The hard-coded path is a default, not a promise.
+    expect(toolchainRootFor({}, {})).toBe('/data/data/com.termux/files/usr')
+    expect(toolchainRootFor({ gpuToolchainRoot: '' }, {})).toBe('/data/data/com.termux/files/usr')
   })
 })

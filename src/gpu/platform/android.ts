@@ -15,7 +15,7 @@
  * Android, and the profile it builds overrides only what the driver forces.
  */
 import { closeSync, existsSync, openSync, readSync } from 'node:fs'
-import { mkdir, symlink, writeFile, chmod } from 'node:fs/promises'
+import { chmod, copyFile, mkdir, readdir, symlink, writeFile } from 'node:fs/promises'
 import { delimiter, dirname, join } from 'node:path'
 import type { Config } from '../../config.ts'
 import type { CrossToolchain, PlatformProfile } from '../platform.ts'
@@ -73,10 +73,14 @@ export function isAndroidHost(exists: (path: string) => boolean = existsSync): b
 export function androidLibraryPath(runtimeDirectory: string | undefined,
   existing: string | undefined, binaryDirectory?: string | undefined): Record<string, string> {
   return {
+    // The binary's own directory comes first. A supplied runtime and a local build both carry
+    // libraries with the same soname, so whichever is searched first wins; putting the supplied one
+    // ahead of the build loaded the old implementation against the new ggml, a combination neither
+    // side had ever tested, and the process aborted on exit with a heap error that nothing surfaced.
     LD_LIBRARY_PATH: [
+      ...binaryDirectory === undefined ? [] : [binaryDirectory],
       ...runtimeDirectory === undefined ? [] : [join(runtimeDirectory, 'lib')],
       ...ANDROID_LIBRARY_DIRECTORIES,
-      ...binaryDirectory === undefined ? [] : [binaryDirectory],
       existing,
     ].filter(Boolean).join(delimiter),
   }
@@ -115,6 +119,25 @@ export function elfInterpreter(header: Buffer,
     return value.toString('utf8', 0, end < 0 ? value.length : end)
   }
   return undefined
+}
+
+/**
+ * Where the bionic toolchain lives.
+ *
+ * An explicit setting wins, then the variable the App injects, and only then the path a Termux
+ * install uses — which is a default, not a promise, and would go stale the moment the App installs
+ * its toolchain somewhere else.
+ * @param config - configuration that may name the root.
+ * @param environment - process environment.
+ * @returns the toolchain prefix.
+ */
+export function toolchainRootFor(config?: Pick<Config, 'gpuToolchainRoot'> | undefined,
+  environment: NodeJS.ProcessEnv = process.env): string {
+  const configured = config?.gpuToolchainRoot
+  if (configured !== undefined && configured.length > 0) return configured
+  const supplied = environment.DSH_TOOLCHAIN_ROOT
+  if (supplied !== undefined && supplied.length > 0) return supplied
+  return TERMUX_PREFIX
 }
 
 /**
@@ -184,21 +207,47 @@ export function bionicToolchainFile(root: string, cc: string, cxx: string): stri
  * @returns the links that were made.
  */
 export async function linkAndroidLibraries(directory: string,
+  toolchainRoot: string = TERMUX_PREFIX,
   exists: (path: string) => boolean = existsSync): Promise<string[]> {
   const links = [
     { name: 'libOpenCL.so', target: ANDROID_OPENCL_DRIVER },
     { name: 'libc++.so', target: ANDROID_LIBCXX },
   ]
-  const made: string[] = []
+  const placed: string[] = []
   for (const link of links) {
     if (!exists(link.target)) continue
     const path = join(directory, link.name)
     if (exists(path)) continue
     await symlink(link.target, path).catch(() => undefined)
-    made.push(path)
+    placed.push(path)
   }
-  return made
+  // The build links against three libraries that live in the toolchain rather than in the product:
+  // the C++ runtime, the spawn shim the bionic build needs, and zlib. Copying them makes the output
+  // self-contained, so the toolchain and any supplied runtime can be removed afterwards.
+  for (const name of TOOLCHAIN_LIBRARIES) {
+    const source = join(toolchainRoot, 'lib', name)
+    const target = join(directory, name)
+    if (!exists(source) || exists(target)) continue
+    await copyFile(source, target).catch(() => undefined)
+    placed.push(target)
+  }
+  // zlib carries its version in the name, so it is matched rather than listed.
+  const toolchainLib = join(toolchainRoot, 'lib')
+  const zlib = exists(toolchainLib)
+    ? (await readdir(toolchainLib).catch(() => [] as string[]))
+      .filter((entry) => /^libz\.so\./u.test(entry))
+      .sort()
+      .at(-1)
+    : undefined
+  if (zlib !== undefined && !exists(join(directory, zlib))) {
+    await copyFile(join(toolchainLib, zlib), join(directory, zlib)).catch(() => undefined)
+    placed.push(join(directory, zlib))
+  }
+  return placed
 }
+
+/** Libraries the toolchain provides and the product does not. */
+const TOOLCHAIN_LIBRARIES: readonly string[] = ['libc++_shared.so', 'libandroid-spawn.so']
 
 /**
  * Whether an executable names the Android loader as its interpreter.
@@ -240,7 +289,7 @@ export async function hasAndroidInterpreter(path: string): Promise<boolean> {
 export function androidProfile(base: PlatformProfile,
   config?: Pick<Config, 'gpuRuntimeDir' | 'gpuToolchainRoot'> | undefined): PlatformProfile {
   const runtimeDirectory = config?.gpuRuntimeDir
-  const toolchainRoot = config?.gpuToolchainRoot ?? TERMUX_PREFIX
+  const toolchainRoot = toolchainRootFor(config)
   return {
     ...base,
     id: 'android',
@@ -252,7 +301,7 @@ export function androidProfile(base: PlatformProfile,
     runtimePreference: 'build-first',
     probeEnvironment: () => androidLibraryPath(runtimeDirectory, process.env.LD_LIBRARY_PATH),
     toolchain: async (scratchDirectory) => await prepareBionicToolchain(scratchDirectory, toolchainRoot),
-    afterBuild: async (directory) => await linkAndroidLibraries(directory),
+    afterBuild: async (directory) => await linkAndroidLibraries(directory, toolchainRoot),
     // FindOpenCL wants a header directory and a library, and the toolchain directory the App ships
     // need not carry either. Naming them removes that dependency: the header comes from the
     // toolchain, and the library is the vendor driver itself rather than a loader that would have to

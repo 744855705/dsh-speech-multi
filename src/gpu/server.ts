@@ -283,7 +283,12 @@ export class LlamaServer {
     this.marker = undefined
     if (child === undefined || child.exitCode !== null || child.signalCode !== null) return
     const exited = new Promise<void>((resolve) => {
-      child.once('exit', () => {
+      child.once('exit', (code, signal) => {
+        // A non-zero exit is how a corrupted library combination shows up: the process aborts on
+        // shutdown after answering correctly, so without this line the fault leaves no trace at all.
+        if (code !== null && code !== 0) {
+          this.options.onLog?.(`llama-server exited with code ${code} (signal ${signal ?? 'none'})`)
+        }
         resolve()
       })
     })
