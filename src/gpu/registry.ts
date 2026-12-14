@@ -49,9 +49,12 @@ const ROOTS = new Map<string, Residency>()
 
 /**
  * Write down what is running, so a crash cannot hide it.
+ *
+ * Called after a server starts as well as after it stops: only the start makes the pid and port
+ * known, and without that record the next activation has nothing to clean up after a killed host.
  * @param dataRoot - plugin data directory.
  */
-async function recordServers(dataRoot: string): Promise<void> {
+export async function persistResidentServers(dataRoot: string): Promise<void> {
   const residency = ROOTS.get(dataRoot)
   const active = residency?.active
   const pid = active?.server.pid
@@ -118,7 +121,7 @@ export async function releaseAll(dataRoot: string): Promise<void> {
   disarmKeepAlive(residency)
   if (active !== undefined) {
     await active.server.stop()
-    await recordServers(dataRoot)
+    await persistResidentServers(dataRoot)
   }
 }
 
@@ -238,7 +241,7 @@ export async function acquireGpu(
     residency.active = undefined
     disarmKeepAlive(residency)
     await previous.server.stop()
-    await recordServers(dataRoot)
+    await persistResidentServers(dataRoot)
   }
   const server = residency.active?.server ?? create()
   residency.active = { id, server }

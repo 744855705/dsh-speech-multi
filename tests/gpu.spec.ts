@@ -13,7 +13,7 @@ import { hasAndroidInterpreter } from '../src/gpu/platform/android.ts'
 import { silenceWave } from '../src/gpu/wave.ts'
 import { BUILTIN_HOTWORDS, HOTWORD_CONFIG_LIMIT, mergeHotwords } from '../src/hotwords.ts'
 import { GPU_MODELS, runnableGpuModels, unsupportedReason } from '../src/gpu/spec.ts'
-import { acquireGpu, activeGpu, keepAliveRunning, noteCpuUse, releaseAll, reserveGpu } from '../src/gpu/registry.ts'
+import { acquireGpu, activeGpu, keepAliveRunning, noteCpuUse, persistResidentServers, releaseAll, reserveGpu } from '../src/gpu/registry.ts'
 import { cleanupOrphans, ledgerPath, looksLikeOurServer, readLedger, writeLedger } from '../src/gpu/ledger.ts'
 import { failurePath, recordFailure } from '../src/gpu/failures.ts'
 import { defaultBuildJobs, defaultKeepAliveSeconds } from '../src/config.ts'
@@ -438,6 +438,30 @@ describe('gpu residency', () => {
     const second = await acquireGpu(root, 'gpu-a', () => stub(log, 'a'), 0)
     expect(second).toBe(first)
     expect(log).toEqual([])
+  })
+
+  it('records a started server so the next activation can clean up after a killed host', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'residency-'))
+    created.push(root)
+    await mkdir(join(root, 'gpu'), { recursive: true })
+    const server = {
+      async start(): Promise<number> {
+        return 31000
+      },
+      async stop(): Promise<void> {},
+      get running(): boolean {
+        return true
+      },
+      pid: 4321,
+      port: 31000,
+    } as never
+    const lease = await reserveGpu(root, 'gpu-a', () => server, 0)
+    await lease.server.start()
+    await persistResidentServers(root)
+    expect(await readLedger(root)).toEqual([{ pid: 4321, port: 31000, providerId: 'gpu-a' }])
+    lease.release()
+    await releaseAll(root)
+    expect(await readLedger(root)).toEqual([])
   })
 
   it('releases the card once the idle period elapses', async () => {

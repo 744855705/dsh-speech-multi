@@ -24,7 +24,7 @@ import { LLAMA_SOURCE_ARCHIVE, ensureLlamaBinary, findRuntimeSync, resolveRuntim
 import { installedGpuFiles, resolveGpuFiles, type GpuFilePaths } from './files.ts'
 import { transcribeWithLlama } from './run.ts'
 import { LlamaServer } from './server.ts'
-import { releaseAll, reserveGpu, touchGpu } from './registry.ts'
+import { persistResidentServers, releaseAll, reserveGpu, touchGpu } from './registry.ts'
 import { hostProfile } from './host.ts'
 import { silenceWave } from './wave.ts'
 import { detectGpu, type GpuDevice } from './backend.ts'
@@ -246,6 +246,7 @@ export class GpuProvider implements SpeechPreparation {
       }), this.config.idleTimeoutMs, this.config.keepAliveSeconds)
       try {
         if (!lease.server.running) await lease.server.start(signal)
+        await persistResidentServers(this.config.dataRoot)
         touchGpu(this.config.dataRoot, this.config.idleTimeoutMs)
         // The completion endpoint returns the model's own framing, including the language tag, so
         // the transcript is cleaned here exactly as the batch path cleans its stdout.
@@ -377,6 +378,7 @@ export class GpuProvider implements SpeechPreparation {
       }), this.config.idleTimeoutMs, 0)
       try {
         if (!lease.server.running) await lease.server.start(signal)
+        await persistResidentServers(this.config.dataRoot)
         await lease.server.transcribe(silenceWave(1), signal, 1)
       } finally {
         lease.release()

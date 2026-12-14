@@ -20,6 +20,14 @@ export interface ResidentServer {
     readonly server: LlamaServer;
 }
 /**
+ * Write down what is running, so a crash cannot hide it.
+ *
+ * Called after a server starts as well as after it stops: only the start makes the pid and port
+ * known, and without that record the next activation has nothing to clean up after a killed host.
+ * @param dataRoot - plugin data directory.
+ */
+export declare function persistResidentServers(dataRoot: string): Promise<void>;
+/**
  * Stop whatever holds the card.
  * @param dataRoot - plugin data directory.
  */
