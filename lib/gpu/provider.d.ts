@@ -83,11 +83,12 @@ export declare class GpuProvider implements SpeechPreparation {
      */
     transcribe(input: SpeechInput, signal: AbortSignal): Promise<Transcript>;
     /**
-     * Transcribe through the resident server, falling back to the batch CLI.
+     * Transcribe through the resident server, falling back to the CPU batch CLI.
      *
-     * The server keeps the weights loaded, so consecutive recordings pay only for the decode. If it
-     * cannot start — no room on the device, a runtime that rejects the flags — the batch path still
-     * produces a transcript instead of failing the invitation.
+     * The server keeps the weights loaded, so consecutive recordings pay only for the decode. If the
+     * GPU path fails — no room on the device, a runtime that rejects the flags, a server that cannot
+     * serve — the same batch CLI runs the model on the processor instead of failing the invitation.
+     * A failed GPU attempt is not fatal as long as the processor path can still answer.
      * @param binary - runtime binary.
      * @param files - model and audio tower.
      * @param input - recording.

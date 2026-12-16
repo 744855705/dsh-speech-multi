@@ -15,6 +15,8 @@ export interface LlamaRequest {
     readonly signal: AbortSignal;
     /** Library path the runtime needs; the caller knows the platform. */
     readonly environment?: Record<string, string> | undefined;
+    /** Force the processor backend; the default offloads every layer to the GPU. */
+    readonly cpu?: boolean | undefined;
 }
 /** One transcription result. */
 export interface LlamaResult {
@@ -32,6 +34,20 @@ export interface LlamaResult {
  * @returns the transcript.
  */
 export declare function parseTranscript(stdout: string): string;
+/**
+ * Arguments for one batch transcription.
+ *
+ * On the processor every layer stays off the device, and the audio tower must be pinned there too:
+ * its offload default follows the selected device, so without the flag a CPU run would still claim
+ * GPU memory and fail where the card is full.
+ * @param files - model and audio tower.
+ * @param audioPath - WAV file to transcribe.
+ * @param audioSeconds - recording length, which selects the context size.
+ * @param threads - CPU threads.
+ * @param cpu - true to run entirely on the processor.
+ * @returns the arguments after the program name.
+ */
+export declare function transcribeArguments(files: GpuFilePaths, audioPath: string, audioSeconds: number, threads: number, cpu?: boolean): string[];
 /**
  * Transcribe one recording.
  * @param request - binary, model files, audio and cancellation.

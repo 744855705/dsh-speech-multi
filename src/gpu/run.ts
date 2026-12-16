@@ -31,6 +31,8 @@ export interface LlamaRequest {
   readonly signal: AbortSignal
   /** Library path the runtime needs; the caller knows the platform. */
   readonly environment?: Record<string, string> | undefined
+  /** Force the processor backend; the default offloads every layer to the GPU. */
+  readonly cpu?: boolean | undefined
 }
 
 /** One transcription result. */
@@ -55,6 +57,35 @@ export function parseTranscript(stdout: string): string {
 }
 
 /**
+ * Arguments for one batch transcription.
+ *
+ * On the processor every layer stays off the device, and the audio tower must be pinned there too:
+ * its offload default follows the selected device, so without the flag a CPU run would still claim
+ * GPU memory and fail where the card is full.
+ * @param files - model and audio tower.
+ * @param audioPath - WAV file to transcribe.
+ * @param audioSeconds - recording length, which selects the context size.
+ * @param threads - CPU threads.
+ * @param cpu - true to run entirely on the processor.
+ * @returns the arguments after the program name.
+ */
+export function transcribeArguments(files: GpuFilePaths, audioPath: string, audioSeconds: number,
+  threads: number, cpu = false): string[] {
+  return [
+    '-m', files.model,
+    '--mmproj', files.mmproj,
+    '--audio', audioPath,
+    '-p', '转写这段音频。',
+    '-n', '4096',
+    '--temp', '0',
+    '-ngl', cpu ? '0' : '99',
+    ...cpu ? ['--no-mmproj-offload'] : [],
+    '-t', String(threads),
+    '-c', String(contextFor(audioSeconds)),
+  ]
+}
+
+/**
  * Transcribe one recording.
  * @param request - binary, model files, audio and cancellation.
  * @returns the transcript and how long the runtime took.
@@ -66,17 +97,7 @@ export async function transcribeWithLlama(request: LlamaRequest): Promise<LlamaR
   await writeFile(wav, request.audio)
   const started = Date.now()
   try {
-    const argv = [
-      '-m', request.files.model,
-      '--mmproj', request.files.mmproj,
-      '--audio', wav,
-      '-p', '转写这段音频。',
-      '-n', '4096',
-      '--temp', '0',
-      '-ngl', '99',
-      '-t', String(request.threads),
-      '-c', String(contextFor(request.audioSeconds)),
-    ]
+    const argv = transcribeArguments(request.files, wav, request.audioSeconds, request.threads, request.cpu === true)
     const stdout = await runProcess(request.binary, argv, request.signal, request.environment)
     return { text: parseTranscript(stdout), inferenceSeconds: (Date.now() - started) / 1000 }
   } finally {

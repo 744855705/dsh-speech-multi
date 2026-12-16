@@ -1,12 +1,12 @@
 import { existsSync, readFileSync } from 'node:fs'
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import { Config } from '../src/config.ts'
 import { METAL_USABLE_RATIO, cudaArchitecture, detectGpu, deviceKind, isIntegratedDevice, isIntegratedName, kernelVramBytes, parseHipInfo, parseMacDevices, parseMacMemory, parseOpenClDevices, pickDevice, pickDiscreteDevice, usableDeviceMemory } from '../src/gpu/backend.ts'
 import { adoptSource, builtBinary, cachedGenerator, discardOtherVersions, findRuntimeSync, forgetIncompatibleCache, isUsableBinary, llamaVersion, notifyRuntimeAvailable, onRuntimeAvailable, resolveRuntime, runtimeCandidates, runtimePaths, sharedBuild, sourceDirectory } from '../src/gpu/build.ts'
-import { progressState } from '../src/gpu/provider.ts'
+import { GpuProvider, progressState } from '../src/gpu/provider.ts'
 import { audioPrompt, freePort } from '../src/gpu/server.ts'
 import { GPU_BACKENDS, backendFlags } from '../src/gpu/build.ts'
 import { hasAndroidInterpreter } from '../src/gpu/platform/android.ts'
@@ -24,7 +24,7 @@ import { delimiter } from 'node:path'
 import { deflateRawSync } from 'node:zlib'
 import { extractZip } from '../src/runtime/zip.ts'
 import { gpuModelRoot, installedGpuFiles, resolveGpuFiles } from '../src/gpu/files.ts'
-import { parseTranscript } from '../src/gpu/run.ts'
+import { parseTranscript, transcribeArguments } from '../src/gpu/run.ts'
 import { CONTEXT_LONG, CONTEXT_SHORT, contextFor } from '../src/gpu/spec.ts'
 import { loadManifest } from '../src/runtime/assets.ts'
 
@@ -101,6 +101,91 @@ describe('parseTranscript', () => {
 
   it('returns an empty string when the runtime said nothing', () => {
     expect(parseTranscript('\n\n')).toBe('')
+  })
+})
+
+describe('CPU fallback arguments', () => {
+  const files = { model: '/models/model.gguf', mmproj: '/models/mmproj.gguf' }
+
+  it('offloads every layer by default', () => {
+    const argv = transcribeArguments(files, '/tmp/a.wav', 5, 8)
+    expect(argv[argv.indexOf('-ngl') + 1]).toBe('99')
+    expect(argv).not.toContain('--no-mmproj-offload')
+  })
+
+  it('pins the model and the audio tower to the processor when asked for CPU', () => {
+    const argv = transcribeArguments(files, '/tmp/a.wav', 5, 8, true)
+    expect(argv[argv.indexOf('-ngl') + 1]).toBe('0')
+    expect(argv).toContain('--no-mmproj-offload')
+  })
+})
+
+describe('GPU failure CPU fallback', () => {
+  const created: string[] = []
+
+  afterEach(async () => {
+    for (const directory of created.splice(0)) await rm(directory, { recursive: true, force: true })
+  })
+
+  /**
+   * Build a provider whose resident server fails to start and whose batch CLI answers from the
+   * processor, with the batch arguments recorded beside it.
+   * @param batchBody - shell body for the fake `llama-mtmd-cli`.
+   * @returns the provider, the warnings it logged and the file holding the batch arguments.
+   */
+  async function failingProvider(batchBody: string): Promise<{
+    provider: GpuProvider
+    warnings: string[]
+    argsFile: string
+  }> {
+    const root = await mkdtemp(join(tmpdir(), 'gpu-cpu-fallback-'))
+    created.push(root)
+    const spec = GPU_MODELS[0]
+    if (spec === undefined) throw new Error('catalog has no GPU model')
+    const config = Config({
+      dataRoot: join(root, 'data'),
+      gpuLocalRoot: join(root, 'models'),
+      idleTimeoutMs: 0,
+      keepAliveSeconds: 0,
+    })
+    const server = runtimePaths(config, 'hip', 'server')[0]
+    const batch = runtimePaths(config, 'hip', 'batch')[0]
+    if (server === undefined || batch === undefined) throw new Error('runtime paths are missing')
+    await mkdir(dirname(server), { recursive: true })
+    await writeFile(server, '#!/bin/sh\necho "failed to allocate VRAM" >&2\nexit 1\n', { mode: 0o755 })
+    const argsFile = join(root, 'batch.args')
+    await writeFile(batch, batchBody.replace('ARGS_FILE', argsFile), { mode: 0o755 })
+    await mkdir(join(root, 'models'), { recursive: true })
+    await writeFile(join(root, 'models', spec.modelFile), 'model')
+    await writeFile(join(root, 'models', spec.mmprojFile), 'mmproj')
+    const warnings: string[] = []
+    const ctx = {
+      logger: { info: () => {}, warn: (message: string) => { warnings.push(message) }, debug: () => {} },
+    } as never
+    const provider = new GpuProvider(ctx, config, spec,
+      { backend: 'hip', vramBytes: 24 * GB, name: 'test card' }, loadManifest())
+    provider.inspect()
+    return { provider, warnings, argsFile }
+  }
+
+  it('falls back to a CPU batch run when the resident server cannot start', async () => {
+    const { provider, warnings, argsFile } = await failingProvider(
+      "#!/bin/sh\nprintf '%s\\n' \"$@\" > 'ARGS_FILE'\nprintf 'language Chinese<asr_text>你好\\n'\n")
+    expect(provider.snapshot().phase).toBe('standby')
+    const transcript = await provider.transcribe(
+      { audio: silenceWave(1), language: 'auto' }, new AbortController().signal)
+    expect(transcript.text).toBe('你好')
+    expect(warnings.some((line) => line.includes('falling back to CPU'))).toBe(true)
+    const args = readFileSync(argsFile, 'utf8').split('\n')
+    expect(args[args.indexOf('-ngl') + 1]).toBe('0')
+    expect(args).toContain('--no-mmproj-offload')
+  })
+
+  it('names both failures when the CPU fallback cannot run either', async () => {
+    const { provider } = await failingProvider('#!/bin/sh\necho "processor out of memory" >&2\nexit 2\n')
+    await expect(provider.transcribe(
+      { audio: silenceWave(1), language: 'auto' }, new AbortController().signal))
+      .rejects.toThrow(/GPU transcription failed .*CPU fallback also failed.*processor out of memory/u)
   })
 })
 
