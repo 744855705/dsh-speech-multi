@@ -92,7 +92,13 @@ export function commandLine(pid: number): string | undefined {
 export function looksLikeOurServer(record: ServerRecord, dataRoot: string): boolean {
   const line = commandLine(record.pid)
   if (line === undefined) return false
-  return line.includes('llama-server') && line.includes(join(dataRoot, 'gpu'))
+  if (line.includes('llama-server') && line.includes(join(dataRoot, 'gpu'))) return true
+  // CrispASR servers are recorded with a MiMo provider id. Their binary and model paths may be
+  // configured outside dataRoot, so recognise the runtime and its server/backend arguments instead.
+  return record.providerId.startsWith('multi-mimo-')
+    && line.includes('crispasr')
+    && line.includes('--server')
+    && line.includes('--backend mimo-asr')
 }
 
 /**

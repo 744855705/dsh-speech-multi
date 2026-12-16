@@ -1,23 +1,23 @@
-/**
- * Which GPU model is resident, and for how long.
- *
- * Only one model may hold device memory at a time. A card that kept every prepared model loaded
- * would reserve several gigabytes for models nobody is using, and the user asked for the opposite:
- * switching models unloads the old weights at once, and switching to a CPU model stops the GPU
- * runtime entirely.
- *
- * Residency is therefore decided by use rather than by the settings page: whichever provider is
- * asked to transcribe is the one that stays, and the others are stopped before the new one starts.
- */
-import type { LlamaServer } from './server.ts';
 /** How long a switch waits for the current request before giving up. */
 export declare const SWITCH_WAIT_MS = 60000;
 /** How long a model may sit unused before its memory is released. */
 export declare const DEFAULT_IDLE_TIMEOUT_MS: number;
+/**
+ * What the registry needs from a resident model server, whether it is llama.cpp or CrispASR.
+ * Keeping this structural lets every GPU-backed provider share the same residency, switching and
+ * idle-release rules.
+ */
+export interface ResidentModelServer {
+    readonly pid: number | undefined;
+    readonly port: number | undefined;
+    readonly running: boolean;
+    stop(): Promise<void>;
+    ping(signal: AbortSignal): Promise<void>;
+}
 /** A server the registry can stop without knowing which model it belongs to. */
 export interface ResidentServer {
     readonly id: string;
-    readonly server: LlamaServer;
+    readonly server: ResidentModelServer;
 }
 /**
  * Write down what is running, so a crash cannot hide it.
@@ -58,11 +58,11 @@ export declare function noteCpuUse(dataRoot: string): Promise<void>;
  * @param idleTimeoutMs - how long it may stay unused.
  * @returns the resident server.
  */
-export declare function acquireGpu(dataRoot: string, id: string, create: () => LlamaServer, idleTimeoutMs: number, keepAliveSeconds?: number): Promise<LlamaServer>;
+export declare function acquireGpu<S extends ResidentModelServer>(dataRoot: string, id: string, create: () => S, idleTimeoutMs: number, keepAliveSeconds?: number): Promise<S>;
 /** A reserved model, released when the request finishes. */
-export interface ServerLease {
+export interface ServerLease<S extends ResidentModelServer = ResidentModelServer> {
     /** The resident server to talk to. */
-    readonly server: LlamaServer;
+    readonly server: S;
     /** Marks the request finished; idempotent. */
     release(): void;
 }
@@ -77,7 +77,7 @@ export interface ServerLease {
  * @param idleTimeoutMs - how long it may stay unused once released.
  * @returns the lease.
  */
-export declare function reserveGpu(dataRoot: string, id: string, create: () => LlamaServer, idleTimeoutMs: number, keepAliveSeconds?: number): Promise<ServerLease>;
+export declare function reserveGpu<S extends ResidentModelServer>(dataRoot: string, id: string, create: () => S, idleTimeoutMs: number, keepAliveSeconds?: number): Promise<ServerLease<S>>;
 /**
  * Restart the idle countdown for the model in use.
  * @param dataRoot - plugin data directory.

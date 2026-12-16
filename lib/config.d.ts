@@ -146,6 +146,12 @@ export interface Config {
      * names a backend the machine cannot build falls back to the probe rather than losing GPU support.
      */
     gpuBackend?: GpuBackend | undefined;
+    /** Registers the MiMo-V2.5-ASR providers backed by the local CrispASR runtime. */
+    mimoEnabled: boolean;
+    /** Absolute path to the CrispASR executable; defaults to `<dataRoot>/crisp/crispasr(.exe)`. */
+    mimoBinary?: string | undefined;
+    /** Directory holding the four MiMo GGUF files; defaults to `<dataRoot>/mimo`. */
+    mimoLocalRoot?: string | undefined;
 }
 /**
  * Keepalive interval appropriate for this machine.

@@ -4,3 +4,4 @@ node_modules/
 *.tgz
 .dsh/
 .dsh-code-index/
+mimo-v2.5-asr-gguf/

@@ -2,6 +2,7 @@ import { existsSync, readFileSync } from 'node:fs'
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
+import { spawn } from 'node:child_process'
 import { afterEach, describe, expect, it } from 'vitest'
 import { Config } from '../src/config.ts'
 import { METAL_USABLE_RATIO, cudaArchitecture, detectGpu, deviceKind, isIntegratedDevice, isIntegratedName, kernelVramBytes, parseHipInfo, parseMacDevices, parseMacMemory, parseOpenClDevices, pickDevice, pickDiscreteDevice, usableDeviceMemory } from '../src/gpu/backend.ts'
@@ -699,6 +700,30 @@ describe('server ledger', () => {
     // A recycled process id must not take an unrelated process down with it.
     const ours = { pid: process.pid, port: 31000, providerId: 'multi-gpu-qwen3-06b-q8' }
     expect(looksLikeOurServer(ours, '/tmp/root')).toBe(false)
+  })
+
+  it.skipIf(process.platform === 'win32')('recognises a leftover CrispASR MiMo server', async () => {
+    const child = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 30000)', '--server', '--backend', 'mimo-asr'], {
+      argv0: 'crispasr',
+      stdio: 'ignore',
+    })
+    try {
+      await new Promise<void>((resolve, reject) => {
+        child.once('spawn', () => resolve())
+        child.once('error', reject)
+      })
+      const pid = child.pid
+      if (pid === undefined) throw new Error('spawn returned no pid')
+      expect(looksLikeOurServer({ pid, port: 31000, providerId: 'multi-mimo-q8' }, '/tmp/root')).toBe(true)
+      // A llama.cpp provider record must not match a CrispASR command line.
+      expect(looksLikeOurServer({ pid, port: 31000, providerId: 'multi-gpu-qwen3-06b-q8' }, '/tmp/root')).toBe(false)
+    } finally {
+      child.kill('SIGTERM')
+      await new Promise<void>((resolve) => {
+        child.once('exit', () => resolve())
+        setTimeout(() => resolve(), 2_000)
+      })
+    }
   })
 
   it('ignores a record whose process is already gone', async () => {

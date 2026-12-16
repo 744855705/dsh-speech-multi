@@ -50,4 +50,16 @@ describe('validateConfig', () => {
   it('resolves the shared cache under the harness home', () => {
     expect(defaultDataRoot({ DSH_HOME: '/tmp/harness' }, '/home/x')).toBe('/tmp/harness/speech-to-text/multi')
   })
+
+  it('offers the MiMo providers by default without forcing local paths', () => {
+    const defaults = config()
+    expect(defaults.mimoEnabled).toBe(true)
+    expect(defaults.mimoBinary).toBeUndefined()
+    expect(defaults.mimoLocalRoot).toBeUndefined()
+  })
+
+  it('rejects relative MiMo runtime and model paths', () => {
+    expect(() => validateConfig(config({ mimoBinary: 'crispasr' }))).toThrow(/absolute/u)
+    expect(() => validateConfig(config({ mimoLocalRoot: 'models' }))).toThrow(/absolute/u)
+  })
 })

@@ -171,6 +171,12 @@ export interface Config {
    * names a backend the machine cannot build falls back to the probe rather than losing GPU support.
    */
   gpuBackend?: GpuBackend | undefined
+  /** Registers the MiMo-V2.5-ASR providers backed by the local CrispASR runtime. */
+  mimoEnabled: boolean
+  /** Absolute path to the CrispASR executable; defaults to `<dataRoot>/crisp/crispasr(.exe)`. */
+  mimoBinary?: string | undefined
+  /** Directory holding the four MiMo GGUF files; defaults to `<dataRoot>/mimo`. */
+  mimoLocalRoot?: string | undefined
 }
 
 const DEFAULT_MODELS: string[] = [...modelIds()]
@@ -247,6 +253,9 @@ export const Config: z<Partial<Config>, Config> = z.object({
   gpuToolchainRoot: z.union([z.string().min(1), z.const(undefined)]),
   gpuBackend: z.union([z.const('metal'), z.const('hip'), z.const('cuda'), z.const('vulkan'), z.const('opencl'), z.const(undefined)]),
   gpuVramOverrideBytes: z.union([z.natural(), z.const(undefined)]),
+  mimoEnabled: z.boolean().default(true),
+  mimoBinary: z.union([z.string().min(1), z.const(undefined)]),
+  mimoLocalRoot: z.union([z.string().min(1), z.const(undefined)]),
 })
 
 /**
@@ -257,7 +266,8 @@ export const Config: z<Partial<Config>, Config> = z.object({
 export function validateConfig(config: Config): void {
   // A relative path would resolve against wherever the engine was started, which is not a place the
   // user chose; the runtime and the data directory both have to be named outright.
-  for (const path of [config.dataRoot, config.lockFile, config.gpuRuntimeDir, config.gpuBinary]
+  for (const path of [config.dataRoot, config.lockFile, config.gpuRuntimeDir, config.gpuBinary,
+    config.mimoBinary, config.mimoLocalRoot]
     .filter((value): value is string => value !== undefined)) {
     if (!isAbsolute(path)) throw new Error(`speech-multi paths must be absolute: ${path}`)
   }

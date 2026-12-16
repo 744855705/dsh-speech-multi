@@ -6,7 +6,7 @@
     "dsh": ">=0.2.2-rc.1 <=0.5.0"
   },
   "type": "module",
-  "description": "Local speech-to-text providers for DSH: two CPU decoders plus Qwen3-ASR on a discrete GPU through a locally built llama.cpp.",
+  "description": "Local speech-to-text providers for DSH: CPU decoders, Qwen3-ASR on a discrete GPU through llama.cpp, and MiMo-V2.5-ASR through CrispASR.",
   "license": "Apache-2.0",
   "main": "lib/index.js",
   "exports": {

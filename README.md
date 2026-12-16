@@ -1,10 +1,12 @@
 # dsh-speech-multi
 
 Local speech-to-text providers for DSH. Audio never leaves the machine, and a model is downloaded
-only when you prepare that model.
+only when you prepare that model; the MiMo pair is supplied locally (see below).
 
 Two decoders run on the CPU through sherpa-onnx. Four more run on the GPU through a locally built
-llama.cpp, and those appear only on a machine that has a discrete graphics card.
+llama.cpp, and those appear only on a machine that has a discrete graphics card. Two MiMo providers
+run through CrispASR's resident GPU server; when no runtime is supplied, the plugin builds the
+pinned CrispASR source on the machine during preparation.
 
 ## Models
 
@@ -108,7 +110,7 @@ The GPU providers are offered by what the card can hold, and the choice between 
 every combination that fits is listed rather than auto-selected. Integrated graphics are never
 used, even when their shared memory would appear large enough.
 
-The GPU runtime is compiled on the machine during preparation, from the source pinned beside the
+The llama.cpp runtime is compiled on the machine during preparation, from the source pinned beside the
 models. That takes a while once; afterwards every transcription runs against the local build.
 
 Exactly one GPU model is resident at a time. Choosing another stops the previous process first, and
@@ -118,6 +120,55 @@ never stopped underneath it, and a switch waits for that transcription to finish
 A process the plugin started is written to `gpu/servers.json`, so if DSH is killed outright the
 next start finds the leftover runtime by its command line and stops it instead of loading a second
 copy beside it.
+
+### MiMo through CrispASR
+
+| Provider id | Model | Precision |
+|---|---|---|
+| `multi-mimo-q8` | MiMo-V2.5-ASR | Q8_0 |
+| `multi-mimo-q6` | MiMo-V2.5-ASR | Q6_K |
+
+MiMo does not go through llama.cpp. The plugin uses a CrispASR 0.8.60 executable in server mode and
+keeps the model resident after the first transcription. If `mimoBinary` is configured, that
+executable is used as-is. Otherwise the first preparation downloads the pinned CrispASR source and
+its pinned submodules, builds the CLI with this machine's HIP, CUDA or Vulkan toolchain, and installs
+the finished runtime under `<dataRoot>/crisp/`. It follows the same rules as the GPU providers:
+switching to the other MiMo precision, to another GPU model, or to a CPU model stops the old server;
+`idleTimeoutMs` unloads an unused model; and unloading the plugin stops it. Each provider expects its
+main GGUF and the matching audio-tokenizer GGUF; the pairs are `mimo-asr-q8_0.gguf` with
+`mimo-tokenizer-q8_0.gguf`, and `mimo-asr-q6_k.gguf` with `mimo-tokenizer-q6_k.gguf`.
+
+Each request uses CrispASR's 30-second slices with zero overlap. MiMo returns no token timestamps,
+so the generic 3-second overlap-save deduplication cannot remove the text it repeats at each seam;
+zero overlap avoids those duplicates. A single unchunked pass is not a substitute: on a two-minute
+recording it either stops early or starts repeating.
+
+The four GGUF files are still supplied locally; the plugin does not download them. Put the files at
+`<dataRoot>/mimo/`, or set `mimoLocalRoot` to another absolute directory. A configured
+`mimoBinary` is used as-is; without it the plugin builds the pinned source and installs
+`crispasr` at `<dataRoot>/crisp/` (`crispasr.exe` on Windows). Without a runtime, the providers
+appear once at least one runnable model pair is present and the detected backend can compile
+CrispASR from source, so preparation can trigger the build; a variant whose files are missing still
+shows as unprepared. The source build accepts HIP, CUDA and Vulkan; other backends need a supplied
+`mimoBinary`.
+
+The providers use the same memory gate as the Qwen GPU models. A variant is hidden when the detected
+GPU cannot hold it: the conservative requirements are about 9.7 GB for Q8_0 and 7.7 GB for Q6_K,
+derived from the measured GPU weights (7494 MiB and 5786 MiB), the 608 MiB KV cache and runtime
+buffer headroom on the RX 7900 XTX. A machine with no usable GPU sees no MiMo providers, and a
+configured `mimoBinary` only chooses the runtime; it does not bypass this hardware gate.
+`gpuVramOverrideBytes` can override the detected figure for testing. `hotwordsEnabled` and the
+hotword list do not apply to MiMo: the model has no native hotword interface. Use a GPU-enabled
+build for GPU inference; a supplied CPU build runs the same resident server on the processor when
+the memory gate passes.
+
+The source build uses the machine's toolchain: HIP with ROCm (and hipBLAS/rocBLAS) on AMD, CUDA on
+NVIDIA, or Vulkan with `glslc`; it needs CMake and a C++ compiler as well. Optional Opus, AMR and
+C2PA features are disabled. The first compile takes a few minutes; the runtime is replaced only after
+a successful build. Source archives and their SHA-256 digests are pinned in the plugin, are fetched
+from the upstream GitHub archive URLs rather than `releaseBaseUrl`, and are cached under
+`<dataRoot>/.cache`. Linux is the exercised source-build platform; Windows uses the same flow but
+has not been run on Windows. Android and macOS are out of scope for this provider.
 
 ## Install from GitHub
 
@@ -193,14 +244,39 @@ plugin in your own profile patch, remember to remove that line when you uninstal
 | `gpuLocalRoot` | — | Directory that already holds the GGUF files; checked before any download |
 | `gpuBinary` | — | An already-built `llama-mtmd-cli`; skips compiling the runtime |
 | `gpuBackend` | — | Preferred `metal`, `hip`, `cuda` or `vulkan`; ignored when this machine cannot build it |
-| `gpuVramOverrideBytes` | — | Device memory to assume instead of the detected figure |
+| `gpuVramOverrideBytes` | — | Device memory to assume instead of the detected figure; also applies to the MiMo memory gate |
 | `gpuDeviceClass` | `auto` | `auto` prefers a discrete GPU and falls back to the integrated one; `discrete` or `integrated` restricts it |
 | `downloadSegments` | `8` | Parallel range requests for a large archive |
-| `buildJobs` | cores, capped by memory | Compiler processes for the GPU runtime, about one per two gigabytes |
+| `buildJobs` | cores, capped by memory | Compiler processes for source builds, about one per two gigabytes |
 | `keepAliveSeconds` | `0`, or `3` on an Intel Mac | Seconds between requests that keep a Metal model resident |
+| `mimoEnabled` | `true` | Register runnable MiMo providers (subject to the GPU, memory and source-build gates) |
+| `mimoBinary` | — | Absolute path to the `crispasr` executable; when omitted, the runtime is built from pinned source on first preparation; it does not bypass the memory gate |
+| `mimoLocalRoot` | — | Directory holding the four MiMo GGUF files; defaults to `<dataRoot>/mimo` |
 
-`releaseBaseUrl` must be set to your own release before any download can succeed; the shipped
-value is a placeholder and startup rejects it.
+`releaseBaseUrl` must be set to your own release before any llama.cpp runtime or model download can
+succeed; the shipped value is a placeholder and startup rejects it. The MiMo source build uses the
+pinned upstream GitHub URLs instead and does not read this setting.
+
+### MiMo local files
+
+The MiMo providers look for two local paths under `dataRoot` unless the configuration overrides
+them:
+
+```text
+~/.dsh/speech-to-text/multi/crisp/crispasr          # or crispasr.exe on Windows
+~/.dsh/speech-to-text/multi/mimo/mimo-asr-q8_0.gguf
+~/.dsh/speech-to-text/multi/mimo/mimo-tokenizer-q8_0.gguf
+~/.dsh/speech-to-text/multi/mimo/mimo-asr-q6_k.gguf
+~/.dsh/speech-to-text/multi/mimo/mimo-tokenizer-q6_k.gguf
+```
+
+Set `mimoBinary` or `mimoLocalRoot` when the files live elsewhere; both must be absolute paths.
+When `mimoBinary` is omitted, preparation unpacks the pinned source into
+`<dataRoot>/crisp-work/source-0.8.60` and builds in `<dataRoot>/crisp-work/build-0.8.60-<backend>`;
+those directories are not needed once the runtime is installed. The runtime directory and the
+`mimoBinary` directory are added to the loader path, so a supplied tarball's shared libraries must
+sit next to its executable. A supplied `mimoBinary` must match this machine's GPU ABI; the source
+build avoids that requirement by compiling against the local toolchain.
 
 ## Selection lock
 
@@ -292,9 +368,20 @@ default.
 - Both neural detectors are trained on 16 kHz mono audio. A recording at another rate falls back
   to the energy detector rather than being resampled.
 - The VAD thresholds are fixed in configuration and are not tuned per microphone.
+- On RADV/RDNA3 the Vulkan MiMo path needs FP16 compute disabled; the plugin sets
+  `GGML_VK_DISABLE_F16=1` for the CrispASR server so it returns text instead of an empty transcript.
 - The GPU runtime is built with Metal, HIP, CUDA or Vulkan depending on what the machine has. HIP
   and Vulkan have been exercised end to end on Linux; Metal and Windows have been verified against
   recorded tool output and unit tests, not on the machines themselves.
+- The MiMo GGUF files are locally supplied; the plugin does not download them. Without
+  `mimoBinary`, the runtime is compiled from pinned CrispASR 0.8.60 source with the machine's
+  detected HIP, CUDA or Vulkan toolchain. The Linux source build has been exercised end to end with
+  ROCm 10.2 on an AMD RX 7900 XTX and 212-second recordings for Q8_0 and Q6_K; source archives come
+  from pinned GitHub URLs, so the first preparation needs GitHub access. Windows source builds are
+  implemented but have not been run on Windows; Android and macOS are not part of this provider. A
+  separately supplied tarball can still be used through `mimoBinary`. MiMo's VRAM thresholds are
+  conservative estimates from one ROCm machine, so a different driver or GPU generation should be
+  checked for false negatives. MiMo has no native hotword interface and ignores the hotword list.
 
 
 ## License

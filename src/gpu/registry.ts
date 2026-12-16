@@ -9,7 +9,6 @@
  * Residency is therefore decided by use rather than by the settings page: whichever provider is
  * asked to transcribe is the one that stays, and the others are stopped before the new one starts.
  */
-import type { LlamaServer } from './server.ts'
 import { writeLedger } from './ledger.ts'
 
 /** How long a switch waits for the current request before giving up. */
@@ -18,10 +17,23 @@ export const SWITCH_WAIT_MS = 60_000
 /** How long a model may sit unused before its memory is released. */
 export const DEFAULT_IDLE_TIMEOUT_MS = 2 * 60 * 60 * 1000
 
+/**
+ * What the registry needs from a resident model server, whether it is llama.cpp or CrispASR.
+ * Keeping this structural lets every GPU-backed provider share the same residency, switching and
+ * idle-release rules.
+ */
+export interface ResidentModelServer {
+  readonly pid: number | undefined
+  readonly port: number | undefined
+  readonly running: boolean
+  stop(): Promise<void>
+  ping(signal: AbortSignal): Promise<void>
+}
+
 /** A server the registry can stop without knowing which model it belongs to. */
 export interface ResidentServer {
   readonly id: string
-  readonly server: LlamaServer
+  readonly server: ResidentModelServer
 }
 
 /** Everything resident for one data root. */
@@ -217,13 +229,13 @@ export async function noteCpuUse(dataRoot: string): Promise<void> {
  * @param idleTimeoutMs - how long it may stay unused.
  * @returns the resident server.
  */
-export async function acquireGpu(
+export async function acquireGpu<S extends ResidentModelServer>(
   dataRoot: string,
   id: string,
-  create: () => LlamaServer,
+  create: () => S,
   idleTimeoutMs: number,
   keepAliveSeconds = 0,
-): Promise<LlamaServer> {
+): Promise<S> {
   const residency = residencyFor(dataRoot)
   cancelIdle(residency)
   if (residency.active !== undefined && residency.active.id !== id) {
@@ -243,7 +255,7 @@ export async function acquireGpu(
     await previous.server.stop()
     await persistResidentServers(dataRoot)
   }
-  const server = residency.active?.server ?? create()
+  const server = (residency.active?.server ?? create()) as S
   residency.active = { id, server }
   armIdle(dataRoot, residency, idleTimeoutMs)
   armKeepAlive(residency, keepAliveSeconds)
@@ -251,9 +263,9 @@ export async function acquireGpu(
 }
 
 /** A reserved model, released when the request finishes. */
-export interface ServerLease {
+export interface ServerLease<S extends ResidentModelServer = ResidentModelServer> {
   /** The resident server to talk to. */
-  readonly server: LlamaServer
+  readonly server: S
   /** Marks the request finished; idempotent. */
   release(): void
 }
@@ -269,13 +281,13 @@ export interface ServerLease {
  * @param idleTimeoutMs - how long it may stay unused once released.
  * @returns the lease.
  */
-export async function reserveGpu(
+export async function reserveGpu<S extends ResidentModelServer>(
   dataRoot: string,
   id: string,
-  create: () => LlamaServer,
+  create: () => S,
   idleTimeoutMs: number,
   keepAliveSeconds = 0,
-): Promise<ServerLease> {
+): Promise<ServerLease<S>> {
   const server = await acquireGpu(dataRoot, id, create, idleTimeoutMs, keepAliveSeconds)
   const residency = residencyFor(dataRoot)
   residency.busy += 1
