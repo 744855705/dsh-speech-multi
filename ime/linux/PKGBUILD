@@ -1,0 +1,25 @@
+# Maintainer: dsh-speech-multi
+# Local staging PKGBUILD for the fcitx5 addon + Node helper. It packages the tree produced by
+# `node ime/build-linux-package.mjs` and never runs an installer against the live system.
+pkgname=dsh-speech-ime
+pkgver=0.1.0
+pkgrel=3
+pkgdesc="System voice input for fcitx5 backed by the dsh-speech-multi engine"
+arch=('x86_64')
+url="https://github.com/744855705/dsh-speech-multi"
+license=('Apache-2.0')
+depends=('fcitx5' 'nlohmann-json')
+optdepends=('ibus: GNOME support (Phase 4)'
+            'zenity: settings dialogs on non-KDE desktops'
+            'kdialog: settings dialogs on KDE')
+makedepends=('cmake' 'gcc' 'nodejs' 'pnpm')
+source=()
+
+build() {
+  cd "${startdir}/../.."
+  node ime/build-linux-package.mjs --output "${srcdir}/payload"
+}
+
+package() {
+  cp -a "${srcdir}/payload/root/." "${pkgdir}/"
+}

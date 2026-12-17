@@ -26,12 +26,12 @@ import { transcribeWithLlama } from './run.ts'
 import { LlamaServer } from './server.ts'
 import { persistResidentServers, releaseAll, reserveGpu, touchGpu } from './registry.ts'
 import { hostProfile } from './host.ts'
-import { silenceWave } from './wave.ts'
 import { detectGpu, type GpuDevice } from './backend.ts'
 import { totalmem } from 'node:os'
 import { recordFailure } from './failures.ts'
 import { unsupportedReason, type GpuModelSpec } from './spec.ts'
 import type { AssetManifest } from '../runtime/assets.ts'
+import { InsufficientVramError, reserveVram } from '../engine/gpu-ledger.ts'
 
 /**
  * Turn the two concurrent jobs into one preparation state.
@@ -185,7 +185,7 @@ export class GpuProvider implements SpeechPreparation {
    * @returns the transcript.
    * @throws when the provider is not prepared, or the runtime rejects the audio.
    */
-  async transcribe(input: SpeechInput, signal: AbortSignal): Promise<Transcript> {
+  async transcribe(input: SpeechInput, signal: AbortSignal, options?: { readonly hotwords?: readonly string[] | undefined }): Promise<Transcript> {
     const binary = this.binary
     const files = this.files
     if (binary === undefined || files === undefined) {
@@ -198,7 +198,10 @@ export class GpuProvider implements SpeechPreparation {
     }
     const built = this.config.gpuBinary ?? await resolveRuntime(this.config, this.device.backend, 'server')
     if (built === undefined) throw new Error(`speech-multi could not find a built runtime for ${this.spec.id}`)
-    const result = await this.run(built, files, input, wave.seconds, signal)
+    const requestedHotwords = options?.hotwords ?? (this.config.hotwordsEnabled
+      ? mergeHotwords(this.config.hotwords)
+      : [])
+    const result = await this.run(built, files, input, wave.seconds, signal, requestedHotwords)
     const verdict = checkTranscript({
       text: result.text,
       audioSeconds: wave.seconds,
@@ -227,37 +230,48 @@ export class GpuProvider implements SpeechPreparation {
    * @returns the transcript and how long it took.
    */
   private async run(binary: string, files: GpuFilePaths, input: SpeechInput, audioSeconds: number,
-    signal: AbortSignal): Promise<{ text: string; inferenceSeconds: number }> {
+    signal: AbortSignal, hotwords: readonly string[]): Promise<{ text: string; inferenceSeconds: number }> {
     const started = Date.now()
     try {
       // One environment for the whole request: the server and the batch fallback spawn the same
       // bionic runtime, and a wrong loader path fails both the same way.
       const profile = hostProfile(this.config)
       const environment = profile.libraryEnvironment(binary)
+      const limitedHotwords = profile.hotwordLimit(hotwords)
+      const reservation = await reserveVram(this.config.dataRoot, {
+        providerId: this.spec.id,
+        bytes: this.spec.requiredBytes,
+        capacityBytes: this.device.vramBytes,
+      })
       const lease = await reserveGpu(this.config.dataRoot, this.spec.id, () => new LlamaServer({
-        binary,
-        files,
-        threads: this.config.threads,
-        environment,
-        tuning: profile.serverTuning(),
-        hotwords: this.config.hotwordsEnabled
-          ? profile.hotwordLimit(mergeHotwords(this.config.hotwords))
-          : [],
-        onLog: (line) => this.ctx.logger.debug?.(`speech-multi ${this.spec.id}: ${line}`),
-      }), this.config.idleTimeoutMs, this.config.keepAliveSeconds)
+          binary,
+          files,
+          threads: this.config.threads,
+          environment,
+          tuning: profile.serverTuning(),
+          hotwords: limitedHotwords,
+          onStopped: async () => {
+            await reservation.release()
+          },
+          onLog: (line) => this.ctx.logger.debug?.(`speech-multi ${this.spec.id}: ${line}`),
+        }), this.config.idleTimeoutMs, this.config.keepAliveSeconds).catch(async (error: unknown) => {
+        await reservation.release()
+        throw error
+      })
       try {
         if (!lease.server.running) await lease.server.start(signal)
         await persistResidentServers(this.config.dataRoot)
         touchGpu(this.config.dataRoot, this.config.idleTimeoutMs)
         // The completion endpoint returns the model's own framing, including the language tag, so
         // the transcript is cleaned here exactly as the batch path cleans its stdout.
-        const text = sanitize(await lease.server.transcribe(input.audio, signal))
+        const text = sanitize(await lease.server.transcribe(input.audio, signal, 2048, limitedHotwords))
         return { text, inferenceSeconds: (Date.now() - started) / 1000 }
       } finally {
         lease.release()
       }
     } catch (error) {
       if (signal.aborted) throw error
+      if (error instanceof InsufficientVramError) throw error
       // A device that lost its context answers every later request the same way; stopping the server
       // lets the next attempt start clean instead of repeating the failure.
       await releaseAll(this.config.dataRoot).catch(() => undefined)
@@ -337,6 +351,7 @@ export class GpuProvider implements SpeechPreparation {
           this.download = { resource: this.spec.archive, completedBytes: progress.completedBytes, ...progress.totalBytes === undefined ? {} : { totalBytes: progress.totalBytes } }
           this.report()
         },
+        onNotice: (message) => this.ctx.logger.warn(message),
       })
       const [binary, paths] = await Promise.all([build, files])
       this.binary = binary
@@ -344,7 +359,6 @@ export class GpuProvider implements SpeechPreparation {
       this.download = undefined
       if (this.devicePending) await this.resolveDevice(binary)
       else await this.confirmCapacity()
-      await this.warmUp(binary, paths, signal)
       this.publish({ phase: 'ready' })
       this.ctx.logger.info(`speech-multi gpu ${this.spec.id} ready on ${this.device.backend} (${this.device.name})`)
     } catch (error) {
@@ -360,43 +374,6 @@ export class GpuProvider implements SpeechPreparation {
       // The UI line is gone as soon as the panel closes, which turns a definite failure into an
       // unexplained one. Keep the last reason on disk beside the models.
       await recordFailure(this.config.dataRoot, this.spec.id, message)
-    }
-  }
-
-  /**
-   * Compile the backend's kernels once, so the first dictation does not pay for it.
-   *
-   * Best effort by design: a failing warm-up says nothing about whether a real request would work,
-   * and refusing to finish preparing over it would turn a slow start into an unusable model.
-   * @param binary - the runtime that was just built.
-   * @param files - model and audio tower.
-   * @param signal - cancellation.
-   */
-  private async warmUp(binary: string, files: GpuFilePaths, signal: AbortSignal): Promise<void> {
-    const profile = hostProfile(this.config)
-    if (profile.serverTuning().warmup !== false) return
-    const started = Date.now()
-    try {
-      const lease = await reserveGpu(this.config.dataRoot, `${this.spec.id}-warmup`, () => new LlamaServer({
-        binary,
-        files,
-        threads: this.config.threads,
-        environment: profile.libraryEnvironment(binary),
-        tuning: profile.serverTuning(),
-        hotwords: [],
-        onLog: (line) => this.ctx.logger.debug?.(`speech-multi ${this.spec.id} warmup: ${line}`),
-      }), this.config.idleTimeoutMs, 0)
-      try {
-        if (!lease.server.running) await lease.server.start(signal)
-        await persistResidentServers(this.config.dataRoot)
-        await lease.server.transcribe(silenceWave(1), signal, 1)
-      } finally {
-        lease.release()
-      }
-      this.ctx.logger.info(`speech-multi gpu ${this.spec.id} warmed up in ${((Date.now() - started) / 1000).toFixed(1)}s`)
-    } catch (error) {
-      if (signal.aborted) throw error
-      this.ctx.logger.warn(`speech-multi gpu ${this.spec.id} warm-up did not finish, the first request will be slower: ${String(error)}`)
     }
   }
 

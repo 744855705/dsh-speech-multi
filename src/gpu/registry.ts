@@ -9,7 +9,7 @@
  * Residency is therefore decided by use rather than by the settings page: whichever provider is
  * asked to transcribe is the one that stays, and the others are stopped before the new one starts.
  */
-import { writeLedger } from './ledger.ts'
+import { updateLedgerProvider } from './ledger.ts'
 
 /** How long a switch waits for the current request before giving up. */
 export const SWITCH_WAIT_MS = 60_000
@@ -39,6 +39,8 @@ export interface ResidentServer {
 /** Everything resident for one data root. */
 interface Residency {
   active: ResidentServer | undefined
+  /** Provider whose ledger row this process last wrote, so a stop can clear exactly that row. */
+  lastId: string | undefined
   idle: ReturnType<typeof setTimeout> | undefined
   /** Requests currently being served; the model may not be stopped underneath them. */
   busy: number
@@ -74,7 +76,9 @@ export async function persistResidentServers(dataRoot: string): Promise<void> {
   const servers = active !== undefined && pid !== undefined && port !== undefined
     ? [{ pid, port, providerId: active.id }]
     : []
-  await writeLedger(dataRoot, servers).catch(() => undefined)
+  const providerId = active?.id ?? residency?.lastId
+  if (providerId === undefined) return
+  await updateLedgerProvider(dataRoot, providerId, servers).catch(() => undefined)
 }
 
 /**
@@ -85,7 +89,7 @@ export async function persistResidentServers(dataRoot: string): Promise<void> {
 function residencyFor(dataRoot: string): Residency {
   let existing = ROOTS.get(dataRoot)
   if (existing === undefined) {
-    existing = { active: undefined, idle: undefined, busy: 0, timeoutMs: 0, keepAlive: undefined }
+    existing = { active: undefined, lastId: undefined, idle: undefined, busy: 0, timeoutMs: 0, keepAlive: undefined }
     ROOTS.set(dataRoot, existing)
   }
   return existing
@@ -129,6 +133,7 @@ export async function releaseAll(dataRoot: string): Promise<void> {
   const residency = residencyFor(dataRoot)
   cancelIdle(residency)
   const active = residency.active
+  if (active !== undefined) residency.lastId = active.id
   residency.active = undefined
   disarmKeepAlive(residency)
   if (active !== undefined) {
@@ -257,6 +262,7 @@ export async function acquireGpu<S extends ResidentModelServer>(
   }
   const server = (residency.active?.server ?? create()) as S
   residency.active = { id, server }
+  residency.lastId = id
   armIdle(dataRoot, residency, idleTimeoutMs)
   armKeepAlive(residency, keepAliveSeconds)
   return server

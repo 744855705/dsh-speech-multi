@@ -1,0 +1,474 @@
+/**
+ * Local HTTP settings page for the IME remote control.
+ *
+ * The page is served on loopback only and reaches the same controller object the
+ * live helper owns, so changing a key or selecting a remote takes effect without
+ * restarting the input method. A standalone `settings-serve` process serves the
+ * same page when no helper is running; it never opens device links.
+ */
+import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http'
+import { randomBytes } from 'node:crypto'
+import { existsSync } from 'node:fs'
+import { chmod, readFile, unlink } from 'node:fs/promises'
+import { spawn } from 'node:child_process'
+import { dirname, join } from 'node:path'
+import { tmpdir } from 'node:os'
+import { fileURLToPath } from 'node:url'
+import { writeJsonState } from '../../src/engine/state-file.ts'
+import type { RemoteController } from '../remote/controller.ts'
+import { imeConfigPath, type ImeSettings } from './settings.ts'
+
+export const SETTINGS_WEB_APP = 'dsh-speech-ime-settings'
+const MAX_BODY_BYTES = 1_000_000
+
+/** Runtime record used by the page launcher to find a running server. */
+export interface SettingsWebRuntime {
+  readonly url: string
+  readonly port: number
+  readonly token: string
+  readonly pid: number
+  readonly startedAt: string
+}
+
+/** Basic IME settings exposed beside the remote page. */
+export interface SettingsWebImeSettings {
+  /** Path shown in the page; defaults to the effective IME config path. */
+  readonly path?: string | undefined
+  read(): Promise<ImeSettings>
+  providers(): readonly { readonly id: string; readonly name: string }[]
+  /** Persist the merged settings, reload the live helper when one exists, and return the effective value. */
+  save(settings: ImeSettings): Promise<ImeSettings>
+}
+
+function fieldError(field: string, message: string): never {
+  throw new Error(`invalid IME setting ${field}: ${message}`)
+}
+
+/**
+ * Validate a basic IME settings update. The page sends the complete form, but a
+ * partial patch is accepted so the CLI and tests can change one field.
+ * @param value - untrusted request body.
+ * @param current - settings currently stored.
+ * @param providers - visible provider ids, when the caller knows them.
+ * @returns a complete validated settings object.
+ */
+export function normalizeImeSettingsUpdate(
+  value: unknown,
+  current: ImeSettings,
+  providers?: readonly { readonly id: string }[],
+): ImeSettings {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) {
+    fieldError('settings', 'expected an object')
+  }
+  const record = value as Record<string, unknown>
+  let providerId = current.providerId
+  if ('providerId' in record) {
+    if (record.providerId === null) providerId = null
+    else if (typeof record.providerId === 'string') {
+      const id = record.providerId.trim()
+      providerId = id.length === 0 ? null : id
+    } else fieldError('providerId', 'expected a string or null')
+    if (providerId !== null && providers !== undefined && !providers.some(provider => provider.id === providerId)) {
+      fieldError('providerId', `unknown provider ${providerId}`)
+    }
+  }
+  let language = current.language
+  if ('language' in record) {
+    if (typeof record.language !== 'string' || record.language.trim().length === 0) fieldError('language', 'expected a non-empty string')
+    language = record.language.trim()
+  }
+  let triggerMode = current.triggerMode
+  if ('triggerMode' in record) {
+    if (record.triggerMode !== 'hold' && record.triggerMode !== 'toggle') fieldError('triggerMode', 'expected hold or toggle')
+    triggerMode = record.triggerMode
+  }
+  let hotkey = current.hotkey
+  if ('hotkey' in record) {
+    if (typeof record.hotkey !== 'string') fieldError('hotkey', 'expected a string')
+    const trimmed = record.hotkey.trim()
+    if (trimmed.length === 0 || trimmed.length > 120) fieldError('hotkey', 'expected 1–120 characters')
+    hotkey = trimmed
+  }
+  let autoCommit = current.autoCommit
+  if ('autoCommit' in record) {
+    if (typeof record.autoCommit !== 'boolean') fieldError('autoCommit', 'expected a boolean')
+    autoCommit = record.autoCommit
+  }
+  let hotwordsEnabled = current.hotwordsEnabled
+  if ('hotwordsEnabled' in record) {
+    if (typeof record.hotwordsEnabled !== 'boolean') fieldError('hotwordsEnabled', 'expected a boolean')
+    hotwordsEnabled = record.hotwordsEnabled
+  }
+  let vadAutoStop = current.vadAutoStop
+  if ('vadAutoStop' in record) {
+    if (typeof record.vadAutoStop !== 'boolean') fieldError('vadAutoStop', 'expected a boolean')
+    vadAutoStop = record.vadAutoStop
+  }
+  const stringList = (field: 'hotwords' | 'hotwordsModels', fallback: readonly string[]): readonly string[] => {
+    if (!(field in record)) return fallback
+    const raw = record[field]
+    if (!Array.isArray(raw)) fieldError(field, 'expected an array of strings')
+    const terms = raw.map((item) => {
+      if (typeof item !== 'string') fieldError(field, 'expected only strings')
+      return item.trim()
+    }).filter(term => term.length > 0)
+    if (terms.length > 200) fieldError(field, 'too many entries')
+    return terms
+  }
+  const hotwords = stringList('hotwords', current.hotwords)
+  const hotwordsModels = stringList('hotwordsModels', current.hotwordsModels)
+  let microphone = current.microphone
+  if ('microphone' in record) {
+    if (record.microphone === null) microphone = null
+    else if (typeof record.microphone === 'string') {
+      const name = record.microphone.trim()
+      microphone = name.length === 0 ? null : name
+    } else fieldError('microphone', 'expected a string or null')
+  }
+  let maxRecordingSeconds = current.maxRecordingSeconds
+  if ('maxRecordingSeconds' in record) {
+    if (record.maxRecordingSeconds === null) maxRecordingSeconds = null
+    else if (typeof record.maxRecordingSeconds === 'number' && Number.isFinite(record.maxRecordingSeconds) && record.maxRecordingSeconds > 0) {
+      maxRecordingSeconds = record.maxRecordingSeconds
+    } else fieldError('maxRecordingSeconds', 'expected a positive number or null')
+  }
+  return {
+    providerId,
+    language,
+    triggerMode,
+    hotkey,
+    autoCommit,
+    hotwordsEnabled,
+    hotwords,
+    hotwordsModels,
+    microphone,
+    maxRecordingSeconds,
+    vadAutoStop,
+  }
+}
+
+/** Absolute path of the runtime record. */
+export function settingsWebRuntimePath(
+  environment: NodeJS.ProcessEnv = process.env,
+  platform: NodeJS.Platform = process.platform,
+): string {
+  const override = environment.DSH_SPEECH_IME_SETTINGS_RUNTIME?.trim()
+  if (override !== undefined && override.length > 0) return override
+  if (platform === 'win32') {
+    const base = environment.TEMP?.trim() || environment.TMP?.trim() || tmpdir()
+    return join(base, 'dsh-speech-ime-settings-web.json')
+  }
+  const runtime = environment.XDG_RUNTIME_DIR?.trim()
+  const directory = runtime === undefined || runtime.length === 0
+    ? join(tmpdir(), `dsh-speech-ime-${typeof process.getuid === 'function' ? process.getuid() : 'user'}`)
+    : join(runtime, 'dsh-speech-ime')
+  return join(directory, 'settings-web.json')
+}
+
+/** Read the latest running server record, if one exists. */
+export async function readSettingsWebRuntime(
+  environment: NodeJS.ProcessEnv = process.env,
+  platform: NodeJS.Platform = process.platform,
+): Promise<SettingsWebRuntime | undefined> {
+  try {
+    const raw = JSON.parse(await readFile(settingsWebRuntimePath(environment, platform), 'utf8')) as Partial<SettingsWebRuntime>
+    if (typeof raw.url !== 'string' || typeof raw.port !== 'number' || typeof raw.token !== 'string') return undefined
+    return {
+      url: raw.url,
+      port: raw.port,
+      token: raw.token,
+      pid: typeof raw.pid === 'number' ? raw.pid : 0,
+      startedAt: typeof raw.startedAt === 'string' ? raw.startedAt : '',
+    }
+  } catch {
+    return undefined
+  }
+}
+
+function webRoot(): string {
+  let directory = dirname(fileURLToPath(import.meta.url))
+  for (let depth = 0; depth < 10; depth += 1) {
+    for (const candidate of [join(directory, 'settings-web'), join(directory, 'ime', 'settings-web')]) {
+      if (existsSync(join(candidate, 'index.html'))) return candidate
+    }
+    const parent = dirname(directory)
+    if (parent === directory) break
+    directory = parent
+  }
+  throw new Error('the IME settings web assets are missing')
+}
+
+interface Asset {
+  readonly body: Buffer
+  readonly type: string
+}
+
+async function readAsset(path: string, type: string): Promise<Asset> {
+  return { body: await readFile(path), type }
+}
+
+/** Options for a local settings server. */
+export interface SettingsWebServerOptions {
+  readonly environment?: NodeJS.ProcessEnv | undefined
+  readonly controller: RemoteController
+  /** Close an unused standalone page server after this many milliseconds. */
+  readonly idleMs?: number | undefined
+  readonly host?: string | undefined
+  readonly platform?: NodeJS.Platform | undefined
+  /** Basic IME settings; omitted by standalone remote-only tests. */
+  readonly imeSettings?: SettingsWebImeSettings | undefined
+}
+
+/** Running settings server. */
+export interface SettingsWebServer {
+  readonly url: string
+  readonly port: number
+  readonly token: string
+  readonly closed: Promise<void>
+  close(): Promise<void>
+}
+
+function json(res: ServerResponse, status: number, value: unknown): void {
+  const body = JSON.stringify(value)
+  res.writeHead(status, {
+    'content-type': 'application/json; charset=utf-8',
+    'cache-control': 'no-store',
+    'x-content-type-options': 'nosniff',
+  })
+  res.end(body)
+}
+
+function tokenOf(req: IncomingMessage, url: URL): string | null {
+  const header = req.headers['x-dsh-settings-token']
+  if (typeof header === 'string' && header.length > 0) return header
+  const query = url.searchParams.get('token')
+  return query === null || query.length === 0 ? null : query
+}
+
+function authorized(req: IncomingMessage, url: URL, token: string): boolean {
+  return tokenOf(req, url) === token
+}
+
+async function readBody(req: IncomingMessage): Promise<string> {
+  let total = 0
+  const chunks: Buffer[] = []
+  for await (const chunk of req) {
+    const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)
+    total += buffer.length
+    if (total > MAX_BODY_BYTES) throw new Error('request body is too large')
+    chunks.push(buffer)
+  }
+  return Buffer.concat(chunks).toString('utf8')
+}
+
+/**
+ * Start serving the remote settings page.
+ * @param options - controller and loopback/port policy.
+ * @returns the server handle; the process may stay alive while it is listening.
+ */
+export async function startSettingsWebServer(options: SettingsWebServerOptions): Promise<SettingsWebServer> {
+  const environment = options.environment ?? process.env
+  const platform = options.platform ?? process.platform
+  const root = webRoot()
+  const assets: Readonly<Record<string, Asset>> = {
+    '/': await readAsset(join(root, 'index.html'), 'text/html; charset=utf-8'),
+    '/index.html': await readAsset(join(root, 'index.html'), 'text/html; charset=utf-8'),
+    '/app.js': await readAsset(join(root, 'app.js'), 'text/javascript; charset=utf-8'),
+    '/style.css': await readAsset(join(root, 'style.css'), 'text/css; charset=utf-8'),
+  }
+  const token = randomBytes(24).toString('hex')
+  let lastActivity = Date.now()
+  let server: Server
+  let port = 0
+  let closing: Promise<void> | undefined
+
+  const close = async (): Promise<void> => {
+    if (closing !== undefined) return await closing
+    closing = (async () => {
+      if (idleTimer !== undefined) clearInterval(idleTimer)
+      await new Promise<void>((resolve) => {
+        server.close(() => {
+          resolve()
+        })
+      })
+      const runtime = await readSettingsWebRuntime(environment, platform)
+      if (runtime?.token === token) {
+        await unlink(settingsWebRuntimePath(environment, platform)).catch(() => undefined)
+      }
+    })()
+    return await closing
+  }
+
+  const handle = async (req: IncomingMessage, res: ServerResponse): Promise<void> => {
+    lastActivity = Date.now()
+    const url = new URL(req.url ?? '/', 'http://127.0.0.1')
+    if (req.method === 'GET' && url.pathname === '/api/ping') {
+      json(res, 200, { ok: true, app: SETTINGS_WEB_APP })
+      return
+    }
+    const asset = req.method === 'GET' ? assets[url.pathname] : undefined
+    if (asset !== undefined) {
+      if (url.pathname === '/' || url.pathname === '/index.html') {
+        if (!authorized(req, url, token)) {
+          res.writeHead(403, { 'content-type': 'text/plain; charset=utf-8', 'cache-control': 'no-store' })
+          res.end('Open this page through the IME settings launcher.\n')
+          return
+        }
+      }
+      res.writeHead(200, {
+        'content-type': asset.type,
+        'cache-control': 'no-store',
+        'x-content-type-options': 'nosniff',
+      })
+      res.end(asset.body)
+      return
+    }
+    if (url.pathname === '/api/state' && req.method === 'GET') {
+      if (!authorized(req, url, token)) {
+        json(res, 401, { error: 'missing settings token' })
+        return
+      }
+      json(res, 200, await options.controller.describe())
+      return
+    }
+    if (url.pathname === '/api/remote' && req.method === 'POST') {
+      if (!authorized(req, url, token)) {
+        json(res, 401, { error: 'missing settings token' })
+        return
+      }
+      try {
+        const raw = await readBody(req)
+        const parsed: unknown = JSON.parse(raw)
+        const value = typeof parsed === 'object' && parsed !== null && 'settings' in parsed
+          ? (parsed as { settings: unknown }).settings
+          : parsed
+        json(res, 200, await options.controller.updateSettings(value))
+      } catch (error) {
+        json(res, 400, { error: error instanceof Error ? error.message : String(error) })
+      }
+      return
+    }
+    if (url.pathname === '/api/refresh' && req.method === 'POST') {
+      if (!authorized(req, url, token)) {
+        json(res, 401, { error: 'missing settings token' })
+        return
+      }
+      json(res, 200, await options.controller.describe())
+      return
+    }
+    if (url.pathname === '/api/ime-settings' && options.imeSettings !== undefined) {
+      if (!authorized(req, url, token)) {
+        json(res, 401, { error: 'missing settings token' })
+        return
+      }
+      const view = async (): Promise<unknown> => ({
+        settings: await options.imeSettings?.read(),
+        providers: options.imeSettings?.providers() ?? [],
+        path: options.imeSettings?.path ?? imeConfigPath(environment, undefined, platform),
+      })
+      if (req.method === 'GET') {
+        json(res, 200, await view())
+        return
+      }
+      if (req.method === 'POST') {
+        try {
+          const raw = await readBody(req)
+          const parsed: unknown = JSON.parse(raw)
+          const value = typeof parsed === 'object' && parsed !== null && 'settings' in parsed
+            ? (parsed as { settings: unknown }).settings
+            : parsed
+          const current = await options.imeSettings.read()
+          const next = normalizeImeSettingsUpdate(value, current, options.imeSettings.providers())
+          await options.imeSettings.save(next)
+          json(res, 200, await view())
+        } catch (error) {
+          json(res, 400, { error: error instanceof Error ? error.message : String(error) })
+        }
+        return
+      }
+    }
+    json(res, 404, { error: 'not found' })
+  }
+
+  server = createServer((req, res) => {
+    void handle(req, res).catch((error: unknown) => {
+      if (!res.headersSent) json(res, 500, { error: error instanceof Error ? error.message : String(error) })
+      else res.end()
+    })
+  })
+  await new Promise<void>((resolve, reject) => {
+    server.once('error', reject)
+    server.listen(0, options.host ?? '127.0.0.1', () => {
+      server.off('error', reject)
+      resolve()
+    })
+  })
+  const address = server.address()
+  if (address === null || typeof address === 'string') throw new Error('the settings server did not bind a loopback port')
+  port = address.port
+  const url = `http://127.0.0.1:${port}/?token=${token}`
+  const record: SettingsWebRuntime = { url, port, token, pid: process.pid, startedAt: new Date().toISOString() }
+  await writeJsonState(settingsWebRuntimePath(environment, platform), record)
+  await chmod(settingsWebRuntimePath(environment, platform), 0o600).catch(() => undefined)
+  let idleTimer: NodeJS.Timeout | undefined
+  if (options.idleMs !== undefined && options.idleMs > 0) {
+    idleTimer = setInterval(() => {
+      if (Date.now() - lastActivity > options.idleMs!) void close()
+    }, Math.min(30_000, Math.max(1_000, Math.floor(options.idleMs / 3))))
+    idleTimer.unref?.()
+  }
+  let resolveClosed: () => void
+  const closed = new Promise<void>((resolve) => {
+    resolveClosed = resolve
+  })
+  server.once('close', () => resolveClosed())
+  return {
+    url,
+    port,
+    token,
+    closed,
+    close: async () => {
+      await close()
+    },
+  }
+}
+
+/** Launch the page in the platform's browser. */
+export async function openInBrowser(
+  url: string,
+  environment: NodeJS.ProcessEnv = process.env,
+  platform: NodeJS.Platform = process.platform,
+): Promise<void> {
+  const command = platform === 'win32' ? 'cmd.exe' : platform === 'darwin' ? 'open' : 'xdg-open'
+  const args = platform === 'win32' ? ['/c', 'start', '', url] : [url]
+  await new Promise<void>((resolve, reject) => {
+    const child = spawn(command, args, {
+      detached: true,
+      stdio: 'ignore',
+      windowsHide: platform === 'win32',
+      env: environment,
+    })
+    child.once('error', reject)
+    child.once('spawn', () => {
+      child.unref()
+      resolve()
+    })
+  })
+}
+
+/** Ask a recorded server whether it is ours and still alive. */
+export async function pingSettingsWeb(runtime: SettingsWebRuntime): Promise<boolean> {
+  const controller = new AbortController()
+  const timer = setTimeout(() => controller.abort(), 1_000)
+  timer.unref?.()
+  try {
+    const response = await fetch(`http://127.0.0.1:${runtime.port}/api/ping`, { signal: controller.signal })
+    if (!response.ok) return false
+    const body = (await response.json()) as { app?: unknown }
+    return body.app === SETTINGS_WEB_APP
+  } catch {
+    return false
+  } finally {
+    clearTimeout(timer)
+  }
+}

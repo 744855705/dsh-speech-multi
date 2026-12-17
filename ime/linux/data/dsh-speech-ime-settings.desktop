@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=DSH 语音输入法设置
+Comment=设置 DSH 语音输入法及其遥控器
+Exec=/usr/bin/dsh-speech-ime-helper settings-web
+Icon=input-keyboard
+Terminal=false
+Categories=Settings;Utility;

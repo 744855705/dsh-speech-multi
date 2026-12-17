@@ -11,6 +11,7 @@ import { existsSync, readFileSync } from 'node:fs'
 import { access, constants, mkdir, readdir, rm, stat } from 'node:fs/promises'
 import { basename, dirname, join } from 'node:path'
 import type { Config } from '../config.ts'
+import { acquirePrepareLock } from '../engine/prepare-lock.ts'
 import { assetFor, type AssetManifest } from '../runtime/assets.ts'
 import { fetchArchive } from '../runtime/prepare.ts'
 import { extractZip } from '../runtime/zip.ts'
@@ -465,8 +466,39 @@ export async function sharedBuild(key: string, factory: (signal: AbortSignal) =>
  * @throws when the source is missing, the toolchain rejects the build, or cancellation fired.
  */
 export async function ensureLlamaBinary(input: BuildInput): Promise<string> {
+  // A supplied binary is used as-is by compileRuntime, and an already built pair needs no work;
+  // do not take the preparation lock just to rediscover either fact.
+  if (input.config.gpuBinary !== undefined) return input.config.gpuBinary
+  if (hostProfileFor(input.config).runtimePreference !== 'build-first') {
+    const existing = await resolveRuntime(input.config, input.backend, 'server')
+    if (existing !== undefined) return existing
+  }
+  const builtServer = await resolveBuiltRuntime(input.config, input.backend, 'server')
+  const builtBatch = await resolveBuiltRuntime(input.config, input.backend, 'batch')
+  if (builtServer !== undefined && builtBatch !== undefined) {
+    notifyRuntimeAvailable()
+    return builtServer
+  }
   const key = `${input.config.dataRoot}|${input.backend}|${llamaVersion()}`
-  return await sharedBuild(key, async (signal) => await buildOnce({ ...input, signal }), input.signal)
+  // The extracted llama.cpp source tree is shared by every backend, so the lock must serialise
+  // source download/extraction across backends too, not only a single backend's build directory.
+  const lockName = `llama-${llamaVersion().replace(/[^A-Za-z0-9._-]/gu, '_')}`
+  let announced = false
+  const lock = await acquirePrepareLock(input.config.dataRoot, lockName, {
+    purpose: `build llama.cpp ${llamaVersion()} (${input.backend})`,
+    fields: { provider: 'llama.cpp', backend: input.backend, version: llamaVersion() },
+    signal: input.signal,
+    onWaiting: (owner) => {
+      if (announced) return
+      announced = true
+      input.onNotice?.(`speech-multi is waiting for ${owner?.purpose ?? 'another llama.cpp preparation'} (pid ${owner?.pid ?? 'unknown'})`)
+    },
+  })
+  try {
+    return await sharedBuild(key, async (signal) => await buildOnce({ ...input, signal }), input.signal)
+  } finally {
+    await lock.release()
+  }
 }
 
 /**

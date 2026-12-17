@@ -1,10 +1,34 @@
 # 第三方组件声明 / Third-Party Notices
 
-本仓库发布的是**模型权重归档**，供 `dsh-speech-multi` 插件下载使用。
-下列组件的版权归各自上游作者所有，均以 **Apache-2.0** 许可证再分发。
-本仓库根目录的 `LICENSE` 即为这些组件共同适用的 Apache-2.0 许可证副本。
+`dsh-speech-multi` 插件代码以 **Apache-2.0** 发布，见根目录 `LICENSE`。插件下载的模型归档和推理框架源码归档来自多个上游，各自保留原有许可证，**并非全部适用 Apache-2.0**。`mimo-v1` release 的许可证文本、模型卡与说明汇总在 release 资产 `mimo-v1-licenses.zip` 中。
 
-## 归档与上游对应关系
+## MiMo-V2.5-ASR models (`mimo-v1`)
+
+| 归档 | 内容 | 上游 | 许可证（上游标注） | 是否修改 |
+|---|---|---|---|---|
+| `mimo-v2.5-asr-q8_0.tar.zst` | MiMo-V2.5-ASR Q8_0 主模型 + MiMo-Audio-Tokenizer Q8_0 | [XiaomiMiMo/MiMo-V2.5-ASR](https://huggingface.co/XiaomiMiMo/MiMo-V2.5-ASR)、[MiMo-Audio-Tokenizer](https://huggingface.co/XiaomiMiMo/MiMo-Audio-Tokenizer) | 模型卡 `license: mit`；官方代码仓库 LICENSE 为 Apache-2.0；tokenizer 为 MIT | **已修改**：转换为 GGUF 并量化为 Q8_0 |
+| `mimo-v2.5-asr-q6_k.tar.zst` | MiMo-V2.5-ASR Q6_K 主模型 + MiMo-Audio-Tokenizer Q6_K | 同上 | 同上 | **已修改**：转换为 GGUF 并量化为 Q6_K |
+
+MiMo-V2.5-ASR 的 Hugging Face 模型卡（下载日期 2026-12-16，文本见 `mimo-v1-licenses.zip` 内 `MODEL-CARD-MiMo-V2.5-ASR.md`）标注 `license: mit`；官方 GitHub 仓库的 `LICENSE` 为 Apache License 2.0。为覆盖两种上游口径，许可证包同时附带 MIT 与 Apache-2.0 文本；再分发前请以最新上游声明为准。
+
+## CrispASR inference source (`mimo-v1`)
+
+| 归档 | 组件 | 上游 | 许可证 | 是否修改 |
+|---|---|---|---|---|
+| `crispasr-v0.8.60.zip` | CrispASR 0.8.60 主源码 | [CrispStrobe/CrispASR](https://github.com/CrispStrobe/CrispASR) | MIT | 未修改 |
+| `ggml-b2c04a7.zip` | ggml 子模块 commit `b2c04a757044b418009c9ec7b36485429f0b714e` | [CrispStrobe/ggml](https://github.com/CrispStrobe/ggml) | MIT | 未修改 |
+| `c2pa-audio-e40329b.zip` | c2pa-audio 子模块 commit `e40329b83f16f67bb5ddc7bb13ae18de0a9376fc` | [CrispStrobe/c2pa-audio](https://github.com/CrispStrobe/c2pa-audio) | MIT | 未修改 |
+
+三个源码 zip 解压后组合为 `crisp-work/source-0.8.60`；源码内部各第三方组件的声明见 `crispasr-v0.8.60.zip` 内的 `THIRD_PARTY_NOTICES.txt`。
+
+## X-ASR GGUF models (CrispASR)
+
+| 文件 | 内容 | 上游 | 许可证 | 是否修改 |
+|---|---|---|---|---|
+| `x-asr-zh-en-q8_0.gguf` | X-ASR zh-en Q8_0 | [GilgameshWind/X-ASR-zh-en](https://huggingface.co/GilgameshWind/X-ASR-zh-en)、[cstr/x-asr-zh-en-GGUF](https://huggingface.co/cstr/x-asr-zh-en-GGUF) | Apache-2.0 | **已修改**：转换为 GGUF 并量化为 Q8_0 |
+| `x-asr-zh-en-f16.gguf` | X-ASR zh-en F16 | 同上 | Apache-2.0 | **已修改**：转换为 GGUF（F16） |
+
+## CPU model archives (`models-v1`)
 
 | 归档 | 组件 | 上游 | 采用的版本 / 导出版 | 许可证 | 是否修改 |
 |---|---|---|---|---|---|
@@ -27,5 +51,14 @@
 
 ## 免责声明
 
-这些模型按 **"AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND** 提供，
-不附带任何明示或暗示的担保。使用前请自行评估其在你场景下的适用性与合规性。
+这些模型与源码按 **"AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND** 提供，不附带任何明示或暗示的担保。使用前请自行评估其在你场景下的适用性与合规性。
+
+## G9N9N remote controller host code
+
+`ime/remote/host/` and `ime/remote/shared/` contain code adapted from
+[`dsh-g9n9n-remote`](https://github.com/744855705/dsh-g9n9n-remote) version `0.3.0-rc.3.0.1`,
+licensed under the Apache License, Version 2.0 (Copyright 2026 744855705). The adapted copy keeps
+the device protocol, platform transports, voice/key sessions and settings-page geometry; the DSH
+client routes, DOM key actions and official-speech transcriber are not included. It is packaged
+with the system IME, not with the DSH speech plugin. The source note is repeated in
+`ime/remote/NOTICE.md`.

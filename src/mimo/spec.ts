@@ -16,6 +16,8 @@ export interface MimoModelSpec {
   readonly quant: 'q8_0' | 'q6_k'
   readonly mainFile: string
   readonly tokenizerFile: string
+  /** Release archive holding the two GGUF files. */
+  readonly archive: string
   /**
    * GPU bytes the model needs at CrispASR's 30-second slice.
    *
@@ -37,6 +39,7 @@ export const MIMO_MODELS: readonly MimoModelSpec[] = [
     quant: 'q8_0',
     mainFile: 'mimo-asr-q8_0.gguf',
     tokenizerFile: 'mimo-tokenizer-q8_0.gguf',
+    archive: 'mimo-v2.5-asr-q8_0.tar.zst',
     requiredBytes: 9_700_000_000,
   },
   {
@@ -45,6 +48,7 @@ export const MIMO_MODELS: readonly MimoModelSpec[] = [
     quant: 'q6_k',
     mainFile: 'mimo-asr-q6_k.gguf',
     tokenizerFile: 'mimo-tokenizer-q6_k.gguf',
+    archive: 'mimo-v2.5-asr-q6_k.tar.zst',
     requiredBytes: 7_700_000_000,
   },
 ]

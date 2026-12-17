@@ -8,6 +8,7 @@ import { MimoProvider, mimoProviderInfo } from '../src/mimo/provider.ts'
 import { CRISPASR_VERSION, MIMO_SOURCE_ARCHIVES, ensureCrispBinary, mimoBuildDirectory, mimoRuntimeDirectory, mimoSourceDirectory, mimoWorkDirectory, supportsCrispSourceBuild } from '../src/mimo/build.ts'
 import { MIMO_LANGUAGES, MIMO_MODELS, mimoBinaryPath, mimoLanguage, mimoModelRoot, mimoPaths, runnableMimoModels } from '../src/mimo/spec.ts'
 import { runtimeEnvironment, serverArguments, transcriptionText } from '../src/mimo/server.ts'
+import { assetFor, loadManifest } from '../src/runtime/assets.ts'
 
 const cleanups: string[] = []
 afterEach(async () => {
@@ -144,16 +145,30 @@ describe('MiMo providers', () => {
     expect(MIMO_SOURCE_ARCHIVES).toHaveLength(3)
     const main = MIMO_SOURCE_ARCHIVES[0]!
     expect(main.path).toBe('')
-    expect(main.url).toContain('/v0.8.60.zip')
-    expect(main.sha256).toMatch(/^[0-9a-f]{64}$/u)
+    expect(main.name).toBe('crispasr-v0.8.60.zip')
     expect(MIMO_SOURCE_ARCHIVES[1]!.path).toBe('ggml')
-    expect(MIMO_SOURCE_ARCHIVES[1]!.url).toContain('b2c04a757044b418009c9ec7b36485429f0b714e')
+    expect(MIMO_SOURCE_ARCHIVES[1]!.name).toBe('ggml-b2c04a7.zip')
     expect(MIMO_SOURCE_ARCHIVES[2]!.path).toBe('third_party/c2pa-audio')
     expect(supportsCrispSourceBuild('hip')).toBe(true)
     expect(supportsCrispSourceBuild('cuda')).toBe(true)
     expect(supportsCrispSourceBuild('vulkan')).toBe(true)
     expect(supportsCrispSourceBuild('metal')).toBe(false)
     expect(supportsCrispSourceBuild('opencl')).toBe(false)
+  })
+
+  it('publishes the MiMo models and framework source under the release', () => {
+    const manifest = loadManifest()
+    for (const archive of MIMO_SOURCE_ARCHIVES) {
+      const record = assetFor(manifest, archive.name)
+      expect(record.release).toBe('mimo-v1')
+      expect(record.parts).toBeUndefined()
+    }
+    for (const model of MIMO_MODELS) {
+      expect(model.archive).toBe(`mimo-v2.5-asr-${model.quant}.tar.zst`)
+      const record = assetFor(manifest, model.archive)
+      expect(record.release).toBe('mimo-v1')
+      expect(record.parts?.length).toBeGreaterThan(0)
+    }
   })
 
   it('places source, build and runtime trees under the data root', () => {

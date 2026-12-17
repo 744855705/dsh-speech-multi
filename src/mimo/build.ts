@@ -11,11 +11,13 @@ import { existsSync } from 'node:fs'
 import { chmod, copyFile, cp, lstat, mkdir, readdir, readlink, rename, rm, symlink } from 'node:fs/promises'
 import { basename, dirname, join } from 'node:path'
 import type { Config } from '../config.ts'
-import type { AssetRecord } from '../runtime/assets.ts'
-import { downloadArchive, verifyFile, type DownloadProgress } from '../runtime/download.ts'
+import { assetFor, type AssetManifest } from '../runtime/assets.ts'
+import type { DownloadProgress } from '../runtime/download.ts'
+import { fetchArchive } from '../runtime/prepare.ts'
 import { extractZip } from '../runtime/zip.ts'
 import { cudaArchitecture, amdGpuTargets, type GpuBackend } from '../gpu/backend.ts'
 import { backendFlags, forgetIncompatibleCache, isUsableBinary, notifyRuntimeAvailable, sharedBuild } from '../gpu/build.ts'
+import { acquirePrepareLock } from '../engine/prepare-lock.ts'
 import { hostProfile } from '../gpu/host.ts'
 import { probe, terminateTree, type PlatformProfile } from '../gpu/platform.ts'
 
@@ -23,40 +25,29 @@ import { probe, terminateTree, type PlatformProfile } from '../gpu/platform.ts'
 export const CRISPASR_VERSION = '0.8.60'
 
 /** One pinned source archive and where its single root directory is unpacked. */
-export interface MimoSourceArchive extends AssetRecord {
+export interface MimoSourceArchive {
   /** Stable cache name below `<dataRoot>/.cache`. */
   readonly name: string
-  /** Upstream HTTPS archive URL. */
-  readonly url: string
   /** Directory below the CrispASR source root; empty for the main source tree. */
   readonly path: string
 }
 
 /**
- * GitHub archives for CrispASR v0.8.60 and the two exact submodules that release pins.
+ * Release archives for CrispASR v0.8.60 and the two exact submodules that release pins.
  *
- * The checksums pin the bytes the build expects; the source directory itself stays unmodified.
+ * The manifest pins the bytes the build expects; the source directory itself stays unmodified.
  */
 export const MIMO_SOURCE_ARCHIVES: readonly MimoSourceArchive[] = [
   {
     name: 'crispasr-v0.8.60.zip',
-    url: 'https://github.com/CrispStrobe/CrispASR/archive/refs/tags/v0.8.60.zip',
-    sha256: '1cf5513c50d033af0123930ed9b2764e7cb4d241c2034b46fcf4cfc5528b8382',
-    bytes: 38_378_654,
     path: '',
   },
   {
     name: 'ggml-b2c04a7.zip',
-    url: 'https://github.com/CrispStrobe/ggml/archive/b2c04a757044b418009c9ec7b36485429f0b714e.zip',
-    sha256: 'e7b0df9cfd89a3a11660fbe12c51922d7f924661b3919b072d1e7322ea701012',
-    bytes: 6_360_693,
     path: 'ggml',
   },
   {
     name: 'c2pa-audio-e40329b.zip',
-    url: 'https://github.com/CrispStrobe/c2pa-audio/archive/e40329b83f16f67bb5ddc7bb13ae18de0a9376fc.zip',
-    sha256: '91ee0b4fd765f1768dab79a70856c0653ff51b9b0ee60d4a7902257fcc6bee45',
-    bytes: 287_649,
     path: 'third_party/c2pa-audio',
   },
 ]
@@ -92,10 +83,14 @@ export interface CrispBuildInput {
   readonly backend: GpuBackend
   readonly deviceName?: string | undefined
   readonly signal: AbortSignal
+  /** Release manifest holding the pinned source archives. */
+  readonly manifest?: AssetManifest | undefined
   /** Coarse phase changes, for preparation state. */
   readonly onStep?: ((step: 'download' | 'extract' | 'compile' | 'done') => void) | undefined
   /** Per-archive byte progress while the source archives are fetched. */
   readonly onDownload?: ((archive: MimoSourceArchive, progress: DownloadProgress) => void) | undefined
+  /** Notice while another process is preparing the shared CrispASR source/runtime. */
+  readonly onNotice?: ((message: string) => void) | undefined
 }
 
 /**
@@ -118,21 +113,25 @@ export async function ensureCrispBinary(input: CrispBuildInput): Promise<string>
     return runtime
   }
   const key = `mimo-crisp|${config.dataRoot}|${input.backend}|${CRISPASR_VERSION}`
-  return await sharedBuild(key, async (signal) => await buildOnce({ ...input, signal }), input.signal)
-}
-
-/** One source archive download/cache step. */
-async function sourceArchive(input: CrispBuildInput, archive: MimoSourceArchive): Promise<string> {
-  const cache = join(input.config.dataRoot, '.cache', archive.name)
-  await mkdir(dirname(cache), { recursive: true })
-  if (await verifyFile(cache, archive)) return cache
-  await downloadArchive(archive.url, cache, archive, {
+  const lock = await acquirePrepareLock(config.dataRoot, `crisp-${CRISPASR_VERSION.replace(/[^A-Za-z0-9._-]/gu, '_')}`, {
+    purpose: `build CrispASR ${CRISPASR_VERSION} (${input.backend})`,
+    fields: { provider: 'crispasr', backend: input.backend, version: CRISPASR_VERSION },
     signal: input.signal,
-    segments: input.config.downloadSegments,
-    progressIntervalMs: input.config.progressIntervalMs,
-    onProgress: (progress) => input.onDownload?.(archive, progress),
+    ...input.onNotice === undefined ? {} : {
+      onWaiting: (owner) => {
+        input.onNotice?.(`speech-multi is waiting for ${owner?.purpose ?? 'another CrispASR preparation'} (pid ${owner?.pid ?? 'unknown'})`)
+      },
+    },
   })
-  return cache
+  try {
+    if (existsSync(runtime)) {
+      notifyRuntimeAvailable()
+      return runtime
+    }
+    return await sharedBuild(key, async (signal) => await buildOnce({ ...input, signal }), input.signal)
+  } finally {
+    await lock.release()
+  }
 }
 
 /**
@@ -170,13 +169,26 @@ function sourceReady(source: string): boolean {
 /** Download and unpack the pinned source if any piece is missing. */
 async function prepareSource(input: CrispBuildInput, source: string): Promise<void> {
   if (sourceReady(source)) return
+  if (input.manifest === undefined) {
+    throw new Error('speech-multi cannot download the CrispASR source: the release manifest is unavailable')
+  }
   const work = mimoWorkDirectory(input.config)
   await mkdir(work, { recursive: true })
   await mkdir(join(input.config.dataRoot, '.cache'), { recursive: true })
   input.onStep?.('download')
   const archives: { archive: MimoSourceArchive; file: string }[] = []
   for (const archive of MIMO_SOURCE_ARCHIVES) {
-    archives.push({ archive, file: await sourceArchive(input, archive) })
+    const record = assetFor(input.manifest, archive.name)
+    const file = await fetchArchive({
+      dataRoot: input.config.dataRoot,
+      baseUrl: input.config.releaseBaseUrl,
+      manifest: input.manifest,
+      signal: input.signal,
+      progressIntervalMs: input.config.progressIntervalMs,
+      segments: input.config.downloadSegments,
+      onProgress: (progress) => input.onDownload?.(archive, progress),
+    }, archive.name, record)
+    archives.push({ archive, file })
   }
   input.onStep?.('extract')
   await rm(source, { recursive: true, force: true })

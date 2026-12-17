@@ -9,6 +9,7 @@ import { randomBytes } from 'node:crypto'
 import { mkdir } from 'node:fs/promises'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { createRequire } from 'node:module'
 import type { Context } from '@deepseek-ai/cordis'
 import type { SubprocessHandle } from '@deepseek-ai/dsh-subprocess'
 import type {
@@ -31,7 +32,6 @@ import type { AssetManifest } from './runtime/assets.ts'
 import type { DownloadProgress } from './runtime/download.ts'
 import { ensureModel, ensureShared, isInstalled, isSharedInstalled, modelRoot, type SharedPaths } from './runtime/prepare.ts'
 import { decodeWave } from './runtime/wav.ts'
-import { noteCpuUse } from './gpu/registry.ts'
 
 const replySchema = z.object({
   text: z.string(),
@@ -73,7 +73,10 @@ interface Worker {
 function workerEntry(): { readonly path: string; readonly argv: string[] } {
   const fromSource = import.meta.url.endsWith('.ts')
   const url = new URL(fromSource ? './worker/entry.ts' : './worker/entry.js', import.meta.url)
-  return { path: fileURLToPath(url), argv: fromSource ? ['--import', 'tsx/esm'] : [] }
+  return {
+    path: fileURLToPath(url),
+    argv: fromSource ? ['--import', createRequire(import.meta.url).resolve('tsx/esm')] : [],
+  }
 }
 
 /** Build the `info` block a provider registers. */
@@ -95,6 +98,8 @@ export function providerInfo(model: ModelDescriptor): SpeechProviderInfo {
 /** One recognizer provider. */
 export class ModelProvider implements SpeechPreparation {
   private worker: Worker | undefined
+  /** Hotword list the live worker was built with. */
+  private hotwordsKey: string | undefined
   private tail: Promise<void> = Promise.resolve()
   private pending = 0
   private readonly lifetime = new AbortController()
@@ -174,6 +179,7 @@ export class ModelProvider implements SpeechPreparation {
       progressIntervalMs: this.config.progressIntervalMs,
       segments: this.config.downloadSegments,
       onProgress,
+      onNotice: (message: string) => this.ctx.logger.warn(message),
     }
     const root = await ensureModel({ ...common, model: this.model })
     const assets = await ensureShared(common)
@@ -255,11 +261,9 @@ export class ModelProvider implements SpeechPreparation {
    * @param signal - caller cancellation.
    * @returns the transcript, or a rejection when the result fails inspection.
    */
-  async transcribe(input: SpeechInput, signal: AbortSignal): Promise<Transcript> {
-    // A CPU model cannot share the device, so whatever GPU model was resident is released before
-    // this recording starts rather than after the idle timeout.
-    await noteCpuUse(this.config.dataRoot)
-    return await this.enqueue(async (combined) => await this.execute(input, combined), signal)
+  async transcribe(input: SpeechInput, signal: AbortSignal, options?: { readonly hotwords?: readonly string[] | undefined }): Promise<Transcript> {
+    const hotwords = options?.hotwords ?? (this.wantsHotwords() ? mergeHotwords(this.config.hotwords) : [])
+    return await this.enqueue(async (combined) => await this.execute(input, combined, hotwords), signal)
   }
 
   private async enqueue<T>(run: (signal: AbortSignal) => Promise<T>, signal: AbortSignal): Promise<T> {
@@ -301,8 +305,9 @@ export class ModelProvider implements SpeechPreparation {
         manifest: this.shared.manifest,
         signal,
         progressIntervalMs: this.config.progressIntervalMs,
-      segments: this.config.downloadSegments,
+        segments: this.config.downloadSegments,
         onProgress: () => {},
+        onNotice: (message) => this.ctx.logger.warn(message),
       })
     } catch (error) {
       // A missing or unreachable shared archive must not stop transcription: the worker falls
@@ -323,9 +328,14 @@ export class ModelProvider implements SpeechPreparation {
     return this.config.hotwordsEnabled && this.config.hotwordsModels.includes(this.model.family)
   }
 
-  private async start(signal: AbortSignal): Promise<Worker> {
+  private async start(signal: AbortSignal, hotwords?: readonly string[]): Promise<Worker> {
     if (this.worker?.closed === true) await this.stop()
-    if (this.worker !== undefined) return this.worker
+    const effectiveHotwords = hotwords ?? (this.wantsHotwords() ? mergeHotwords(this.config.hotwords) : [])
+    const hotwordKey = JSON.stringify(effectiveHotwords)
+    if (this.worker !== undefined) {
+      if (this.hotwordsKey === hotwordKey) return this.worker
+      await this.stop()
+    }
     const setup = withDeadline(signal, this.config.prepareTimeoutMs)
     const cached = this.root !== undefined
     if (!cached) this.publish({ phase: 'checking', step: 'check', startedAt: Date.now() })
@@ -368,7 +378,7 @@ export class ModelProvider implements SpeechPreparation {
           maxAudioBytes: this.config.maxAudioBytes,
           chunking: this.model.chunking,
           ...this.assets.vad === undefined ? {} : { vadDirectory: this.assets.vad },
-          ...this.wantsHotwords() ? { hotwords: mergeHotwords(this.config.hotwords) } : {},
+          ...effectiveHotwords.length > 0 ? { hotwords: effectiveHotwords } : {},
           detection: {
             threshold: this.config.vadThreshold,
             minSilenceSeconds: this.config.minSilenceSeconds,
@@ -386,6 +396,7 @@ export class ModelProvider implements SpeechPreparation {
       const port = await this.readPort(handle, setup)
       const worker: Worker = { handle, url: `http://127.0.0.1:${port}`, token, closed: false }
       this.worker = worker
+      this.hotwordsKey = hotwordKey
       this.publish({ phase: 'ready' })
       const exited = (): void => {
         if (!worker.closed) {
@@ -445,7 +456,7 @@ export class ModelProvider implements SpeechPreparation {
     }
   }
 
-  private async execute(input: SpeechInput, signal: AbortSignal): Promise<Transcript> {
+  private async execute(input: SpeechInput, signal: AbortSignal, hotwords: readonly string[]): Promise<Transcript> {
     const phase = this.state.phase
     if (phase !== 'ready' && phase !== 'standby') throw new Error(`prepare ${this.model.id} before recording`)
     const wave = decodeWave(input.audio)
@@ -453,7 +464,7 @@ export class ModelProvider implements SpeechPreparation {
       throw new Error(`speech-multi accepts at most ${this.shared.maxRecordingSeconds}s on this device tier; got ${wave.seconds.toFixed(1)}s`)
     }
     try {
-      const worker = await this.start(signal)
+      const worker = await this.start(signal, hotwords)
       const call = withDeadline(signal, this.config.inferenceTimeoutMs)
       const response = await fetch(`${worker.url}/transcribe`, {
         method: 'POST',
@@ -516,6 +527,11 @@ export class ModelProvider implements SpeechPreparation {
     await worker.handle.waitForExit()
     this.worker = undefined
     this.publish({ phase: 'standby' })
+  }
+
+  /** Stop the worker and settle every accepted job. */
+  async unload(): Promise<void> {
+    await this.stop()
   }
 
   /** Stop the worker and settle every accepted job. */

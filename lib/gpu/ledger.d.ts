@@ -26,6 +26,17 @@ export declare function readLedger(dataRoot: string): Promise<ServerRecord[]>;
  */
 export declare function writeLedger(dataRoot: string, servers: readonly ServerRecord[]): Promise<void>;
 /**
+ * Replace only one provider's records in the shared server ledger.
+ *
+ * Several provider backends now share one data root, and each may need to record or clear its own
+ * resident server without erasing the others' entries. The read-modify-write is serialized by a
+ * file lock so two backends stopping at the same moment cannot lose one another's update.
+ * @param dataRoot - data directory.
+ * @param providerId - provider whose entries are replaced; `null` removes matching warm-up rows.
+ * @param servers - records to store for that provider.
+ */
+export declare function updateLedgerProvider(dataRoot: string, providerId: string, servers: readonly ServerRecord[]): Promise<void>;
+/**
  * Read the command line of a live process.
  * @param pid - process id.
  * @returns the command line, or undefined when the process is gone or unreadable.
@@ -57,3 +68,14 @@ export declare function terminate(pid: number, waitMs?: number): Promise<boolean
  * @returns the process ids that were stopped.
  */
 export declare function cleanupOrphans(dataRoot: string): Promise<number[]>;
+/**
+ * Stop and forget only one provider's leftover server.
+ *
+ * Called when that provider's backend starts: a previous backend killed outright may have left
+ * its llama-server or CrispASR child holding the card, while other providers' live backends must
+ * not be touched.
+ * @param dataRoot - data directory.
+ * @param providerId - provider whose orphan is cleaned.
+ * @returns the process ids that were stopped.
+ */
+export declare function cleanupOrphansForProvider(dataRoot: string, providerId: string): Promise<number[]>;

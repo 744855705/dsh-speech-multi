@@ -1,0 +1,137 @@
+/**
+ * Desktop notification for the IME's transient status.
+ *
+ * The fcitx5 inline preedit is not visible in every application, so recording/transcribing
+ * state is mirrored through the desktop notification service. The notification is owned by
+ * one helper process and replaced/closed as the session moves between states.
+ */
+import { spawn } from 'node:child_process'
+import type { ImeSessionEvent } from './session.ts'
+
+/** Options for the status notifier. */
+export interface ImeStatusNotifierOptions {
+  readonly environment?: NodeJS.ProcessEnv | undefined
+  readonly notifySendCommand?: string | undefined
+  readonly closeCommand?: string | undefined
+  readonly platform?: NodeJS.Platform | undefined
+}
+
+interface StatusPresentation {
+  readonly body: string
+  readonly urgency: 'low' | 'normal'
+  readonly timeout: number
+}
+
+/** Mirror IME state changes to a transient desktop notification. */
+export class ImeStatusNotifier {
+  private readonly environment: NodeJS.ProcessEnv
+  private readonly notifySendCommand: string
+  private readonly closeCommand: string
+  private readonly enabled: boolean
+  private notificationId: string | undefined
+  private queue: Promise<void> = Promise.resolve()
+
+  constructor(options: ImeStatusNotifierOptions = {}) {
+    this.environment = options.environment ?? process.env
+    this.notifySendCommand = options.notifySendCommand ?? 'notify-send'
+    this.closeCommand = options.closeCommand ?? 'busctl'
+    // The macOS IMK process mirrors states into the client's marked text; there is
+    // no notify-send/busctl pair to drive.
+    this.enabled = (options.platform ?? process.platform) !== 'darwin'
+  }
+
+  /** Consume one session event. Other event types are ignored. */
+  handle(event: ImeSessionEvent): void {
+    if (!this.enabled) return
+    if (event.type === 'state') {
+      if (event.state === 'idle') {
+        this.enqueue(() => this.close())
+        return
+      }
+      const presentation = this.presentationFor(event.state)
+      if (presentation !== undefined) this.enqueue(() => this.show(presentation))
+      return
+    }
+    if (event.type === 'error') {
+      this.enqueue(() => this.show({
+        body: `语音输入失败：${event.message}`,
+        urgency: 'normal',
+        timeout: 5000,
+      }))
+    }
+  }
+
+  /** Close any outstanding notification when the helper exits. */
+  dispose(): Promise<void> {
+    if (!this.enabled) return Promise.resolve()
+    this.enqueue(() => this.close())
+    return this.queue
+  }
+
+  private presentationFor(state: string): StatusPresentation | undefined {
+    switch (state) {
+      case 'recording':
+        return { body: '● 录音中… 松开结束', urgency: 'normal', timeout: 0 }
+      case 'transcribing':
+        return { body: '… 识别中', urgency: 'low', timeout: 0 }
+      case 'preparing':
+      case 'loading':
+        return { body: '… 准备中', urgency: 'low', timeout: 0 }
+      case 'preview':
+        return { body: '识别完成，请选择上屏或取消', urgency: 'normal', timeout: 0 }
+      default:
+        return undefined
+    }
+  }
+
+  private enqueue(task: () => Promise<void>): void {
+    this.queue = this.queue.then(task).catch(() => undefined)
+  }
+
+  private async show(presentation: StatusPresentation): Promise<void> {
+    const args = [
+      '--app-name=DSH 语音输入',
+      '--icon=audio-input-microphone',
+      `--urgency=${presentation.urgency}`,
+      `--expire-time=${presentation.timeout}`,
+      '--print-id',
+      '--transient',
+      ...(this.notificationId === undefined ? [] : [`--replace-id=${this.notificationId}`]),
+      '语音输入',
+      presentation.body,
+    ]
+    const output = await this.run(this.notifySendCommand, args)
+    const id = output?.trim().split(/\s+/).pop()
+    if (id !== undefined && /^\d+$/.test(id)) this.notificationId = id
+  }
+
+  private async close(): Promise<void> {
+    const id = this.notificationId
+    this.notificationId = undefined
+    if (id === undefined) return
+    await this.run(this.closeCommand, [
+      '--user',
+      'call',
+      'org.freedesktop.Notifications',
+      '/org/freedesktop/Notifications',
+      'org.freedesktop.Notifications',
+      'CloseNotification',
+      'u',
+      id,
+    ])
+  }
+
+  private run(command: string, args: readonly string[]): Promise<string | undefined> {
+    return new Promise((resolve) => {
+      let stdout = ''
+      const child = spawn(command, args, {
+        env: this.environment,
+        stdio: ['ignore', 'pipe', 'ignore'],
+      })
+      child.stdout?.setEncoding('utf8')
+      child.stdout?.on('data', (chunk: string) => { stdout += chunk })
+      child.on('error', () => resolve(undefined))
+      child.on('close', (code) => resolve(code === 0 ? stdout : undefined))
+    })
+  }
+}

@@ -1,24 +1,33 @@
 # dsh-speech-multi
 
-Local speech-to-text providers for DSH. Audio never leaves the machine, and a model is downloaded
-only when you prepare that model; the MiMo pair is supplied locally (see below).
+Local speech-to-text providers for DSH, plus a system-level voice input method that shares the same
+engine and models. Audio never leaves the machine, and a model is downloaded only when you prepare
+that model.
 
-Two decoders run on the CPU through sherpa-onnx. Four more run on the GPU through a locally built
+One decoder runs on the CPU through sherpa-onnx. Four more run on the GPU through a locally built
 llama.cpp, and those appear only on a machine that has a discrete graphics card. Two MiMo providers
 run through CrispASR's resident GPU server; when no runtime is supplied, the plugin builds the
-pinned CrispASR source on the machine during preparation.
+pinned CrispASR source on the machine during preparation. Fun-ASR and the CrispASR-backed X-ASR
+providers are kept in the source tree but are hidden from registration.
+
+The plugin is now a thin DeepSeek Harness client. Each provider runs in its own on-demand backend
+process, addressed by (dataRoot, providerId); the plugin and the system IME connect to that same
+backend instead of starting their own inference. One machine-level configuration file,
+`<dataRoot>/config.json`, is written by the plugin and read by the engine and the IME. See
+[Shared engine and system IME](#shared-engine-and-system-ime).
 
 ## Models
 
-Each model is its own provider, so an unused model is never downloaded, and each one owns its
-preparation state and idle reclaimer.
+Each model is its own provider, so an unused model is never downloaded. A provider's backend owns
+its preparation state and idle reclaimer, and both the plugin and the IME see the same state.
 
 ### On the CPU
 
 | Provider id | Model |
 |---|---|
 | `multi-xasr` | X-ASR zh-en, with its own punctuation |
-| `multi-funasr` | Fun-ASR-Nano |
+
+The Fun-ASR provider (`multi-funasr`) is kept in the source tree but hidden from registration.
 
 ### On the GPU
 
@@ -113,13 +122,18 @@ used, even when their shared memory would appear large enough.
 The llama.cpp runtime is compiled on the machine during preparation, from the source pinned beside the
 models. That takes a while once; afterwards every transcription runs against the local build.
 
-Exactly one GPU model is resident at a time. Choosing another stops the previous process first, and
-using a CPU model stops the GPU runtime outright. A model releases the device after two idle hours
-(`idleTimeoutMs`). Two rules keep that from costing a request: a model serving a transcription is
-never stopped underneath it, and a switch waits for that transcription to finish before unloading.
-A process the plugin started is written to `gpu/servers.json`, so if DSH is killed outright the
-next start finds the leftover runtime by its command line and stops it instead of loading a second
-copy beside it.
+GPU residency is per provider. A client (the plugin or the IME) selecting a provider holds it; a
+switch releases the old hold first, unloads the old provider when nobody holds it any more, and
+then asks the engine to pre-check the new provider against the live reservations in
+`gpu/vram-ledger.json`. Multiple GPU providers may stay resident when the card can hold them. A
+failed pre-check keeps the new selection but marks it unavailable with the holder/needed/available
+details; switching again clears that state and re-runs the whole sequence. The plugin's existing
+DSH selection lock and settings page semantics are unchanged.
+
+Every live model records its measured footprint in the shared ledger; entries from dead processes
+are ignored and pruned. A process the plugin or IME started is written to `gpu/servers.json`, and
+a backend starting for one provider stops only that provider's leftover runtime after checking its
+command line. A busy provider is never stopped underneath a transcription.
 
 ### MiMo through CrispASR
 
@@ -131,26 +145,29 @@ copy beside it.
 MiMo does not go through llama.cpp. The plugin uses a CrispASR 0.8.60 executable in server mode and
 keeps the model resident after the first transcription. If `mimoBinary` is configured, that
 executable is used as-is. Otherwise the first preparation downloads the pinned CrispASR source and
-its pinned submodules, builds the CLI with this machine's HIP, CUDA or Vulkan toolchain, and installs
-the finished runtime under `<dataRoot>/crisp/`. It follows the same rules as the GPU providers:
-switching to the other MiMo precision, to another GPU model, or to a CPU model stops the old server;
-`idleTimeoutMs` unloads an unused model; and unloading the plugin stops it. Each provider expects its
-main GGUF and the matching audio-tokenizer GGUF; the pairs are `mimo-asr-q8_0.gguf` with
-`mimo-tokenizer-q8_0.gguf`, and `mimo-asr-q6_k.gguf` with `mimo-tokenizer-q6_k.gguf`.
+its pinned submodules from the `mimo-v1` release, builds the CLI with this machine's HIP, CUDA or
+Vulkan toolchain, and installs the finished runtime under `<dataRoot>/crisp/`. The same preparation
+downloads the variant's model archive when its two GGUF files are absent. It follows the same rules
+as the GPU providers: residency is per provider, a switch releases the old hold and unloads the old
+server only when no client still holds it or is using it, and `idleTimeoutMs` unloads an unused
+server. Closing the plugin releases only the plugin's hold; a backend the IME still holds stays up.
+Each provider expects its main GGUF and the matching audio-tokenizer GGUF; the pairs are
+`mimo-asr-q8_0.gguf` with `mimo-tokenizer-q8_0.gguf`, and `mimo-asr-q6_k.gguf` with
+`mimo-tokenizer-q6_k.gguf`.
 
 Each request uses CrispASR's 30-second slices with zero overlap. MiMo returns no token timestamps,
 so the generic 3-second overlap-save deduplication cannot remove the text it repeats at each seam;
 zero overlap avoids those duplicates. A single unchunked pass is not a substitute: on a two-minute
 recording it either stops early or starts repeating.
 
-The four GGUF files are still supplied locally; the plugin does not download them. Put the files at
-`<dataRoot>/mimo/`, or set `mimoLocalRoot` to another absolute directory. A configured
-`mimoBinary` is used as-is; without it the plugin builds the pinned source and installs
-`crispasr` at `<dataRoot>/crisp/` (`crispasr.exe` on Windows). Without a runtime, the providers
-appear once at least one runnable model pair is present and the detected backend can compile
-CrispASR from source, so preparation can trigger the build; a variant whose files are missing still
-shows as unprepared. The source build accepts HIP, CUDA and Vulkan; other backends need a supplied
-`mimoBinary`.
+The model archives and the pinned source zips are published in the `mimo-v1` GitHub release and
+listed with their SHA-256 digests in `runtime/assets.json`. A configured `mimoLocalRoot` still
+wins when its files are present; otherwise preparation downloads the variant's archive into that
+directory (default `<dataRoot>/mimo/`), verifies its parts, and extracts its two GGUF files. A
+configured `mimoBinary` is used as-is. The source build accepts HIP, CUDA and Vulkan; other
+backends need a supplied `mimoBinary`. Providers are offered when the GPU/VRAM gate passes and,
+without an explicit binary, the detected backend can compile CrispASR from source; missing model
+files then show as unprepared until preparation downloads them.
 
 The providers use the same memory gate as the Qwen GPU models. A variant is hidden when the detected
 GPU cannot hold it: the conservative requirements are about 9.7 GB for Q8_0 and 7.7 GB for Q6_K,
@@ -165,10 +182,28 @@ the memory gate passes.
 The source build uses the machine's toolchain: HIP with ROCm (and hipBLAS/rocBLAS) on AMD, CUDA on
 NVIDIA, or Vulkan with `glslc`; it needs CMake and a C++ compiler as well. Optional Opus, AMR and
 C2PA features are disabled. The first compile takes a few minutes; the runtime is replaced only after
-a successful build. Source archives and their SHA-256 digests are pinned in the plugin, are fetched
-from the upstream GitHub archive URLs rather than `releaseBaseUrl`, and are cached under
-`<dataRoot>/.cache`. Linux is the exercised source-build platform; Windows uses the same flow but
-has not been run on Windows. Android and macOS are out of scope for this provider.
+a successful build. Source archives and their SHA-256 digests are pinned in `runtime/assets.json`,
+are fetched from the `mimo-v1` release, and are cached under `<dataRoot>/.cache`. Linux is the
+exercised source-build platform; Windows uses the same flow but has not been run on Windows.
+Android and macOS are out of scope for this provider.
+
+### Hidden X-ASR CrispASR providers
+
+These three providers are implemented but not registered (hidden) in this build.
+
+| Provider id | Device | Precision | File |
+|---|---|---|---|
+| `multi-xasr-q8-cpu` | CPU | Q8_0 | `x-asr-zh-en-q8_0.gguf` |
+| `multi-xasr-q8-gpu` | GPU | Q8_0 | `x-asr-zh-en-q8_0.gguf` |
+| `multi-xasr-f16-gpu` | GPU | F16 | `x-asr-zh-en-f16.gguf` |
+
+These providers reuse the shared CrispASR runtime (`mimoBinary`, or
+`<dataRoot>/crisp/crispasr(.exe)` by default) and keep the model resident. The CPU variant starts
+CrispASR with `--no-gpu`; the GPU variants only appear when a usable GPU is detected and the
+device has room for them. Model files live under `<dataRoot>/xasr/`. Acquiring these GGUF files
+and the CrispASR runtime is the shared
+CrispASR environment preparation, so a provider whose files are absent stays unprepared.
+X-ASR runs with CrispASR's greedy decoder and ignores the hotword list.
 
 ## Install from GitHub
 
@@ -251,16 +286,27 @@ plugin in your own profile patch, remember to remove that line when you uninstal
 | `keepAliveSeconds` | `0`, or `3` on an Intel Mac | Seconds between requests that keep a Metal model resident |
 | `mimoEnabled` | `true` | Register runnable MiMo providers (subject to the GPU, memory and source-build gates) |
 | `mimoBinary` | — | Absolute path to the `crispasr` executable; when omitted, the runtime is built from pinned source on first preparation; it does not bypass the memory gate |
-| `mimoLocalRoot` | — | Directory holding the four MiMo GGUF files; defaults to `<dataRoot>/mimo` |
+| `mimoLocalRoot` | — | Directory for the four MiMo GGUF files; downloads and local files both use it; defaults to `<dataRoot>/mimo` |
 
-`releaseBaseUrl` must be set to your own release before any llama.cpp runtime or model download can
-succeed; the shipped value is a placeholder and startup rejects it. The MiMo source build uses the
-pinned upstream GitHub URLs instead and does not read this setting.
+The machine-level fields above (everything except the plugin-only `enabledModels`, `lockFile` and
+hotword fields) are mirrored to `<dataRoot>/config.json` on activation. The plugin is its single
+writer. The engine reads it directly; the IME reads it read-only and keeps its own settings in
+`$XDG_CONFIG_HOME/dsh-speech-ime/config.json` (`%APPDATA%\dsh-speech-ime\config.json` on Windows).
+The IME's settings cover provider, language, trigger key/mode, auto-commit vs preview, hotwords and
+microphone. `ime-helper settings-ui` opens a kdialog/zenity dialog for those settings and for the
+preparation locks. The optional remote control has its own local web settings page
+(`dsh-speech-ime-helper settings-web`), opened from the fcitx5 addon settings page, the installed
+desktop entry, or the Windows settings dialog; see `ime/README.md`.
+
+`releaseBaseUrl` points at the repository's own release; the shipped value is the project's
+`models-v1` URL. Each asset record's `release` field selects another tag in the same repository
+(`models-v2` for the GPU archives, `mimo-v1` for the MiMo model and source archives).
 
 ### MiMo local files
 
-The MiMo providers look for two local paths under `dataRoot` unless the configuration overrides
-them:
+The MiMo providers expect the four GGUF files under `dataRoot` unless `mimoLocalRoot` overrides
+the directory. When a variant's pair is missing, preparation downloads and extracts its archive
+there; files already present are not overwritten:
 
 ```text
 ~/.dsh/speech-to-text/multi/crisp/crispasr          # or crispasr.exe on Windows
@@ -288,7 +334,7 @@ plugin unlocked rather than failing to start.
   "schema": 2,
   "mode": "hard",
   "modelId": "multi-xasr",
-  "allow": ["multi-xasr", "multi-funasr"]
+  "allow": ["multi-xasr"]
 }
 ```
 
@@ -301,6 +347,64 @@ the settings service into the profile's `cordis.patch.yml`, so a lock that reass
 that way would outlive its own uninstall and leave the profile pointing at a provider that no
 longer exists — which disables speech input entirely. Intercepting reads only gives the same
 behaviour with no disk write, so removing the plugin restores whatever was selected before.
+
+## Shared engine and system IME
+
+- **Providers and visibility**: `src/engine/catalog.ts` is the single source for all providers.
+  The visible set is `multi-xasr`, four Qwen3 GPU providers and two MiMo providers; `multi-funasr`
+  and the three CrispASR X-ASR providers are hidden by the catalog's `hidden` flag and have no
+  runtime switch. The plugin applies its own `enabledModels` filter on top; the IME does not inherit
+  that plugin-only setting. The IME default is the visible CPU provider with the smallest advertised
+  memory, currently `multi-xasr`.
+- **Backends**: one process per `(dataRoot, providerId)`, started on demand by the first client and
+  guarded by a single-instance lock and local socket (Unix socket on Linux, named pipe on Windows).
+  There is no global daemon. Closing the plugin or the IME does not stop a backend another client
+  still holds.
+- **Preparation**: provider preparation still performs its own downloads and builds. Shared
+  runtimes, model archives and VAD assets are guarded by files in `<dataRoot>/locks/`; a second
+  preparer waits and is told that preparation is in progress. A lock whose owner process is gone is
+  reported as stale but never cleared automatically. Only the IME exposes a clear action, with two
+  confirmations (`ime-helper locks clear <name>` or the settings dialog); the DSH page is unchanged.
+- **Linux IME**: `ime/linux/` is a C++/CMake fcitx5 addon providing a “语音输入” input source. It
+  passes normal keys through, captures the trigger key (default hold `Ctrl+Alt+Space`, Esc cancels),
+  shows state in preedit, and commits the helper's text. The addon only forwards trigger keys; a
+  lightweight Node helper (`ime/helper/`, built into `lib/ime/helper/entry.js`) reuses the engine
+  client logic and records through `pw-record`, `parecord` or `arecord` at 16 kHz mono PCM16. The settings dialog is
+  `dsh-speech-ime-helper settings-ui`; build the payload with
+  `node ime/build-linux-package.mjs` (it does not install anything). `ime/linux/PKGBUILD` packages
+  that payload.
+- **Windows IME (route C)**: `ime/windows/` contains the tray helper (global hotkey, route-C
+  SendInput text injection, starts the Node helper), a WASAPI recorder, a TSF text service that
+  forwards triggers and commits through `ITfInsertAtSelection`, and a PowerShell/WinForms settings
+  dialog reached from the tray menu. TSF preview composition is not implemented yet; preview stays
+  on the SendInput route. See `ime/windows/README.md`. No Windows machine was available here, so
+  those native sources were only compiled/linked against Wine's Win32/TSF headers, not built with
+  the Windows SDK or run on Windows.
+- **macOS IME (InputMethodKit)**: `ime/macos/` contains a Swift input method bundle whose server
+  talks to the same Node IME helper over its control socket, honours the configured hotkey while
+  the input method is active, renders state and preview through marked text and commits with
+  `insertText`. The bundle executable also implements `--record` (AVAudioEngine → 16 kHz mono
+  PCM16 WAV), `--inject-key`/`--inject-media` (CGEvent) and `--access` (Accessibility probe), and
+  the Node helper's macOS branches call those modes. Build a staged `.app` on macOS with
+  `node ime/build-macos-package.mjs`; it defaults to the host architecture (Intel x86_64 on an
+  Intel Mac) and supports `--universal` when both Node runtimes are supplied. The settings web
+  page served by the helper also edits the basic IME settings (`config.json`). Swift and the
+  macOS remote helper were not compiled or run in this Linux environment; see `ime/macos/README.md`
+  and `ime/README.md`.
+- **Triggers and remote controls**: `ime/helper/triggers.ts` defines a `TriggerSource` that
+  emits press/release/cancel/confirm. The keyboard addon is the first source; the optional G9N9N
+  remote adds its own capture path under `ime/remote/` without changing the local recording path.
+  The remote is off by default, must be bound to one explicitly selected remote, and never
+  auto-selects or checks for another process using it. Its microphone key always uses the remote
+  microphone; every other trigger (hotkey and mapped IME functions) uses the system default
+  microphone. The remote's 14 HID keys default to not taken over and can be mapped to shortcuts,
+  launching apps/URLs, IME actions, shell commands or media keys. Linux keyboard/media injection
+  uses `/dev/uinput`; Windows uses the helper described in `ime/README.md`; macOS uses the
+  InputMethodKit bundle's CGEvent bridge.
+- **Enhancements**: VAD trailing-silence auto-stop (`vadAutoStop`), preview-confirm mode with a
+  two-entry fcitx5 candidate list (“上屏” / “取消”), an IBus source skeleton (`ime/linux/ibus/`) and
+  the settings dialogs are included. IBus was not run in this environment; streaming remains out of
+  scope.
 
 ## Device tiers
 
@@ -365,6 +469,18 @@ default.
 
 ## Known gaps in this build
 
+- The fcitx5 addon was compiled as a module and the helper socket protocol was exercised, but the
+  addon was not installed into a live fcitx5 session or typed into real applications here.
+- The Windows tray helper, WASAPI recorder, and TSF text service were compiled/linked against
+  Wine's Win32/TSF headers on Linux and were not run on Windows; the TSF preview composition and
+  Windows SDK build remain unverified.
+- The macOS InputMethodKit source, its local recorder and the copied Swift remote helper were
+  written for this first version but not compiled or run on macOS in this environment; only its
+  Node-side platform branches, protocol mapping and settings API are covered by tests.
+- The IBus engine was not run (IBus is absent in this environment). Remote-control trigger capture
+  is intentionally left as an interface only.
+- The plugin still registers all visible providers at activation; the engine backends start only
+  when a client first asks for status/preparation/transcription.
 - Both neural detectors are trained on 16 kHz mono audio. A recording at another rate falls back
   to the energy detector rather than being resampled.
 - The VAD thresholds are fixed in configuration and are not tuned per microphone.
@@ -374,14 +490,15 @@ default.
   and Vulkan have been exercised end to end on Linux; Metal and Windows have been verified against
   recorded tool output and unit tests, not on the machines themselves.
 - The MiMo GGUF files are locally supplied; the plugin does not download them. Without
-  `mimoBinary`, the runtime is compiled from pinned CrispASR 0.8.60 source with the machine's
-  detected HIP, CUDA or Vulkan toolchain. The Linux source build has been exercised end to end with
-  ROCm 10.2 on an AMD RX 7900 XTX and 212-second recordings for Q8_0 and Q6_K; source archives come
-  from pinned GitHub URLs, so the first preparation needs GitHub access. Windows source builds are
-  implemented but have not been run on Windows; Android and macOS are not part of this provider. A
-  separately supplied tarball can still be used through `mimoBinary`. MiMo's VRAM thresholds are
-  conservative estimates from one ROCm machine, so a different driver or GPU generation should be
-  checked for false negatives. MiMo has no native hotword interface and ignores the hotword list.
+- MiMo model archives and CrispASR source zips are downloaded from the `mimo-v1` GitHub release on
+  first preparation; local files and `mimoBinary` still take precedence. Without `mimoBinary`, the
+  runtime is compiled from pinned CrispASR 0.8.60 source with the machine's detected HIP, CUDA or
+  Vulkan toolchain. The Linux source build has been exercised end to end with ROCm 10.2 on an AMD
+  RX 7900 XTX and 212-second recordings for Q8_0 and Q6_K. Windows source builds are implemented but
+  have not been run on Windows; Android and macOS are not part of this provider. MiMo's VRAM
+  thresholds are conservative estimates from one ROCm machine, so a different driver or GPU
+  generation should be checked for false negatives. MiMo has no native hotword interface and
+  ignores the hotword list.
 
 
 ## License

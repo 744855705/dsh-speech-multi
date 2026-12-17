@@ -9,10 +9,11 @@
  * The record is deliberately small and self-describing: a process id alone is not enough, because
  * the operating system reuses them, so the command line is checked before anything is signalled.
  */
-import { readFile, rename, unlink, writeFile } from 'node:fs/promises'
+import { mkdir, readFile, rename, unlink, writeFile } from 'node:fs/promises'
 import { existsSync } from 'node:fs'
 import { join } from 'node:path'
 import { currentPlatform } from './platform.ts'
+import { acquireFileLock } from '../engine/file-lock.ts'
 
 /** One server the plugin started. */
 export interface ServerRecord {
@@ -72,6 +73,33 @@ export async function writeLedger(dataRoot: string, servers: readonly ServerReco
 }
 
 /**
+ * Replace only one provider's records in the shared server ledger.
+ *
+ * Several provider backends now share one data root, and each may need to record or clear its own
+ * resident server without erasing the others' entries. The read-modify-write is serialized by a
+ * file lock so two backends stopping at the same moment cannot lose one another's update.
+ * @param dataRoot - data directory.
+ * @param providerId - provider whose entries are replaced; `null` removes matching warm-up rows.
+ * @param servers - records to store for that provider.
+ */
+export async function updateLedgerProvider(dataRoot: string, providerId: string, servers: readonly ServerRecord[]): Promise<void> {
+  await mkdir(join(dataRoot, 'gpu'), { recursive: true })
+  const lock = await acquireFileLock(join(dataRoot, 'gpu', 'servers.json.lock'), {
+    purpose: 'gpu-server-ledger',
+    waitMs: 10_000,
+    pollMs: 20,
+    stale: 'clear',
+  })
+  try {
+    const current = await readLedger(dataRoot)
+    const own = (entry: ServerRecord): boolean => entry.providerId === providerId || entry.providerId === `${providerId}-warmup`
+    await writeLedger(dataRoot, [...current.filter((entry) => !own(entry)), ...servers])
+  } finally {
+    await lock.release()
+  }
+}
+
+/**
  * Read the command line of a live process.
  * @param pid - process id.
  * @returns the command line, or undefined when the process is gone or unreadable.
@@ -95,10 +123,9 @@ export function looksLikeOurServer(record: ServerRecord, dataRoot: string): bool
   if (line.includes('llama-server') && line.includes(join(dataRoot, 'gpu'))) return true
   // CrispASR servers are recorded with a MiMo provider id. Their binary and model paths may be
   // configured outside dataRoot, so recognise the runtime and its server/backend arguments instead.
-  return record.providerId.startsWith('multi-mimo-')
-    && line.includes('crispasr')
-    && line.includes('--server')
-    && line.includes('--backend mimo-asr')
+  if (!line.includes('crispasr') || !line.includes('--server')) return false
+  if (record.providerId.startsWith('multi-mimo-')) return line.includes('--backend mimo-asr')
+  return record.providerId.startsWith('multi-xasr-') && line.includes('--backend xasr')
 }
 
 /**
@@ -127,5 +154,28 @@ export async function cleanupOrphans(dataRoot: string): Promise<number[]> {
     if (await terminate(record.pid)) stopped.push(record.pid)
   }
   if (existsSync(ledgerPath(dataRoot))) await unlink(ledgerPath(dataRoot)).catch(() => undefined)
+  return stopped
+}
+
+/**
+ * Stop and forget only one provider's leftover server.
+ *
+ * Called when that provider's backend starts: a previous backend killed outright may have left
+ * its llama-server or CrispASR child holding the card, while other providers' live backends must
+ * not be touched.
+ * @param dataRoot - data directory.
+ * @param providerId - provider whose orphan is cleaned.
+ * @returns the process ids that were stopped.
+ */
+export async function cleanupOrphansForProvider(dataRoot: string, providerId: string): Promise<number[]> {
+  const records = await readLedger(dataRoot)
+  const own = records.filter((record) => record.providerId === providerId || record.providerId === `${providerId}-warmup`)
+  if (own.length === 0) return []
+  const stopped: number[] = []
+  for (const record of own) {
+    if (!looksLikeOurServer(record, dataRoot)) continue
+    if (await terminate(record.pid)) stopped.push(record.pid)
+  }
+  await updateLedgerProvider(dataRoot, providerId, [])
   return stopped
 }

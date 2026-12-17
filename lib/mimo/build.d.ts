@@ -1,22 +1,20 @@
 import type { Config } from '../config.ts';
-import type { AssetRecord } from '../runtime/assets.ts';
-import { type DownloadProgress } from '../runtime/download.ts';
+import { type AssetManifest } from '../runtime/assets.ts';
+import type { DownloadProgress } from '../runtime/download.ts';
 import { type GpuBackend } from '../gpu/backend.ts';
 /** CrispASR release this plugin's runtime build is pinned to. */
 export declare const CRISPASR_VERSION = "0.8.60";
 /** One pinned source archive and where its single root directory is unpacked. */
-export interface MimoSourceArchive extends AssetRecord {
+export interface MimoSourceArchive {
     /** Stable cache name below `<dataRoot>/.cache`. */
     readonly name: string;
-    /** Upstream HTTPS archive URL. */
-    readonly url: string;
     /** Directory below the CrispASR source root; empty for the main source tree. */
     readonly path: string;
 }
 /**
- * GitHub archives for CrispASR v0.8.60 and the two exact submodules that release pins.
+ * Release archives for CrispASR v0.8.60 and the two exact submodules that release pins.
  *
- * The checksums pin the bytes the build expects; the source directory itself stays unmodified.
+ * The manifest pins the bytes the build expects; the source directory itself stays unmodified.
  */
 export declare const MIMO_SOURCE_ARCHIVES: readonly MimoSourceArchive[];
 /** Backends CrispASR can be compiled for by this plugin. */
@@ -35,10 +33,14 @@ export interface CrispBuildInput {
     readonly backend: GpuBackend;
     readonly deviceName?: string | undefined;
     readonly signal: AbortSignal;
+    /** Release manifest holding the pinned source archives. */
+    readonly manifest?: AssetManifest | undefined;
     /** Coarse phase changes, for preparation state. */
     readonly onStep?: ((step: 'download' | 'extract' | 'compile' | 'done') => void) | undefined;
     /** Per-archive byte progress while the source archives are fetched. */
     readonly onDownload?: ((archive: MimoSourceArchive, progress: DownloadProgress) => void) | undefined;
+    /** Notice while another process is preparing the shared CrispASR source/runtime. */
+    readonly onNotice?: ((message: string) => void) | undefined;
 }
 /**
  * Return the configured binary or make sure the default runtime has been built from source.

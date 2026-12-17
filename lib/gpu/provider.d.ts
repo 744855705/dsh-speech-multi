@@ -81,7 +81,9 @@ export declare class GpuProvider implements SpeechPreparation {
      * @returns the transcript.
      * @throws when the provider is not prepared, or the runtime rejects the audio.
      */
-    transcribe(input: SpeechInput, signal: AbortSignal): Promise<Transcript>;
+    transcribe(input: SpeechInput, signal: AbortSignal, options?: {
+        readonly hotwords?: readonly string[] | undefined;
+    }): Promise<Transcript>;
     /**
      * Transcribe through the resident server, falling back to the CPU batch CLI.
      *
@@ -118,16 +120,6 @@ export declare class GpuProvider implements SpeechPreparation {
      * @param signal - cancellation.
      */
     private install;
-    /**
-     * Compile the backend's kernels once, so the first dictation does not pay for it.
-     *
-     * Best effort by design: a failing warm-up says nothing about whether a real request would work,
-     * and refusing to finish preparing over it would turn a slow start into an unusable model.
-     * @param binary - the runtime that was just built.
-     * @param files - model and audio tower.
-     * @param signal - cancellation.
-     */
-    private warmUp;
     /**
      * Identify the device now that the runtime exists.
      *

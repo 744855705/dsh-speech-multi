@@ -1,0 +1,270 @@
+/**
+ * One X-ASR provider, backed by a resident CrispASR HTTP server.
+ *
+ * The CPU variant keeps its own server and releases it after the idle timeout; the GPU variants
+ * use the shared GPU residency registry so switching and idle release follow the same rules as
+ * the other GPU providers. Model and runtime acquisition is owned by the shared CrispASR
+ * environment preparation; this provider only inspects the local files and reports the state.
+ */
+import { existsSync } from 'node:fs'
+import type { Context } from '@deepseek-ai/cordis'
+import type {
+  SpeechPreparation,
+  SpeechPreparationOptions,
+  SpeechPreparationState,
+  SpeechProviderInfo,
+  SpeechInput,
+  Transcript,
+} from '@deepseek-ai/dsh-experimental-speech-to-text/types'
+import type { Config } from '../config.ts'
+import { withDeadline } from '../deadline.ts'
+import { checkTranscript, sanitize, trimShortTrailingMarks } from '../health.ts'
+import { decodeWave } from '../runtime/wav.ts'
+import { persistResidentServers, releaseAll, reserveGpu, touchGpu } from '../gpu/registry.ts'
+import { CrispServer, runtimeEnvironment } from '../mimo/server.ts'
+import { XASR_LANGUAGES, xasrLanguage, xasrPaths, type XasrModelSpec, type XasrPaths } from './spec.ts'
+import { xasrServerArguments } from './server.ts'
+import { InsufficientVramError, reserveVram } from '../engine/gpu-ledger.ts'
+import { detectGpu } from '../gpu/backend.ts'
+import { hostProfile } from '../gpu/host.ts'
+
+/** Info the settings page renders for one X-ASR variant. */
+export function xasrProviderInfo(spec: XasrModelSpec): SpeechProviderInfo {
+  return {
+    id: spec.id as never,
+    name: spec.displayName,
+    location: 'host-local',
+    languages: [...XASR_LANGUAGES],
+  }
+}
+
+/** One recognizer provider. */
+export class XasrProvider implements SpeechPreparation {
+  private state: SpeechPreparationState = { phase: 'unprepared' }
+  private readonly listeners = new Set<() => void>()
+  private readonly lifetime = new AbortController()
+  private tail: Promise<void> = Promise.resolve()
+  private pending = 0
+  private idle: ReturnType<typeof setTimeout> | undefined
+  /** Resident server for the CPU variant; GPU servers live in the shared GPU registry. */
+  private cpuServer: CrispServer | undefined
+
+  constructor(
+    private readonly ctx: Context,
+    private readonly config: Config,
+    readonly spec: XasrModelSpec,
+    private readonly maxRecordingSeconds: number,
+  ) {}
+
+  /** @returns the current Host-owned preparation state. */
+  snapshot(): SpeechPreparationState {
+    return this.state
+  }
+
+  /** @param listener - invalidation callback. @returns its disposer. */
+  subscribe(listener: () => void): () => void {
+    this.listeners.add(listener)
+    return () => {
+      this.listeners.delete(listener)
+    }
+  }
+
+  private publish(state: SpeechPreparationState): void {
+    this.state = state
+    for (const listener of this.listeners) listener()
+  }
+
+  /** Local files this provider needs. */
+  private missing(): string[] {
+    const paths = xasrPaths(this.config, this.spec)
+    return [paths.binary, paths.model].filter((path) => !existsSync(path))
+  }
+
+  /** Inspect local files without downloading or starting a process. */
+  inspect(): void {
+    const missing = this.missing()
+    this.publish(missing.length === 0 ? { phase: 'ready' } : { phase: 'unprepared' })
+  }
+
+  /**
+   * Start or join preparation. The shared CrispASR environment preparation owns acquisition, so
+   * this only reports whether the local files are present.
+   */
+  prepare(options: SpeechPreparationOptions = {}): void {
+    if (options.downloadSource !== undefined) {
+      throw new Error('speech-multi X-ASR runtime source is fixed; no download-source choice applies')
+    }
+    const missing = this.missing()
+    if (missing.length === 0) {
+      this.inspect()
+      return
+    }
+    this.publish({
+      phase: 'failed',
+      message: `speech-multi ${this.spec.id} is missing local files: ${missing.join(', ')}`,
+    })
+  }
+
+  /** There is no acquisition task this provider owns; cancellation leaves the local state alone. */
+  async cancel(): Promise<void> {}
+
+  /** Re-inspect when the shared runtime becomes available. */
+  refresh(): void {
+    if (this.state.phase !== 'ready') this.inspect()
+  }
+
+  /**
+   * Decode one recording.
+   * @param input - WAV bytes and language hint.
+   * @param signal - caller cancellation.
+   * @returns the transcript and measured durations.
+   */
+  async transcribe(input: SpeechInput, signal: AbortSignal, _options?: { readonly hotwords?: readonly string[] | undefined }): Promise<Transcript> {
+    const missing = this.missing()
+    if (missing.length > 0) {
+      this.inspect()
+      throw new Error(`prepare ${this.spec.id} before recording: missing ${missing.join(', ')}`)
+    }
+    if (this.state.phase !== 'ready') this.inspect()
+    const combined = AbortSignal.any([signal, this.lifetime.signal])
+    combined.throwIfAborted()
+    if (this.pending >= this.config.maxPending) throw new Error(`speech-multi queue for ${this.spec.id} is full`)
+    combined.throwIfAborted()
+    if (this.idle !== undefined) {
+      clearTimeout(this.idle)
+      this.idle = undefined
+    }
+    this.pending += 1
+    const job = this.tail.then(async () => {
+      combined.throwIfAborted()
+      return await this.execute(input, combined)
+    })
+    this.tail = job.then(() => undefined, () => undefined).finally(() => {
+      this.pending -= 1
+      if (this.spec.device === 'cpu') this.armIdle()
+    })
+    return await job
+  }
+
+  private async execute(input: SpeechInput, signal: AbortSignal): Promise<Transcript> {
+    const wave = decodeWave(input.audio)
+    if (wave.seconds > this.maxRecordingSeconds) {
+      throw new Error(`speech-multi accepts at most ${this.maxRecordingSeconds}s on this device tier; got ${wave.seconds.toFixed(1)}s`)
+    }
+    const paths = xasrPaths(this.config, this.spec)
+    const started = Date.now()
+    const call = withDeadline(signal, this.config.inferenceTimeoutMs)
+    try {
+      const raw = this.spec.device === 'cpu'
+        ? await this.runCpu(paths, input, call)
+        : await this.runGpu(paths, input, call)
+      call.throwIfAborted()
+      const text = trimShortTrailingMarks(sanitize(raw))
+      const verdict = checkTranscript({ text, audioSeconds: wave.seconds, speechSeconds: wave.seconds })
+      if (!verdict.ok) {
+        this.ctx.logger.warn(`speech-multi xasr ${this.spec.id} rejected a transcript: ${verdict.detail}`)
+      }
+      return { text, audioSeconds: wave.seconds, inferenceSeconds: (Date.now() - started) / 1000 }
+    } catch (error) {
+      if (!signal.aborted && !(error instanceof InsufficientVramError)) {
+        // A failed server may be left holding its model; stop it so the next attempt starts clean.
+        if (this.spec.device === 'cpu') await this.stopCpuServer().catch(() => undefined)
+        else await releaseAll(this.config.dataRoot).catch(() => undefined)
+      }
+      throw error
+    }
+  }
+
+  private createServer(
+    paths: XasrPaths,
+    gpu = this.spec.device === 'gpu',
+    onStopped?: () => Promise<void>,
+  ): CrispServer {
+    return new CrispServer({
+      binary: paths.binary,
+      threads: this.config.threads,
+      environment: runtimeEnvironment(paths.binary),
+      ...gpu ? {
+        ...onStopped === undefined ? {} : { onStopped },
+      } : {},
+      onLog: (line) => this.ctx.logger.debug?.(`speech-multi ${this.spec.id}: ${line}`),
+      arguments: (port) => xasrServerArguments(paths, port, this.config.threads, this.spec.device),
+      // X-ASR is a streaming decoder, so the whole permitted recording goes through as one slice;
+      // the server's default 30-second fallback slicing would only add seams and lose context.
+      chunkSeconds: this.maxRecordingSeconds,
+      chunkOverlap: 0,
+    })
+  }
+
+  private async runCpu(paths: XasrPaths, input: SpeechInput, call: AbortSignal): Promise<string> {
+    const server = this.cpuServer ??= this.createServer(paths)
+    if (!server.running) await server.start(call)
+    return await server.transcribe(input.audio, call, xasrLanguage(input.language))
+  }
+
+  private async runGpu(paths: XasrPaths, input: SpeechInput, call: AbortSignal): Promise<string> {
+    const profile = hostProfile(this.config)
+    const detected = detectGpu(this.config.gpuBackend, profile, this.config.gpuDeviceClass)
+    if (detected === undefined) throw new Error(`speech-multi needs a usable GPU for ${this.spec.displayName}; none was found`)
+    const capacity = this.config.gpuVramOverrideBytes === undefined
+      ? detected.vramBytes
+      : this.config.gpuVramOverrideBytes
+    const reservation = await reserveVram(this.config.dataRoot, {
+      providerId: this.spec.id,
+      bytes: this.spec.requiredBytes ?? 0,
+      capacityBytes: capacity,
+    })
+    const lease = await reserveGpu(this.config.dataRoot, this.spec.id,
+      () => this.createServer(paths, true, async () => {
+        await reservation.release()
+      }), this.config.idleTimeoutMs, this.config.keepAliveSeconds).catch(async (error: unknown) => {
+        await reservation.release()
+        throw error
+      })
+    try {
+      if (!lease.server.running) await lease.server.start(call)
+      await persistResidentServers(this.config.dataRoot)
+      touchGpu(this.config.dataRoot, this.config.idleTimeoutMs)
+      return await lease.server.transcribe(input.audio, call, xasrLanguage(input.language))
+    } finally {
+      lease.release()
+    }
+  }
+
+  private armIdle(): void {
+    if (this.pending > 0 || this.lifetime.signal.aborted || this.config.idleTimeoutMs <= 0) return
+    if (this.idle !== undefined) clearTimeout(this.idle)
+    this.idle = setTimeout(() => {
+      this.idle = undefined
+      this.tail = this.tail.then(async () => {
+        await this.stopCpuServer()
+      })
+      void this.tail.catch((error: unknown) => {
+        this.ctx.logger.warn(`speech-multi ${this.spec.id} idle cleanup failed`, error)
+      })
+    }, this.config.idleTimeoutMs)
+  }
+
+  private async stopCpuServer(): Promise<void> {
+    const server = this.cpuServer
+    if (server === undefined) return
+    await server.stop()
+  }
+
+  /** Settle queued work and stop the CPU server this provider owns. */
+  async unload(): Promise<void> {
+    if (this.spec.device === 'cpu') await this.stopCpuServer()
+  }
+
+  /** Settle queued work and stop the CPU server this provider owns. */
+  async dispose(): Promise<void> {
+    this.listeners.clear()
+    this.lifetime.abort(new Error('speech-multi provider disposed'))
+    if (this.idle !== undefined) {
+      clearTimeout(this.idle)
+      this.idle = undefined
+    }
+    await this.tail
+    if (this.spec.device === 'cpu') await this.stopCpuServer()
+  }
+}

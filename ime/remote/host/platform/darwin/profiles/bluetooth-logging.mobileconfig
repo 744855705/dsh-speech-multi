@@ -1,0 +1,61 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>PayloadContent</key>
+	<array>
+		<dict>
+			<key>PayloadDisplayName</key>
+			<string>Bluetooth Subsystem Private Logging</string>
+			<key>PayloadEnabled</key>
+			<true/>
+			<key>PayloadIdentifier</key>
+			<string>io.github.dsh-g9n9n-remote.bluetooth-logging.logging</string>
+			<key>PayloadType</key>
+			<string>com.apple.system.logging</string>
+			<key>PayloadUUID</key>
+			<string>603D0F2F-0ED4-4BEC-8F18-0D5DB180D30C</string>
+			<key>PayloadVersion</key>
+			<integer>1</integer>
+			<key>Subsystems</key>
+			<dict>
+				<key>com.apple.bluetooth</key>
+				<dict>
+					<key>DEFAULT-OPTIONS</key>
+					<dict>
+						<key>Enable-Private-Data</key>
+						<true/>
+						<key>Level</key>
+						<dict>
+							<key>Enable</key>
+							<string>Debug</string>
+						</dict>
+					</dict>
+				</dict>
+			</dict>
+		</dict>
+	</array>
+	<key>PayloadDescription</key>
+	<string>Lets the DeepSeek Harness G9N9N plugin recover the short Bluetooth key
+reports that macOS drops for some remote batches (HID 0x011B and DIS A0). It enables
+private data in the unified log for the com.apple.bluetooth subsystem only, and only
+while it is installed. Remove it at any time in System Settings - General - Device
+Management.</string>
+	<key>PayloadDisplayName</key>
+	<string>G9N9N Remote - Bluetooth Key Logging</string>
+	<key>PayloadIdentifier</key>
+	<string>io.github.dsh-g9n9n-remote.bluetooth-logging</string>
+	<key>PayloadOrganization</key>
+	<string>dsh-g9n9n-remote</string>
+	<key>PayloadRemovalDisallowed</key>
+	<false/>
+	<key>PayloadScope</key>
+	<string>System</string>
+	<key>PayloadType</key>
+	<string>Configuration</string>
+	<key>PayloadUUID</key>
+	<string>EB316C04-D8FF-499C-B060-0E0B193258F4</string>
+	<key>PayloadVersion</key>
+	<integer>1</integer>
+</dict>
+</plist>

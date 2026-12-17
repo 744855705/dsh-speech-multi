@@ -1,0 +1,226 @@
+/**
+ * Local socket server that the fcitx5 addon talks to.
+ *
+ * The addon only records keys and commits text; it sends trigger actions here and receives state,
+ * preview/commit and error events. All engine work stays in the IME helper and provider backends.
+ */
+import { createServer, type Server, type Socket } from 'node:net'
+import { chmod, mkdir, unlink } from 'node:fs/promises'
+import { join } from 'node:path'
+import { tmpdir } from 'node:os'
+import { acquireFileLock, LockHeldError, type FileLock } from '../../src/engine/file-lock.ts'
+import { decodeMessages, encodeMessage } from '../../src/engine/protocol.ts'
+import { listPrepareLocks } from '../../src/engine/prepare-lock.ts'
+import type { ImeSession, ImeSessionEvent } from './session.ts'
+import type { TriggerAction } from './triggers.ts'
+
+/** Default control socket path for this user. */
+export function imeServerSocketPath(environment: NodeJS.ProcessEnv = process.env): string {
+  const override = environment.DSH_SPEECH_IME_SOCKET?.trim()
+  if (override !== undefined && override.length > 0) return override
+  if (process.platform === 'win32') return '\\\\.\\pipe\\dsh-speech-ime-control'
+  const runtime = environment.XDG_RUNTIME_DIR?.trim()
+  const directory = runtime === undefined || runtime.length === 0
+    ? join(tmpdir(), `dsh-speech-ime-${typeof process.getuid === 'function' ? process.getuid() : 'user'}`)
+    : join(runtime, 'dsh-speech-ime')
+  return join(directory, 'control.sock')
+}
+
+/** Options for the IME control server. */
+export interface ImeServerOptions {
+  readonly session: ImeSession
+  readonly socketPath?: string | undefined
+  readonly onTrigger: (action: TriggerAction) => void
+  readonly environment?: NodeJS.ProcessEnv | undefined
+}
+
+/** One IME control server. */
+export class ImeServer {
+  readonly socketPath: string
+  private server: Server | undefined
+  private lock: FileLock | undefined
+  private readonly sockets = new Set<Socket>()
+
+  constructor(private readonly options: ImeServerOptions) {
+    this.socketPath = options.socketPath ?? imeServerSocketPath(options.environment)
+  }
+
+  /** Start listening and publish session events to connected addons. */
+  async listen(): Promise<void> {
+    if (process.platform === 'win32') {
+      const lockDirectory = this.options.environment?.TEMP ?? this.options.environment?.TMP ?? tmpdir()
+      try {
+        this.lock = await acquireFileLock(join(lockDirectory, 'dsh-speech-ime-control.lock'), {
+          purpose: 'dsh-speech-ime-control',
+          waitMs: 0,
+          stale: 'clear',
+        })
+      } catch (error) {
+        if (error instanceof LockHeldError) throw new Error('speech-multi IME control server is already running')
+        throw error
+      }
+      this.server = createServer((socket) => {
+        this.sockets.add(socket)
+        socket.setEncoding('utf8')
+        let buffer = ''
+        socket.on('data', (chunk: string) => {
+          buffer += chunk
+          let decoded: { messages: unknown[]; rest: string }
+          try {
+            decoded = decodeMessages<unknown>(buffer)
+          } catch {
+            socket.destroy()
+            return
+          }
+          buffer = decoded.rest
+          for (const message of decoded.messages) void this.handle(socket, message)
+        })
+        const cleanup = (): void => {
+          this.sockets.delete(socket)
+        }
+        socket.on('close', cleanup)
+        socket.on('error', cleanup)
+      })
+      await new Promise<void>((resolve, reject) => {
+        this.server?.once('error', reject)
+        this.server?.listen(this.socketPath, () => {
+          this.server?.off('error', reject)
+          resolve()
+        })
+      })
+      return
+    }
+    const directory = this.socketPath.slice(0, Math.max(0, this.socketPath.lastIndexOf('/')))
+    if (directory.length > 0) await mkdir(directory, { recursive: true, mode: 0o700 })
+    try {
+      this.lock = await acquireFileLock(`${this.socketPath}.lock`, {
+        purpose: 'dsh-speech-ime-control',
+        waitMs: 0,
+        stale: 'clear',
+      })
+    } catch (error) {
+      if (error instanceof LockHeldError) throw new Error(`speech-multi IME control server is already running at ${this.socketPath}`)
+      throw error
+    }
+    await unlink(this.socketPath).catch(() => undefined)
+    const server = createServer((socket) => {
+      this.sockets.add(socket)
+      socket.setEncoding('utf8')
+      let buffer = ''
+      socket.on('data', (chunk: string) => {
+        buffer += chunk
+        let decoded: { messages: unknown[]; rest: string }
+        try {
+          decoded = decodeMessages<unknown>(buffer)
+        } catch {
+          socket.destroy()
+          return
+        }
+        buffer = decoded.rest
+        for (const message of decoded.messages) void this.handle(socket, message)
+      })
+      const cleanup = (): void => {
+        this.sockets.delete(socket)
+      }
+      socket.on('close', cleanup)
+      socket.on('error', cleanup)
+    })
+    this.server = server
+    await new Promise<void>((resolve, reject) => {
+      server.once('error', reject)
+      server.listen(this.socketPath, () => {
+        server.off('error', reject)
+        resolve()
+      })
+    })
+    await chmod(this.socketPath, 0o600).catch(() => undefined)
+  }
+
+  private send(socket: Socket, message: unknown): void {
+    if (!socket.destroyed) socket.write(encodeMessage(message))
+  }
+
+  /** Send one session event to every connected addon. */
+  broadcast(event: ImeSessionEvent): void {
+    for (const socket of this.sockets) this.send(socket, event)
+  }
+
+  private async handle(socket: Socket, raw: unknown): Promise<void> {
+    if (typeof raw !== 'object' || raw === null) return
+    const message = raw as Record<string, unknown>
+    if (message.type === 'hello') {
+      const settings = this.options.session.currentSettings
+      this.send(socket, {
+        type: 'hello',
+        protocol: 1,
+        providerId: this.options.session.provider.id,
+        settings: {
+          hotkey: settings.hotkey,
+          triggerMode: settings.triggerMode,
+          autoCommit: settings.autoCommit,
+          language: settings.language,
+        },
+        providers: this.options.session.providerOptions,
+        state: this.options.session.currentState,
+        unavailable: this.options.session.unavailableError,
+      })
+      return
+    }
+    if (message.type === 'trigger' && typeof message.action === 'string') {
+      const action = message.action
+      if (action === 'press' || action === 'release' || action === 'cancel' || action === 'confirm') {
+        this.options.onTrigger(action)
+      }
+      return
+    }
+    if (message.type === 'prepare') {
+      const providerId = typeof message.providerId === 'string' ? message.providerId : undefined
+      void this.options.session.prepare(providerId).catch((error: unknown) => {
+        this.send(socket, { type: 'error', message: error instanceof Error ? error.message : String(error) })
+      })
+      return
+    }
+    if (message.type === 'reload') {
+      try {
+        await this.options.session.reloadSettings()
+      } catch (error) {
+        this.send(socket, { type: 'error', message: error instanceof Error ? error.message : String(error) })
+      }
+      return
+    }
+    if (message.type === 'locks') {
+      try {
+        const locks = (await listPrepareLocks(this.options.session.root)).map((lock) => ({
+          name: lock.name,
+          path: lock.path,
+          owner: lock.owner === undefined ? undefined : {
+            pid: lock.owner.pid,
+            host: lock.owner.host,
+            startedAt: lock.owner.startedAt,
+            purpose: lock.owner.purpose,
+          },
+          stale: lock.stale,
+          purpose: lock.purpose,
+        }))
+        this.send(socket, { type: 'locks', locks })
+      } catch (error) {
+        this.send(socket, { type: 'error', message: error instanceof Error ? error.message : String(error) })
+      }
+    }
+  }
+
+  /** Close the listening socket and release the single-instance lock. */
+  async close(): Promise<void> {
+    for (const socket of this.sockets) socket.destroy()
+    this.sockets.clear()
+    if (this.server !== undefined) {
+      await new Promise<void>((resolve) => {
+        this.server?.close(() => resolve())
+      })
+      this.server = undefined
+    }
+    if (process.platform !== 'win32') await unlink(this.socketPath).catch(() => undefined)
+    await this.lock?.release()
+    this.lock = undefined
+  }
+}

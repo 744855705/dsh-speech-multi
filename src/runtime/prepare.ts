@@ -7,6 +7,7 @@ import type { FamilyId, ModelDescriptor } from '../catalog.ts'
 import { assetFor, assetUrl, type AssetManifest, type AssetRecord } from './assets.ts'
 import { downloadArchive, verifyFile, type DownloadProgress } from './download.ts'
 import { extractTarZst } from './tar.ts'
+import { acquirePrepareLock } from '../engine/prepare-lock.ts'
 
 /** Archive holding both voice-activity detectors, shared by every model. */
 export const VAD_ARCHIVE = 'vad.tar.zst'
@@ -76,6 +77,8 @@ export interface PrepareInput {
   /** Parallel range requests for a large archive. */
   readonly segments?: number | undefined
   readonly onProgress?: ((progress: DownloadProgress) => void) | undefined
+  /** Human-readable notice while waiting for another preparer. */
+  readonly onNotice?: ((message: string) => void) | undefined
 }
 
 
@@ -153,24 +156,39 @@ export async function fetchArchive(input: Omit<PrepareInput, 'model'>, archive: 
 export async function ensureModel(input: PrepareInput): Promise<string> {
   const root = modelRoot(input.dataRoot, input.model)
   if (await isInstalled(root, input.model.family)) return root
-  const record = assetFor(input.manifest, input.model.archive)
-  const cached = archiveCache(input.dataRoot, input.model)
-  await mkdir(join(input.dataRoot, '.cache'), { recursive: true })
-  if (!(await isInstalled(cached, input.model.family))) {
-    await fetchArchive(input, input.model.archive, record)
-  }
-  input.signal.throwIfAborted()
-  await rm(root, { recursive: true, force: true })
+  const lock = await acquirePrepareLock(input.dataRoot, `model-${input.model.archive}`, {
+    purpose: `download model ${input.model.archive}`,
+    fields: { archive: input.model.archive, provider: input.model.id },
+    signal: input.signal,
+    ...input.onNotice === undefined ? {} : {
+      onWaiting: (owner) => {
+        input.onNotice?.(`speech-multi is waiting for ${owner?.purpose ?? 'another model preparation'} (pid ${owner?.pid ?? 'unknown'})`)
+      },
+    },
+  })
   try {
-    await extractTarZst(cached, input.dataRoot)
-  } catch (error) {
+    if (await isInstalled(root, input.model.family)) return root
+    const record = assetFor(input.manifest, input.model.archive)
+    const cached = archiveCache(input.dataRoot, input.model)
+    await mkdir(join(input.dataRoot, '.cache'), { recursive: true })
+    if (!(await isInstalled(cached, input.model.family))) {
+      await fetchArchive(input, input.model.archive, record)
+    }
+    input.signal.throwIfAborted()
     await rm(root, { recursive: true, force: true })
-    throw error
+    try {
+      await extractTarZst(cached, input.dataRoot)
+    } catch (error) {
+      await rm(root, { recursive: true, force: true })
+      throw error
+    }
+    if (!(await isInstalled(root, input.model.family))) {
+      throw new Error(`speech-multi archive ${input.model.archive} did not contain ${input.model.root}`)
+    }
+    return root
+  } finally {
+    await lock.release()
   }
-  if (!(await isInstalled(root, input.model.family))) {
-    throw new Error(`speech-multi archive ${input.model.archive} did not contain ${input.model.root}`)
-  }
-  return root
 }
 
 
@@ -182,6 +200,7 @@ export async function ensureModel(input: PrepareInput): Promise<string> {
 export async function ensureShared(input: Omit<PrepareInput, 'model'>): Promise<SharedPaths> {
   const vad = join(input.dataRoot, 'vad')
   await mkdir(join(input.dataRoot, '.cache'), { recursive: true })
+  if (await isSharedInstalled(input.dataRoot)) return { vad }
   const fetch = async (archive: string, marker: string): Promise<boolean> => {
     try {
       await access(join(input.dataRoot, marker))
@@ -195,6 +214,20 @@ export async function ensureShared(input: Omit<PrepareInput, 'model'>): Promise<
     await extractTarZst(cached, input.dataRoot)
     return true
   }
-  const vadReady = await fetch(VAD_ARCHIVE, VAD_MARKER)
-  return { vad: vadReady ? vad : undefined }
+  const lock = await acquirePrepareLock(input.dataRoot, `shared-${VAD_ARCHIVE}`, {
+    purpose: `download shared assets ${VAD_ARCHIVE}`,
+    fields: { archive: VAD_ARCHIVE },
+    signal: input.signal,
+    ...input.onNotice === undefined ? {} : {
+      onWaiting: (owner) => {
+        input.onNotice?.(`speech-multi is waiting for ${owner?.purpose ?? 'another shared-asset preparation'} (pid ${owner?.pid ?? 'unknown'})`)
+      },
+    },
+  })
+  try {
+    const vadReady = await fetch(VAD_ARCHIVE, VAD_MARKER)
+    return { vad: vadReady ? vad : undefined }
+  } finally {
+    await lock.release()
+  }
 }

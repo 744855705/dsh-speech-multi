@@ -7,6 +7,8 @@ export interface MimoModelSpec {
     readonly quant: 'q8_0' | 'q6_k';
     readonly mainFile: string;
     readonly tokenizerFile: string;
+    /** Release archive holding the two GGUF files. */
+    readonly archive: string;
     /**
      * GPU bytes the model needs at CrispASR's 30-second slice.
      *

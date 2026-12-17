@@ -3,8 +3,9 @@
  *
  * The provider asks the shared GPU residency registry for the model server, so the 7.5B weights are
  * loaded once and stay resident until another GPU model, a CPU model, or the idle timeout releases
- * them. Preparation checks the local model files and, unless an explicit mimoBinary is configured,
- * builds the pinned CrispASR source with this machine's GPU toolchain.
+ * them. Preparation makes the variant's model files available from the release when needed and,
+ * unless an explicit mimoBinary is configured, builds the pinned CrispASR source with this
+ * machine's GPU toolchain.
  */
 import { existsSync } from 'node:fs'
 import type { Context } from '@deepseek-ai/cordis'
@@ -19,13 +20,16 @@ import type {
 import type { Config } from '../config.ts'
 import { withDeadline } from '../deadline.ts'
 import { checkTranscript, sanitize, trimShortTrailingMarks } from '../health.ts'
+import type { AssetManifest } from '../runtime/assets.ts'
 import { decodeWave } from '../runtime/wav.ts'
 import { detectGpu } from '../gpu/backend.ts'
 import { hostProfile } from '../gpu/host.ts'
 import { persistResidentServers, releaseAll, reserveGpu, touchGpu } from '../gpu/registry.ts'
 import { ensureCrispBinary, supportsCrispSourceBuild } from './build.ts'
+import { ensureMimoModels } from './files.ts'
 import { CrispServer, runtimeEnvironment } from './server.ts'
 import { MIMO_LANGUAGES, mimoLanguage, mimoPaths, type MimoModelSpec } from './spec.ts'
+import { InsufficientVramError, reserveVram } from '../engine/gpu-ledger.ts'
 
 /** Info the settings page renders for one MiMo variant. */
 export function mimoProviderInfo(spec: MimoModelSpec): SpeechProviderInfo {
@@ -46,12 +50,16 @@ export class MimoProvider implements SpeechPreparation {
   private readonly listeners = new Set<() => void>()
   /** The active preparation (source download/compile) when one is running. */
   private running: { readonly abort: AbortController; readonly task: Promise<void> } | undefined
+  /** Usable device memory learned while preparing or probing. */
+  private capacityBytes: number | undefined
 
   constructor(
     private readonly ctx: Context,
     private readonly config: Config,
     readonly spec: MimoModelSpec,
     private readonly maxRecordingSeconds: number,
+    /** Shipped asset manifest; absent only in direct unit tests. */
+    private readonly manifest?: AssetManifest | undefined,
   ) {}
 
   /** @returns the current Host-owned preparation state. */
@@ -103,7 +111,8 @@ export class MimoProvider implements SpeechPreparation {
       return
     }
     const missingModels = this.missingModels()
-    if (this.config.mimoBinary !== undefined) {
+    const runtimeMissing = !existsSync(mimoPaths(this.config, this.spec).binary)
+    if (this.config.mimoBinary !== undefined && runtimeMissing) {
       // An explicit runtime path is the user's responsibility; a missing model would make the
       // build pointless, so neither case starts a compiler.
       this.publish({
@@ -112,7 +121,7 @@ export class MimoProvider implements SpeechPreparation {
       })
       return
     }
-    if (missingModels.length > 0) {
+    if (missingModels.length > 0 && this.manifest === undefined) {
       this.publish({
         phase: 'failed',
         message: `speech-multi ${this.spec.id} is missing local files: ${missingModels.join(', ')}`,
@@ -133,13 +142,9 @@ export class MimoProvider implements SpeechPreparation {
     this.running = { abort, task }
   }
 
-  /** Download the pinned source, compile, and stage the runtime; publish completion. */
+  /** Download the model and pinned source; compile and stage the runtime; publish completion. */
   private async install(signal: AbortSignal): Promise<void> {
     signal.throwIfAborted()
-    const missingModels = this.missingModels()
-    if (missingModels.length > 0) {
-      throw new Error(`speech-multi ${this.spec.id} is missing local files: ${missingModels.join(', ')}`)
-    }
     const profile = hostProfile(this.config)
     const detected = detectGpu(this.config.gpuBackend, profile, this.config.gpuDeviceClass)
     if (detected === undefined) {
@@ -148,6 +153,7 @@ export class MimoProvider implements SpeechPreparation {
     const device = this.config.gpuVramOverrideBytes === undefined
       ? detected
       : { ...detected, vramBytes: this.config.gpuVramOverrideBytes }
+    this.capacityBytes = device.vramBytes
     if (this.spec.requiredBytes > device.vramBytes) {
       throw new Error(`speech-multi needs ${(this.spec.requiredBytes / 1e9).toFixed(1)} GB of GPU memory for ${this.spec.displayName}, but ${device.name} offers ${(device.vramBytes / 1e9).toFixed(1)} GB`)
     }
@@ -170,6 +176,29 @@ export class MimoProvider implements SpeechPreparation {
           this.publish({
             phase: 'downloading',
             resource: archive.name,
+            completedBytes: progress.completedBytes,
+            ...progress.totalBytes === undefined ? {} : { totalBytes: progress.totalBytes },
+          })
+        },
+        manifest: this.manifest,
+        onNotice: (message) => this.ctx.logger.warn(message),
+      })
+    }
+    if (this.missingModels().length > 0) {
+      if (this.manifest === undefined) {
+        throw new Error(`speech-multi ${this.spec.id} is missing local files: ${this.missingModels().join(', ')}`)
+      }
+      await ensureMimoModels({
+        config: this.config,
+        spec: this.spec,
+        manifest: this.manifest,
+        signal,
+        onNotice: (message) => this.ctx.logger.warn(message),
+        onProgress: (progress) => {
+          if (signal.aborted) return
+          this.publish({
+            phase: 'downloading',
+            resource: this.spec.archive,
             completedBytes: progress.completedBytes,
             ...progress.totalBytes === undefined ? {} : { totalBytes: progress.totalBytes },
           })
@@ -213,7 +242,7 @@ export class MimoProvider implements SpeechPreparation {
    * @param signal - caller cancellation.
    * @returns the transcript and measured durations.
    */
-  async transcribe(input: SpeechInput, signal: AbortSignal): Promise<Transcript> {
+  async transcribe(input: SpeechInput, signal: AbortSignal, _options?: { readonly hotwords?: readonly string[] | undefined }): Promise<Transcript> {
     const missing = this.missing()
     if (missing.length > 0) {
       this.inspect()
@@ -243,13 +272,25 @@ export class MimoProvider implements SpeechPreparation {
     const started = Date.now()
     const call = withDeadline(signal, this.config.inferenceTimeoutMs)
     try {
+      const capacity = await this.resolveCapacity()
+      const reservation = await reserveVram(this.config.dataRoot, {
+        providerId: this.spec.id,
+        bytes: this.spec.requiredBytes,
+        capacityBytes: capacity,
+      })
       const lease = await reserveGpu(this.config.dataRoot, this.spec.id, () => new CrispServer({
         binary: paths.binary,
         paths,
         threads: this.config.threads,
         environment: runtimeEnvironment(paths.binary),
+        onStopped: async () => {
+          await reservation.release()
+        },
         onLog: (line) => this.ctx.logger.debug?.(`speech-multi ${this.spec.id}: ${line}`),
-      }), this.config.idleTimeoutMs, this.config.keepAliveSeconds)
+      }), this.config.idleTimeoutMs, this.config.keepAliveSeconds).catch(async (error: unknown) => {
+        await reservation.release()
+        throw error
+      })
       try {
         if (!lease.server.running) await lease.server.start(call)
         await persistResidentServers(this.config.dataRoot)
@@ -266,12 +307,25 @@ export class MimoProvider implements SpeechPreparation {
         lease.release()
       }
     } catch (error) {
-      if (!signal.aborted) {
+      if (!signal.aborted && !(error instanceof InsufficientVramError)) {
         // A failed server may be left holding the card; stop it so the next attempt starts clean.
         await releaseAll(this.config.dataRoot).catch(() => undefined)
       }
       throw error
     }
+  }
+
+  /** Resolve usable device memory, caching the detection performed while preparing. */
+  private async resolveCapacity(): Promise<number> {
+    if (this.capacityBytes !== undefined) return this.capacityBytes
+    const profile = hostProfile(this.config)
+    const detected = detectGpu(this.config.gpuBackend, profile, this.config.gpuDeviceClass)
+    if (detected === undefined) throw new Error(`speech-multi needs a usable GPU for ${this.spec.displayName}; none was found`)
+    const device = this.config.gpuVramOverrideBytes === undefined
+      ? detected
+      : { ...detected, vramBytes: this.config.gpuVramOverrideBytes }
+    this.capacityBytes = device.vramBytes
+    return device.vramBytes
   }
 
   /** Settle queued work; the resident server is stopped by the shared GPU registry. */

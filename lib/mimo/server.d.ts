@@ -3,14 +3,22 @@ import type { MimoPaths } from './spec.ts';
 export interface CrispServerOptions {
     /** Path to the CrispASR executable, ideally the GPU build. */
     readonly binary: string;
-    /** Main model and audio-tokenizer GGUF paths. */
-    readonly paths: MimoPaths;
+    /** Main model and audio-tokenizer GGUF paths, used by the MiMo argument list. */
+    readonly paths?: MimoPaths | undefined;
     /** CPU threads used for the audio tokenizer and prompt work. */
     readonly threads: number;
     /** Library path the runtime needs; supplied by the caller, which knows the platform. */
     readonly environment?: Record<string, string> | undefined;
     /** Receives diagnostic lines; the caller decides where they go. */
     readonly onLog?: ((line: string) => void) | undefined;
+    /** Complete argument list after the executable; overrides the MiMo-specific default. */
+    readonly arguments?: ((port: number) => string[]) | undefined;
+    /** Chunk length sent with each request; defaults to MiMo's 30-second slices. */
+    readonly chunkSeconds?: number | undefined;
+    /** Chunk overlap sent with each request; defaults to zero. */
+    readonly chunkOverlap?: number | undefined;
+    /** Called after the process is gone; GPU providers release their memory reservation here. */
+    readonly onStopped?: (() => void | Promise<void>) | undefined;
 }
 /**
  * Build the arguments for one resident MiMo server.
@@ -48,6 +56,12 @@ export declare class CrispServer {
     private starting;
     private tail;
     constructor(options: CrispServerOptions);
+    /**
+     * Build the arguments for one server start, preferring an explicit provider-specific list.
+     * @param port - loopback port to listen on.
+     * @returns arguments after the executable name.
+     */
+    private argumentList;
     /** @returns the port it listens on, when running. */
     get port(): number | undefined;
     /** @returns the process id, when running. */

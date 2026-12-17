@@ -5,3 +5,5 @@ node_modules/
 .dsh/
 .dsh-code-index/
 mimo-v2.5-asr-gguf/
+ime/dist/
+/build/

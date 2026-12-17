@@ -1,108 +1,73 @@
 /**
- * Registers one local provider per enabled model.
+ * Registers one DSH provider per visible engine provider.
  *
- * Activation resolves the device tier, reads the lock file, and inspects each model's cache.
- * It never downloads and never loads a model: a model that is not on disk stays `unprepared`
- * until the user prepares exactly that provider.
+ * Activation resolves the shared visible catalog, mirrors the machine-level settings into
+ * `<dataRoot>/config.json`, and registers thin client adapters. No model is downloaded and no
+ * worker or GPU server is started here; preparation and transcription are routed by the provider
+ * backends, so the plugin and the system IME share the same backend for a provider.
  */
-import { totalmem } from 'node:os'
-import { existsSync } from 'node:fs'
-import { join } from 'node:path'
+import { randomBytes } from 'node:crypto'
 import type { Context } from '@deepseek-ai/cordis'
 import type {} from '@deepseek-ai/dsh-experimental-speech-to-text'
 import type {} from '@deepseek-ai/dsh-subprocess'
-import { findModel, type ModelDescriptor } from './catalog.ts'
-import { Config, enabledModelIds, validateConfig } from './config.ts'
-import { availableModels, classifyDevice, tierPolicy, type DeviceTier } from './device.ts'
+import type { ModelId } from './catalog.ts'
+import { Config, validateConfig } from './config.ts'
+import { resolveVisibleProviders } from './engine/catalog.ts'
+import { writeSharedConfigSync } from './engine/shared-config.ts'
+import { withSuppliedRuntime } from './gpu/host.ts'
 import { installLock, readLock } from './lock.ts'
-import { ModelProvider, providerInfo, type SharedRuntime } from './provider.ts'
-import { detectGpu } from './gpu/backend.ts'
-import { GpuProvider, gpuProviderInfo } from './gpu/provider.ts'
-import { GPU_MODELS, runnableGpuModels } from './gpu/spec.ts'
-import { MimoProvider, mimoProviderInfo } from './mimo/provider.ts'
-import { MIMO_MODELS, mimoBinaryPath, mimoModelRoot, runnableMimoModels } from './mimo/spec.ts'
-import { supportsCrispSourceBuild } from './mimo/build.ts'
-import { shutdownGpu } from './gpu/registry.ts'
-import { onRuntimeAvailable } from './gpu/build.ts'
-import { cleanupOrphans } from './gpu/ledger.ts'
-import { hostProfile, withSuppliedRuntime } from './gpu/host.ts'
-import { loadManifest, type AssetManifest } from './runtime/assets.ts'
+import { EngineSpeechProvider } from './plugin/engine-provider.ts'
+import { SelectionSync } from './plugin/selection-sync.ts'
 
 export { Config } from './config.ts'
 export const name = 'dsh-speech-multi'
 export const inject = ['speechToText', 'subprocess']
 
 /**
- * Resolve the tier, honouring an explicit choice over the machine's memory.
- * @param config - validated configuration.
- * @returns the tier this installation runs.
- */
-function resolveTier(config: Config): DeviceTier {
-  return config.deviceTier === 'auto' ? classifyDevice(totalmem()) : config.deviceTier
-}
-
-/**
- * Register the enabled models as separate providers and install the selection lock.
+ * Register the visible providers as separate DSH providers and install the selection lock.
  * @param ctx - host registry, subprocess owner and logger.
- * @param config - validated configuration.
+ * @param given - validated configuration.
  */
 export function apply(ctx: Context, given: Config): void {
-  // The App may hand over a bionic runtime through the environment; folding it in here means the
-  // probe, the build and the runtime lookup all see the same directory.
   const config = withSuppliedRuntime(given)
   validateConfig(config)
-  const manifest = loadManifest()
-  const tier = resolveTier(config)
-  const policy = tierPolicy(tier)
-  const enabled = enabledModelIds(config.enabledModels)
-  const runnable = availableModels(enabled, tier)
-  const skipped = enabled.filter((id) => !runnable.includes(id))
-  if (skipped.length > 0) {
-    ctx.logger.warn(`speech-multi skipped ${skipped.join(', ')} on the ${tier} device tier`)
+  try {
+    // The plugin is the single writer of the shared machine configuration. Engine backends and
+    // the IME read this file, so writing it before any provider can be asked to prepare is what
+    // makes a plugin-side setting change visible to every client.
+    writeSharedConfigSync(config)
+  } catch (error) {
+    ctx.logger.warn(`speech-multi could not write the shared configuration: ${String(error)}`)
   }
-  const maxRecordingSeconds = config.maxRecordingSeconds ?? policy.maxRecordingSeconds
-  const shared: SharedRuntime = { manifest, deviceTier: tier, maxRecordingSeconds }
-  const providers = runnable.flatMap((id) => {
-    const model: ModelDescriptor | undefined = findModel(id)
-    return model === undefined ? [] : [new ModelProvider(ctx, config, model, shared)]
-  })
-  const gpu = enabledGpuProviders(ctx, config, manifest)
-  const mimo = enabledMimoProviders(ctx, config, shared)
-  const lock = readLock(config.lockFile, ctx.logger, runnable)
+  const visible = resolveVisibleProviders(config, { logger: ctx.logger, platform: process.platform })
+  const pluginClientId = `plugin:${process.pid}:${randomBytes(6).toString('hex')}`
+  const providers = new Map<string, EngineSpeechProvider>()
+  const refreshAll = (): void => {
+    for (const provider of providers.values()) void provider.refreshLocal()
+  }
+  for (const resolved of visible.all) {
+    const provider = new EngineSpeechProvider(ctx, config, resolved.descriptor, resolved, {
+      role: 'plugin',
+      clientId: `${pluginClientId}:${resolved.descriptor.id}`,
+      onReady: refreshAll,
+    })
+    providers.set(resolved.descriptor.id, provider)
+  }
+  const runnableOnnx = visible.all
+    .filter((resolved) => resolved.descriptor.kind === 'onnx')
+    .map((resolved) => resolved.descriptor.id as ModelId)
+  const lock = readLock(config.lockFile, ctx.logger, runnableOnnx)
   ctx.effect(() => {
-    const gpuRegistrations = gpu.map((provider) => ctx.speechToText.register({
-      info: gpuProviderInfo(provider.spec, provider.device.capabilities),
-      preparation: provider,
-      transcribe: async (input, signal) => await provider.transcribe(input, signal),
-    }))
-    for (const provider of gpu) provider.inspect()
-    const mimoRegistrations = mimo.map((provider) => ctx.speechToText.register({
-      info: mimoProviderInfo(provider.spec),
-      preparation: provider,
-      transcribe: async (input, signal) => await provider.transcribe(input, signal),
-    }))
-    for (const provider of mimo) provider.inspect()
-    if (mimo.length > 0) {
-      ctx.logger.info(`speech-multi mimo: registered ${mimo.map((provider) => provider.spec.id).join(', ')}`)
-    }
-    // A killed DSH leaves its server holding the card; take that memory back before starting more.
-    // Detached because activation is synchronous: the cleanup only signals processes it verified.
-    void cleanupOrphans(config.dataRoot).then((orphans) => {
-      if (orphans.length > 0) ctx.logger.warn(`speech-multi stopped ${orphans.length} leftover runtime process(es)`)
-    }, (error: unknown) => {
-      ctx.logger.warn(`speech-multi could not clean up a previous runtime: ${String(error)}`)
+    const registrations = visible.all.map((resolved) => {
+      const provider = providers.get(resolved.descriptor.id)
+      if (provider === undefined) throw new Error(`speech-multi lost provider ${resolved.descriptor.id}`)
+      return ctx.speechToText.register({
+        info: provider.info,
+        preparation: provider,
+        transcribe: async (input, signal) => await provider.transcribe(input, signal),
+      })
     })
-    // One provider builds the shared runtime; the rest must notice it is there.
-    const stopWatching = onRuntimeAvailable(() => {
-      for (const provider of gpu) provider.refresh()
-      for (const provider of mimo) provider.refresh()
-    })
-    const unregisters = providers.map((provider) => ctx.speechToText.register({
-      info: providerInfo(provider.model),
-      preparation: provider,
-      transcribe: async (input, signal) => await provider.transcribe(input, signal),
-    }))
-    for (const provider of providers) provider.inspect()
+    for (const provider of providers.values()) void provider.refreshLocal()
     if (lock !== undefined) {
       ctx.logger.info(`speech-multi lock active (${lock.mode}): ${lock.modelId} via ${config.lockFile}`)
     }
@@ -110,109 +75,14 @@ export function apply(ctx: Context, given: Config): void {
       speechToText: ctx.speechToText as never,
       logger: ctx.logger,
     }, lock)
+    const selection = new SelectionSync(ctx, config, visible, providers, pluginClientId)
+    selection.start()
     return async () => {
-      stopWatching()
       releaseLock()
-      const removals = [...gpuRegistrations, ...unregisters, ...mimoRegistrations].map((unregister) => unregister())
-      await Promise.all(providers.map(async (provider) => await provider.dispose()))
-      await Promise.all(mimo.map(async (provider) => await provider.dispose()))
-      // Unloading the plugin must take the resident GPU model with it, or the device stays reserved
-      // until the process exits.
-      await shutdownGpu(config.dataRoot)
+      await selection.dispose()
+      const removals = registrations.map((unregister) => unregister())
+      await Promise.all([...providers.values()].map(async (provider) => await provider.dispose()))
       await Promise.all(removals)
     }
   })
-}
-
-/**
- * Register the GPU providers this machine can run.
- *
- * A provider only appears when a backend is installed and the device has room for the model, so a
- * machine without a usable GPU simply never sees them. Registration is skipped entirely when the
- * feature is turned off, which also keeps the compilation step from ever running.
- * @param ctx - host registry and logger.
- * @param config - validated configuration.
- * @param manifest - published assets.
- * @returns one provider per runnable model, largest first.
- */
-function enabledGpuProviders(ctx: Context, config: Config, manifest: AssetManifest): GpuProvider[] {
-  if (!config.gpuEnabled) return []
-  const profile = hostProfile(config)
-  if (profile.runtimeSource === 'build' && profile.runtimePreference === 'build-first') {
-    // The runtime has to be compiled before anything can enumerate the GPU, so the device cannot be
-    // known yet. Registering every model and resolving the device during preparation is what puts
-    // the settings page in front of the user instead of leaving them with CPU decoders alone.
-    const backend = config.gpuBackend ?? 'opencl'
-    const pending = { backend, name: 'pending', vramBytes: 0 } as const
-    ctx.logger.info(`speech-multi gpu: ${profile.id} host, ${backend} runtime will be built; models offered for preparation`)
-    return [...GPU_MODELS].map((spec) => new GpuProvider(ctx, config, spec, pending, manifest))
-  }
-  const detected = detectGpu(config.gpuBackend, profile, config.gpuDeviceClass)
-  if (detected === undefined) {
-    // Silence here reads as "this plugin has no GPU support", which is not the same as "this machine
-    // has no usable GPU" — the difference decides whether the user goes looking for a driver.
-    ctx.logger.info('speech-multi gpu: no usable discrete GPU found, registering only the CPU decoders')
-    return []
-  }
-  const device = config.gpuVramOverrideBytes === undefined
-    ? detected
-    : { ...detected, vramBytes: config.gpuVramOverrideBytes }
-  const runnable = runnableGpuModels(device.vramBytes, device.capabilities)
-  if (runnable.length === 0) {
-    ctx.logger.warn(`speech-multi found ${device.name} with ${(device.vramBytes / 1e9).toFixed(1)} GB, too small for any GPU model`)
-    return []
-  }
-  const withheld = runnableGpuModels(device.vramBytes).length - runnable.length
-  const note = withheld > 0 ? `, ${withheld} withheld by capability` : ''
-  ctx.logger.info(`speech-multi gpu: ${device.name} via ${device.backend} on ${profile.id}, ${(device.vramBytes / 1e9).toFixed(1)} GB, ${runnable.length} model(s) offered${note}`)
-  return runnable.map((spec) => new GpuProvider(ctx, config, spec, device, manifest))
-}
-
-/**
- * Register the MiMo providers this machine can hold.
- *
- * A configured runtime is used as-is, but still has to fit in GPU memory. Without one, a provider
- * appears only when the detected backend can compile CrispASR from source, at least one runnable
- * model pair is present, and the device has room for that quantisation. Preparation then compiles
- * the pinned CrispASR source on this machine. Missing model files still show as unprepared.
- * @param ctx - host registry and logger.
- * @param config - validated configuration.
- * @param shared - tier recording limit shared with the other local providers.
- * @returns one provider per runnable MiMo variant.
- */
-function enabledMimoProviders(ctx: Context, config: Config, shared: SharedRuntime): MimoProvider[] {
-  if (!config.mimoEnabled) return []
-  const profile = hostProfile(config)
-  const detected = detectGpu(config.gpuBackend, profile, config.gpuDeviceClass)
-  if (detected === undefined) {
-    ctx.logger.info('speech-multi mimo: no usable GPU found, hiding MiMo providers')
-    return []
-  }
-  const device = config.gpuVramOverrideBytes === undefined
-    ? detected
-    : { ...detected, vramBytes: config.gpuVramOverrideBytes }
-  const runnable = runnableMimoModels(device.vramBytes, device.capabilities)
-  if (runnable.length === 0) {
-    ctx.logger.warn(`speech-multi found ${device.name} with ${(device.vramBytes / 1e9).toFixed(1)} GB, too small for any MiMo model`)
-    return []
-  }
-  const binary = mimoBinaryPath(config)
-  if (!existsSync(binary)) {
-    if (config.mimoBinary !== undefined) {
-      ctx.logger.warn(`speech-multi mimo: CrispASR binary not found: ${binary}`)
-      return []
-    }
-    const root = mimoModelRoot(config)
-    const hasModels = runnable.some((spec) => existsSync(join(root, spec.mainFile)) && existsSync(join(root, spec.tokenizerFile)))
-    if (!hasModels) return []
-    if (!supportsCrispSourceBuild(detected.backend)) {
-      ctx.logger.info(`speech-multi mimo: no source build for the ${detected.backend} backend, hiding MiMo providers`)
-      return []
-    }
-    ctx.logger.info('speech-multi mimo: CrispASR runtime is absent; it will be built from source on preparation')
-  }
-  const withheld = MIMO_MODELS.length - runnable.length
-  const note = withheld > 0 ? `, ${withheld} hidden by memory/capability` : ''
-  ctx.logger.info(`speech-multi mimo: ${runnable.map((spec) => spec.id).join(', ')} offered on ${device.name} (${(device.vramBytes / 1e9).toFixed(1)} GB)${note}`)
-  return runnable.map((spec) => new MimoProvider(ctx, config, spec, shared.maxRecordingSeconds))
 }

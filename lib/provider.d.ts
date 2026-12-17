@@ -18,6 +18,8 @@ export declare class ModelProvider implements SpeechPreparation {
     readonly model: ModelDescriptor;
     private readonly shared;
     private worker;
+    /** Hotword list the live worker was built with. */
+    private hotwordsKey;
     private tail;
     private pending;
     private readonly lifetime;
@@ -62,7 +64,9 @@ export declare class ModelProvider implements SpeechPreparation {
      * @param signal - caller cancellation.
      * @returns the transcript, or a rejection when the result fails inspection.
      */
-    transcribe(input: SpeechInput, signal: AbortSignal): Promise<Transcript>;
+    transcribe(input: SpeechInput, signal: AbortSignal, options?: {
+        readonly hotwords?: readonly string[] | undefined;
+    }): Promise<Transcript>;
     private enqueue;
     /**
      * Make sure the shared archives are on disk, degrading instead of failing the recording.
@@ -85,6 +89,8 @@ export declare class ModelProvider implements SpeechPreparation {
     /** Read a bounded JSON reply and surface worker-side rejections as caller errors. */
     private readReply;
     private stop;
+    /** Stop the worker and settle every accepted job. */
+    unload(): Promise<void>;
     /** Stop the worker and settle every accepted job. */
     dispose(): Promise<void>;
 }

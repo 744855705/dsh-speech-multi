@@ -36,6 +36,8 @@ export interface PrepareInput {
     /** Parallel range requests for a large archive. */
     readonly segments?: number | undefined;
     readonly onProgress?: ((progress: DownloadProgress) => void) | undefined;
+    /** Human-readable notice while waiting for another preparer. */
+    readonly onNotice?: ((message: string) => void) | undefined;
 }
 /**
  * Concatenate the slices of one archive and verify the result.

@@ -1,0 +1,18 @@
+{
+  "extends": "../tsconfig.json",
+  "compilerOptions": {
+    "rootDir": "..",
+    "outDir": "dist/imelib",
+    "declaration": false,
+    "sourceMap": true
+  },
+  "include": [
+    "helper/**/*.ts",
+    "remote/**/*.ts"
+  ],
+  "exclude": [
+    "dist",
+    "linux",
+    "windows"
+  ]
+}

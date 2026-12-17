@@ -14,6 +14,7 @@ import type { DownloadProgress } from '../runtime/download.ts'
 import { fetchArchive } from '../runtime/prepare.ts'
 import { extractTarZst } from '../runtime/tar.ts'
 import type { GpuModelSpec } from './spec.ts'
+import { acquirePrepareLock } from '../engine/prepare-lock.ts'
 
 /** The two files one GPU model needs. */
 export interface GpuFilePaths {
@@ -45,6 +46,8 @@ export interface GpuFilesInput {
   readonly signal: AbortSignal
   /** Reports bytes as the archive arrives, so the settings page can show real progress. */
   readonly onProgress?: ((progress: DownloadProgress) => void) | undefined
+  /** Notice while another process is preparing the same archive. */
+  readonly onNotice?: ((message: string) => void) | undefined
 }
 
 /** Where one GPU model is installed. */
@@ -88,29 +91,44 @@ export async function resolveGpuFiles(input: GpuFilesInput): Promise<GpuFilePath
   const installed = { model: join(root, input.spec.modelFile), mmproj: join(root, input.spec.mmprojFile) }
   if (await readable(installed.model) && await readable(installed.mmproj)) return installed
 
-  const record = assetFor(input.manifest, input.spec.archive)
-  await mkdir(join(input.config.dataRoot, '.cache'), { recursive: true })
-  const cached = await fetchArchive({
-    dataRoot: input.config.dataRoot,
-    baseUrl: input.config.releaseBaseUrl,
-    manifest: input.manifest,
+  const lock = await acquirePrepareLock(input.config.dataRoot, `model-${input.spec.archive}`, {
+    purpose: `download model ${input.spec.archive}`,
+    fields: { archive: input.spec.archive, provider: input.spec.id },
     signal: input.signal,
-    progressIntervalMs: input.config.progressIntervalMs,
-    segments: input.config.downloadSegments,
-    ...input.onProgress === undefined ? {} : { onProgress: input.onProgress },
-  }, input.spec.archive, record)
-  await rm(root, { recursive: true, force: true })
-  await mkdir(root, { recursive: true })
-  input.signal.throwIfAborted()
+    ...input.onNotice === undefined ? {} : {
+      onWaiting: (owner) => {
+        input.onNotice?.(`speech-multi is waiting for ${owner?.purpose ?? 'another GPU model preparation'} (pid ${owner?.pid ?? 'unknown'})`)
+      },
+    },
+  })
   try {
-    await extractTarZst(cached, root)
-  } catch (error) {
+    if (await readable(installed.model) && await readable(installed.mmproj)) return installed
+    const record = assetFor(input.manifest, input.spec.archive)
+    await mkdir(join(input.config.dataRoot, '.cache'), { recursive: true })
+    const cached = await fetchArchive({
+      dataRoot: input.config.dataRoot,
+      baseUrl: input.config.releaseBaseUrl,
+      manifest: input.manifest,
+      signal: input.signal,
+      progressIntervalMs: input.config.progressIntervalMs,
+      segments: input.config.downloadSegments,
+      ...input.onProgress === undefined ? {} : { onProgress: input.onProgress },
+    }, input.spec.archive, record)
     await rm(root, { recursive: true, force: true })
-    throw error
+    await mkdir(root, { recursive: true })
+    input.signal.throwIfAborted()
+    try {
+      await extractTarZst(cached, root)
+    } catch (error) {
+      await rm(root, { recursive: true, force: true })
+      throw error
+    }
+    if (!(await readable(installed.model)) || !(await readable(installed.mmproj))) {
+      await rm(root, { recursive: true, force: true })
+      throw new Error(`speech-multi archive ${input.spec.archive} did not contain ${input.spec.modelFile} and ${input.spec.mmprojFile}`)
+    }
+    return installed
+  } finally {
+    await lock.release()
   }
-  if (!(await readable(installed.model)) || !(await readable(installed.mmproj))) {
-    await rm(root, { recursive: true, force: true })
-    throw new Error(`speech-multi archive ${input.spec.archive} did not contain ${input.spec.modelFile} and ${input.spec.mmprojFile}`)
-  }
-  return installed
 }

@@ -16,6 +16,8 @@ export interface ServerOptions {
     readonly hotwords?: readonly string[] | undefined;
     /** Driver-specific arguments; absent means the defaults are fine. */
     readonly tuning?: ServerTuning | undefined;
+    /** Called after the process is gone; providers release their memory reservation here. */
+    readonly onStopped?: (() => void | Promise<void>) | undefined;
 }
 /**
  * Build the prompt that carries a recording.
@@ -73,7 +75,7 @@ export declare class LlamaServer {
      * @returns the transcript.
      * @throws when the server is not running or answers with an error.
      */
-    transcribe(audio: Uint8Array, signal: AbortSignal, maxTokens?: number): Promise<string>;
+    transcribe(audio: Uint8Array, signal: AbortSignal, maxTokens?: number, hotwords?: readonly string[]): Promise<string>;
     /**
      * Send one minimal completion, purely to keep the device busy.
      *

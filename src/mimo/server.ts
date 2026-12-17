@@ -31,14 +31,22 @@ const CHUNK_SECONDS = 30
 export interface CrispServerOptions {
   /** Path to the CrispASR executable, ideally the GPU build. */
   readonly binary: string
-  /** Main model and audio-tokenizer GGUF paths. */
-  readonly paths: MimoPaths
+  /** Main model and audio-tokenizer GGUF paths, used by the MiMo argument list. */
+  readonly paths?: MimoPaths | undefined
   /** CPU threads used for the audio tokenizer and prompt work. */
   readonly threads: number
   /** Library path the runtime needs; supplied by the caller, which knows the platform. */
   readonly environment?: Record<string, string> | undefined
   /** Receives diagnostic lines; the caller decides where they go. */
   readonly onLog?: ((line: string) => void) | undefined
+  /** Complete argument list after the executable; overrides the MiMo-specific default. */
+  readonly arguments?: ((port: number) => string[]) | undefined
+  /** Chunk length sent with each request; defaults to MiMo's 30-second slices. */
+  readonly chunkSeconds?: number | undefined
+  /** Chunk overlap sent with each request; defaults to zero. */
+  readonly chunkOverlap?: number | undefined
+  /** Called after the process is gone; GPU providers release their memory reservation here. */
+  readonly onStopped?: (() => void | Promise<void>) | undefined
 }
 
 /**
@@ -126,6 +134,19 @@ export class CrispServer {
 
   constructor(private readonly options: CrispServerOptions) {}
 
+  /**
+   * Build the arguments for one server start, preferring an explicit provider-specific list.
+   * @param port - loopback port to listen on.
+   * @returns arguments after the executable name.
+   */
+  private argumentList(port: number): string[] {
+    if (this.options.arguments !== undefined) return this.options.arguments(port)
+    if (this.options.paths === undefined) {
+      throw new Error('speech-multi CrispASR server has no model paths or arguments')
+    }
+    return serverArguments(this.options.paths, port, this.options.threads)
+  }
+
   /** @returns the port it listens on, when running. */
   get port(): number | undefined {
     return this.portNumber
@@ -168,7 +189,7 @@ export class CrispServer {
   private async spawn(signal: AbortSignal): Promise<number> {
     signal.throwIfAborted()
     const port = await freePort()
-    const child = spawn(this.options.binary, serverArguments(this.options.paths, port, this.options.threads), {
+    const child = spawn(this.options.binary, this.argumentList(port), {
       stdio: ['ignore', 'pipe', 'pipe'],
       // On RADV/RDNA3 the Vulkan FP16 kernels return an empty MiMo transcript while the FP32
       // path is correct. The variable is ignored by CUDA, HIP and Metal builds.
@@ -231,8 +252,8 @@ export class CrispServer {
     form.append('file', new Blob([audio], { type: 'audio/wav' }), 'recording.wav')
     form.append('language', language)
     form.append('response_format', 'json')
-    form.append('chunk_seconds', String(CHUNK_SECONDS))
-    form.append('chunk_overlap', '0')
+    form.append('chunk_seconds', String(this.options.chunkSeconds ?? CHUNK_SECONDS))
+    form.append('chunk_overlap', String(this.options.chunkOverlap ?? 0))
     const response = await fetch(`http://127.0.0.1:${port}/v1/audio/transcriptions`, {
       method: 'POST',
       body: form,
@@ -268,7 +289,10 @@ export class CrispServer {
     const child = this.child
     this.child = undefined
     this.portNumber = undefined
-    if (child === undefined || child.pid === undefined || child.exitCode !== null || child.signalCode !== null) return
+    if (child === undefined || child.pid === undefined || child.exitCode !== null || child.signalCode !== null) {
+      await Promise.resolve(this.options.onStopped?.()).catch(() => undefined)
+      return
+    }
     const exited = new Promise<void>((resolve) => {
       child.once('exit', (code, signal) => {
         if (code !== null && code !== 0) {
@@ -284,5 +308,6 @@ export class CrispServer {
     }, STOP_GRACE_MS)
     await exited
     clearTimeout(timer)
+    await Promise.resolve(this.options.onStopped?.()).catch(() => undefined)
   }
 }

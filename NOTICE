@@ -1,6 +1,12 @@
 dsh-speech-multi
 Copyright 2026 dsh-speech-multi contributors
 
-This product redistributes model weights developed by third parties.
-See THIRD_PARTY_NOTICES.md for the complete list of components,
-their upstream sources, and their licenses.
+This product redistributes model weights and source code developed by third parties.
+MiMo-V2.5-ASR and MiMo-Audio-Tokenizer weights, CrispASR source, and its
+bundled components remain under their upstream licenses.
+See THIRD_PARTY_NOTICES.md for the complete list of components, upstream sources,
+and licenses. License texts for the mimo-v1 release are in mimo-v1-licenses.zip.
+
+IME-only copies of portions of the G9N9N remote controller host code
+(Apache-2.0, Copyright 2026 744855705) live under ime/remote/ and are listed in
+THIRD_PARTY_NOTICES.md. They are not part of the DSH speech plugin package.

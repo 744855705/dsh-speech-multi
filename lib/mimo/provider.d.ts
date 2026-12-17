@@ -1,6 +1,7 @@
 import type { Context } from '@deepseek-ai/cordis';
 import type { SpeechPreparation, SpeechPreparationOptions, SpeechPreparationState, SpeechProviderInfo, SpeechInput, Transcript } from '@deepseek-ai/dsh-experimental-speech-to-text/types';
 import type { Config } from '../config.ts';
+import type { AssetManifest } from '../runtime/assets.ts';
 import { type MimoModelSpec } from './spec.ts';
 /** Info the settings page renders for one MiMo variant. */
 export declare function mimoProviderInfo(spec: MimoModelSpec): SpeechProviderInfo;
@@ -10,6 +11,8 @@ export declare class MimoProvider implements SpeechPreparation {
     private readonly config;
     readonly spec: MimoModelSpec;
     private readonly maxRecordingSeconds;
+    /** Shipped asset manifest; absent only in direct unit tests. */
+    private readonly manifest?;
     private tail;
     private pending;
     private readonly lifetime;
@@ -17,7 +20,11 @@ export declare class MimoProvider implements SpeechPreparation {
     private readonly listeners;
     /** The active preparation (source download/compile) when one is running. */
     private running;
-    constructor(ctx: Context, config: Config, spec: MimoModelSpec, maxRecordingSeconds: number);
+    /** Usable device memory learned while preparing or probing. */
+    private capacityBytes;
+    constructor(ctx: Context, config: Config, spec: MimoModelSpec, maxRecordingSeconds: number, 
+    /** Shipped asset manifest; absent only in direct unit tests. */
+    manifest?: AssetManifest | undefined);
     /** @returns the current Host-owned preparation state. */
     snapshot(): SpeechPreparationState;
     /** @param listener - invalidation callback. @returns its disposer. */
@@ -31,7 +38,7 @@ export declare class MimoProvider implements SpeechPreparation {
     inspect(): void;
     /** Start or join preparation, building the pinned CrispASR runtime when needed. */
     prepare(options?: SpeechPreparationOptions): void;
-    /** Download the pinned source, compile, and stage the runtime; publish completion. */
+    /** Download the model and pinned source; compile and stage the runtime; publish completion. */
     private install;
     /** Cancel a running source build; otherwise cancel a transient state. */
     cancel(): Promise<void>;
@@ -43,8 +50,12 @@ export declare class MimoProvider implements SpeechPreparation {
      * @param signal - caller cancellation.
      * @returns the transcript and measured durations.
      */
-    transcribe(input: SpeechInput, signal: AbortSignal): Promise<Transcript>;
+    transcribe(input: SpeechInput, signal: AbortSignal, _options?: {
+        readonly hotwords?: readonly string[] | undefined;
+    }): Promise<Transcript>;
     private execute;
+    /** Resolve usable device memory, caching the detection performed while preparing. */
+    private resolveCapacity;
     /** Settle queued work; the resident server is stopped by the shared GPU registry. */
     dispose(): Promise<void>;
 }

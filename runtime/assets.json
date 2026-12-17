@@ -61,6 +61,80 @@
       "sha256": "7edf799071d399e9c42b96b08d1f9d2fcb82e0413aba137a445206134f6238dc",
       "bytes": 42247295,
       "release": "models-v2"
+    },
+    "mimo-v2.5-asr-q8_0.tar.zst": {
+      "sha256": "70c8df37b67b86425902f5082e6f9bc3c6fb24940dbc10cf7bb4056d9ff150a7",
+      "bytes": 8830583585,
+      "release": "mimo-v1",
+      "parts": [
+        {
+          "name": "mimo-v2.5-asr-q8_0.tar.zst.part1",
+          "sha256": "27afa4f99a6bfc29fb0bfafc2892fee03cf827888f46c1af552b41d2a814c89c",
+          "bytes": 1887436800
+        },
+        {
+          "name": "mimo-v2.5-asr-q8_0.tar.zst.part2",
+          "sha256": "f739f863a14b96e1e9d9b6a881948b5df8f36b875d43907e2d5149b5f838a311",
+          "bytes": 1887436800
+        },
+        {
+          "name": "mimo-v2.5-asr-q8_0.tar.zst.part3",
+          "sha256": "b7edc4d513beeceb98d6f657382f4a0483a1aa49f612d63d115627f396f92688",
+          "bytes": 1887436800
+        },
+        {
+          "name": "mimo-v2.5-asr-q8_0.tar.zst.part4",
+          "sha256": "c782ee9d598afba87a501bc2569051d5b6a8343176be99c278dd23e0a25a1708",
+          "bytes": 1887436800
+        },
+        {
+          "name": "mimo-v2.5-asr-q8_0.tar.zst.part5",
+          "sha256": "f1c425c5cd099d2f6fda466b04a5c0ee43936a75ae32852a59c7e488b01c3109",
+          "bytes": 1280836385
+        }
+      ]
+    },
+    "mimo-v2.5-asr-q6_k.tar.zst": {
+      "sha256": "1cbc0f3c88143ffafdb293b07de4cee2870aa2bbcf7e89094668f45e8a092fb6",
+      "bytes": 7109221523,
+      "release": "mimo-v1",
+      "parts": [
+        {
+          "name": "mimo-v2.5-asr-q6_k.tar.zst.part1",
+          "sha256": "20de87d03f8016f023ef25b262737559ff6fa2ca530fbd53a206384427c0fd71",
+          "bytes": 1887436800
+        },
+        {
+          "name": "mimo-v2.5-asr-q6_k.tar.zst.part2",
+          "sha256": "86aeae5e08359efb60752eb2f8a5ca8cf91e3bd74f5b725a33fec777d06fe9ed",
+          "bytes": 1887436800
+        },
+        {
+          "name": "mimo-v2.5-asr-q6_k.tar.zst.part3",
+          "sha256": "45a92b6231112ae59ae932e290d78254dad415338d3a8af016fc4631ef39406a",
+          "bytes": 1887436800
+        },
+        {
+          "name": "mimo-v2.5-asr-q6_k.tar.zst.part4",
+          "sha256": "1f55b14c85ac531b2b5f2c49f5b53370fdccac41d81c695d502126b34e5789e0",
+          "bytes": 1446911123
+        }
+      ]
+    },
+    "crispasr-v0.8.60.zip": {
+      "sha256": "1cf5513c50d033af0123930ed9b2764e7cb4d241c2034b46fcf4cfc5528b8382",
+      "bytes": 38378654,
+      "release": "mimo-v1"
+    },
+    "ggml-b2c04a7.zip": {
+      "sha256": "e7b0df9cfd89a3a11660fbe12c51922d7f924661b3919b072d1e7322ea701012",
+      "bytes": 6360693,
+      "release": "mimo-v1"
+    },
+    "c2pa-audio-e40329b.zip": {
+      "sha256": "91ee0b4fd765f1768dab79a70856c0653ff51b9b0ee60d4a7902257fcc6bee45",
+      "bytes": 287649,
+      "release": "mimo-v1"
     }
   }
 }

@@ -17,6 +17,8 @@ export interface GpuFilesInput {
     readonly signal: AbortSignal;
     /** Reports bytes as the archive arrives, so the settings page can show real progress. */
     readonly onProgress?: ((progress: DownloadProgress) => void) | undefined;
+    /** Notice while another process is preparing the same archive. */
+    readonly onNotice?: ((message: string) => void) | undefined;
 }
 /** Where one GPU model is installed. */
 export declare function gpuModelRoot(config: Config, spec: GpuModelSpec): string;

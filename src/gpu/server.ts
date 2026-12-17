@@ -36,6 +36,8 @@ export interface ServerOptions {
   readonly hotwords?: readonly string[] | undefined
   /** Driver-specific arguments; absent means the defaults are fine. */
   readonly tuning?: ServerTuning | undefined
+  /** Called after the process is gone; providers release their memory reservation here. */
+  readonly onStopped?: (() => void | Promise<void>) | undefined
 }
 
 /**
@@ -225,7 +227,8 @@ export class LlamaServer {
    * @returns the transcript.
    * @throws when the server is not running or answers with an error.
    */
-  async transcribe(audio: Uint8Array, signal: AbortSignal, maxTokens = 2048): Promise<string> {
+  async transcribe(audio: Uint8Array, signal: AbortSignal, maxTokens = 2048,
+    hotwords: readonly string[] = this.options.hotwords ?? []): Promise<string> {
     const port = this.portNumber
     const marker = this.marker
     if (port === undefined || marker === undefined || !this.running) throw new Error('speech-multi llama-server is not running')
@@ -233,7 +236,7 @@ export class LlamaServer {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({
-        prompt: { prompt_string: audioPrompt(marker, this.options.hotwords ?? []), multimodal_data: [Buffer.from(audio).toString('base64')] },
+        prompt: { prompt_string: audioPrompt(marker, hotwords), multimodal_data: [Buffer.from(audio).toString('base64')] },
         temperature: 0,
         n_predict: maxTokens,
       }),
@@ -281,7 +284,10 @@ export class LlamaServer {
     this.child = undefined
     this.portNumber = undefined
     this.marker = undefined
-    if (child === undefined || child.exitCode !== null || child.signalCode !== null) return
+    if (child === undefined || child.exitCode !== null || child.signalCode !== null) {
+      await Promise.resolve(this.options.onStopped?.()).catch(() => undefined)
+      return
+    }
     const exited = new Promise<void>((resolve) => {
       child.once('exit', (code, signal) => {
         // A non-zero exit is how a corrupted library combination shows up: the process aborts on
@@ -298,5 +304,6 @@ export class LlamaServer {
     }, STOP_GRACE_MS)
     await exited
     clearTimeout(timer)
+    await Promise.resolve(this.options.onStopped?.()).catch(() => undefined)
   }
 }
