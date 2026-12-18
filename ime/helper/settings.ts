@@ -13,6 +13,11 @@ import { writeJsonState } from '../../src/engine/state-file.ts'
 /** How a trigger source starts and stops one recording. */
 export type TriggerMode = 'hold' | 'toggle'
 
+/** Allowed bounds for the Windows floating microphone button size, in logical pixels. */
+export const FLOATING_MIC_SIZE_MIN = 20
+export const FLOATING_MIC_SIZE_MAX = 64
+export const FLOATING_MIC_SIZE_DEFAULT = 30
+
 /** Settings owned by the system input method. */
 export interface ImeSettings {
   /** Explicit provider id, or null to use the visible catalog's default CPU provider. */
@@ -23,6 +28,8 @@ export interface ImeSettings {
   readonly hotkey: string
   /** Automatically commit the transcript; false shows a preview and waits for confirmation. */
   readonly autoCommit: boolean
+  /** Side length of the Windows floating microphone button, in logical pixels. */
+  readonly floatingMicSize: number
   readonly hotwordsEnabled: boolean
   /** Extra terms appended to the built-in vocabulary; independent from the plugin list. */
   readonly hotwords: readonly string[]
@@ -43,6 +50,7 @@ export const DEFAULT_IME_SETTINGS: ImeSettings = {
   triggerMode: 'hold',
   hotkey: 'Ctrl+Alt+Space',
   autoCommit: true,
+  floatingMicSize: FLOATING_MIC_SIZE_DEFAULT,
   hotwordsEnabled: true,
   hotwords: [],
   hotwordsModels: ['funasr'],
@@ -121,6 +129,9 @@ export async function readImeSettings(environment: NodeJS.ProcessEnv = process.e
     triggerMode,
     hotkey: typeof record.hotkey === 'string' && record.hotkey.length > 0 ? record.hotkey : DEFAULT_IME_SETTINGS.hotkey,
     autoCommit: boolean(record.autoCommit, DEFAULT_IME_SETTINGS.autoCommit),
+    floatingMicSize: typeof record.floatingMicSize === 'number' && Number.isFinite(record.floatingMicSize)
+      ? Math.min(FLOATING_MIC_SIZE_MAX, Math.max(FLOATING_MIC_SIZE_MIN, Math.round(record.floatingMicSize)))
+      : DEFAULT_IME_SETTINGS.floatingMicSize,
     hotwordsEnabled: boolean(record.hotwordsEnabled, DEFAULT_IME_SETTINGS.hotwordsEnabled),
     hotwords,
     hotwordsModels,

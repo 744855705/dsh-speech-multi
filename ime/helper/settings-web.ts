@@ -16,7 +16,7 @@ import { tmpdir } from 'node:os'
 import { fileURLToPath } from 'node:url'
 import { writeJsonState } from '../../src/engine/state-file.ts'
 import type { RemoteController } from '../remote/controller.ts'
-import { imeConfigPath, type ImeSettings } from './settings.ts'
+import { FLOATING_MIC_SIZE_MAX, FLOATING_MIC_SIZE_MIN, imeConfigPath, type ImeSettings } from './settings.ts'
 
 export const SETTINGS_WEB_APP = 'dsh-speech-ime-settings'
 const MAX_BODY_BYTES = 1_000_000
@@ -94,6 +94,15 @@ export function normalizeImeSettingsUpdate(
     if (typeof record.autoCommit !== 'boolean') fieldError('autoCommit', 'expected a boolean')
     autoCommit = record.autoCommit
   }
+  let floatingMicSize = current.floatingMicSize
+  if ('floatingMicSize' in record) {
+    const value = record.floatingMicSize
+    if (typeof value !== 'number' || !Number.isFinite(value) || !Number.isInteger(value)
+        || value < FLOATING_MIC_SIZE_MIN || value > FLOATING_MIC_SIZE_MAX) {
+      fieldError('floatingMicSize', `expected an integer between ${FLOATING_MIC_SIZE_MIN} and ${FLOATING_MIC_SIZE_MAX}`)
+    }
+    floatingMicSize = value
+  }
   let hotwordsEnabled = current.hotwordsEnabled
   if ('hotwordsEnabled' in record) {
     if (typeof record.hotwordsEnabled !== 'boolean') fieldError('hotwordsEnabled', 'expected a boolean')
@@ -138,6 +147,7 @@ export function normalizeImeSettingsUpdate(
     triggerMode,
     hotkey,
     autoCommit,
+    floatingMicSize,
     hotwordsEnabled,
     hotwords,
     hotwordsModels,

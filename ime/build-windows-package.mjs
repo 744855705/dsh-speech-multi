@@ -5,7 +5,8 @@
  * The Linux build host has no Windows compiler/Node platform packages, so this script is meant
  * to run after `cmake --build` on Windows. It never runs an installer.
  */
-import { cp, mkdir, readFile, realpath, writeFile } from 'node:fs/promises'
+import { createHash } from 'node:crypto'
+import { cp, mkdir, readFile, realpath, rm, writeFile } from 'node:fs/promises'
 import { existsSync } from 'node:fs'
 import { execFileSync } from 'node:child_process'
 import { dirname, join, relative, resolve } from 'node:path'
@@ -27,7 +28,18 @@ for (let i = 0; i < args.length; i += 1) {
 const root = join(output, 'root')
 const app = join(root, 'app')
 const nativeBuild = join(output, 'build-native')
-const run = (command, argv, cwd) => execFileSync(command, argv, { cwd, stdio: 'inherit' })
+const run = (command, argv, cwd) => {
+  try {
+    execFileSync(command, argv, { cwd, stdio: 'inherit' })
+  } catch (error) {
+    // pnpm is a .cmd shim on Windows; execFile cannot start it without a shell.
+    if (process.platform === 'win32' && (error?.code === 'ENOENT' || error?.code === 'EINVAL' || error?.code === 'ENOTDIR')) {
+      execFileSync(`${command}.cmd`, argv, { cwd, stdio: 'inherit', shell: true })
+    } else {
+      throw error
+    }
+  }
+}
 if (!skipBuild) {
   run('pnpm', ['build:ime'], repoRoot)
   await mkdir(nativeBuild, { recursive: true })
@@ -65,6 +77,17 @@ async function copyPackageClosure(names) {
   return [...seen].sort()
 }
 
+const tsfSource = join(nativeBuild, 'tsf', 'Release', 'dsh-speech-ime-tsf.dll')
+if (!existsSync(tsfSource)) throw new Error(`missing native build output: ${tsfSource}`)
+const tsfHash = createHash('sha256').update(await readFile(tsfSource)).digest('hex')
+// Content-addressed in-proc TSF DLL name: a new build never overwrites a DLL that a
+// running application may still have mapped. Reinstalling the same build skips the
+// existing identical-name file in installer.iss (onlyifdoesntexist).
+const tsfDllName = `dsh-speech-ime-tsf-${tsfHash.slice(0, 16)}.dll`
+
+await rm(root, { recursive: true, force: true })
+await rm(join(output, 'bin'), { recursive: true, force: true })
+await mkdir(join(output, 'bin'), { recursive: true })
 await mkdir(app, { recursive: true })
 await cp(join(repoRoot, 'ime', 'dist', 'imelib'), join(app, 'lib'), { recursive: true, dereference: true })
 await cp(
@@ -76,26 +99,33 @@ await cp(join(repoRoot, 'ime', 'settings-web'), join(app, 'ime', 'settings-web')
 await cp(join(repoRoot, 'runtime'), join(app, 'runtime'), { recursive: true, dereference: true })
 await cp(join(repoRoot, 'package.json'), join(app, 'package.json'))
 await cp(join(repoRoot, 'ime', 'windows', 'settings.ps1'), join(app, 'settings.ps1'))
+await cp(join(repoRoot, 'ime', 'windows', 'resources', 'dsh-speech-ime.ico'), join(root, 'dsh-speech-ime.ico'))
 await cp(await realpath(process.execPath), join(root, 'node.exe'))
 const packages = await copyPackageClosure(['@deepseek-ai/schemastery', 'zod', 'onnxruntime-web', 'sherpa-onnx-node', 'tokenizers'])
 const nativeFiles = []
 for (const [source, name] of [
   [join(nativeBuild, 'Release', 'wasapi-recorder.exe'), 'wasapi-recorder.exe'],
   [join(nativeBuild, 'Release', 'dsh-speech-ime-windows.exe'), 'dsh-speech-ime-windows.exe'],
-  [join(nativeBuild, 'tsf', 'Release', 'dsh-speech-ime-tsf.dll'), 'dsh-speech-ime-tsf.dll'],
 ]) {
   if (!existsSync(source)) throw new Error(`missing native build output: ${source}`)
   await cp(source, join(root, name))
   nativeFiles.push(name)
 }
-const remoteHelperSource = join(nativeBuild, 'Release', 'dsh-speech-ime-remote-helper.exe')
+// The TSF DLL lives in bin/, not in the root wildcard copy area, so installer.iss
+// can copy it separately with onlyifdoesntexist and never tries to overwrite it.
+await cp(tsfSource, join(output, 'bin', tsfDllName))
+const cleanupHelperSource = join(nativeBuild, 'Release', 'dsh-speech-ime-install-cleanup.exe')
+if (!existsSync(cleanupHelperSource)) throw new Error(`missing installer cleanup helper: ${cleanupHelperSource}`)
+await cp(cleanupHelperSource, join(output, 'bin', 'dsh-speech-ime-install-cleanup.exe'))
+const remoteHelperSource = join(nativeBuild, 'Release', 'g9n9n-helper.exe')
 if (existsSync(remoteHelperSource)) {
   await mkdir(join(app, 'native'), { recursive: true })
-  await cp(remoteHelperSource, join(app, 'native', 'dsh-speech-ime-remote-helper.exe'))
-  nativeFiles.push('app/native/dsh-speech-ime-remote-helper.exe')
+  await cp(remoteHelperSource, join(app, 'native', 'g9n9n-helper.exe'))
+  nativeFiles.push('app/native/g9n9n-helper.exe')
 } else {
-  console.warn(`remote helper was not built; Windows remote voice/keys will report unavailable: ${remoteHelperSource}`)
+  throw new Error(`missing native remote helper: ${remoteHelperSource}`)
 }
 await normalizeTreeModes(root)
-await writeFile(join(output, 'manifest.json'), `${JSON.stringify({ builtAt: new Date().toISOString(), nodeVersion: process.version, nativeFiles, runtimePackages: packages, route: ['SendInput', 'TSF later'] }, null, 2)}\n`)
+await writeFile(join(output, 'tsf-artifact.iss'), `; Generated by ime/build-windows-package.mjs. Do not edit by hand.\n#define TsfDllName "${tsfDllName}"\n`)
+await writeFile(join(output, 'manifest.json'), `${JSON.stringify({ builtAt: new Date().toISOString(), nodeVersion: process.version, nativeFiles, tsfDll: tsfDllName, tsfSha256: tsfHash, installerCleanup: 'bin/dsh-speech-ime-install-cleanup.exe', runtimePackages: packages, route: ['TSF composition', 'tray SendInput fallback'] }, null, 2)}\n`)
 process.stdout.write(`Windows IME payload written to ${root}\n`)

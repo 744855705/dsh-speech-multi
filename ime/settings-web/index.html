@@ -43,7 +43,7 @@
         <div class="field">
           <label for="ime-hotkey">语音热键</label>
           <input id="ime-hotkey" type="text" autocomplete="off" spellcheck="false" placeholder="Ctrl+Alt+Space" />
-          <p class="hint">macOS 输入法在此输入法处于活动状态时接收热键；Linux fcitx5 使用同一个配置项。</p>
+          <p class="hint">macOS 输入法在此输入法处于活动状态时接收热键；Linux fcitx5 使用同一个配置项；Windows 的托盘全局钩子使用它，保存后即时生效。</p>
         </div>
         <div class="field">
           <label for="ime-trigger-mode">触发方式</label>
@@ -51,6 +51,14 @@
             <option value="hold">按住说话，松开结束</option>
             <option value="toggle">按一下开始，再按结束</option>
           </select>
+        </div>
+        <div class="field">
+          <label for="ime-floating-mic-size">悬浮球大小（仅 Windows）</label>
+          <div class="range-row">
+            <input id="ime-floating-mic-size" type="range" min="20" max="64" step="1" value="30" />
+            <output id="ime-floating-mic-size-value" for="ime-floating-mic-size">30 px</output>
+          </div>
+          <p class="hint">桌面悬浮麦克风按钮的边长（逻辑像素），随系统 DPI 缩放；保存后立即生效。</p>
         </div>
         <div class="field">
           <label for="ime-auto-commit">

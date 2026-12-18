@@ -46,6 +46,7 @@ describe('IME settings', () => {
     expect(defaults.hotkey).toBe('Ctrl+Alt+Space')
     expect(defaults.triggerMode).toBe('hold')
     expect(defaults.autoCommit).toBe(true)
+    expect(defaults.floatingMicSize).toBe(30)
     expect(defaults.hotwordsModels).toEqual(['funasr'])
     await writeImeSettings({
       ...defaults,
@@ -54,6 +55,7 @@ describe('IME settings', () => {
       triggerMode: 'toggle',
       hotkey: 'Ctrl+Shift+Space',
       autoCommit: false,
+      floatingMicSize: 42,
       hotwords: ['包管理', '作用域'],
       hotwordsEnabled: true,
     }, env)
@@ -63,6 +65,7 @@ describe('IME settings', () => {
     expect(read.triggerMode).toBe('toggle')
     expect(read.hotkey).toBe('Ctrl+Shift+Space')
     expect(read.autoCommit).toBe(false)
+    expect(read.floatingMicSize).toBe(42)
     expect(read.hotwords).toEqual(['包管理', '作用域'])
     expect(imeConfigPath(env)).toBe(join(dir, 'ime', 'config.json'))
   })

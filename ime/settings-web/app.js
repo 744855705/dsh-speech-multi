@@ -766,6 +766,15 @@ function renderImeSettings() {
     imePending.triggerMode = triggerMode.value
     markImeDirty()
   }
+  const floatingMicSize = qs('ime-floating-mic-size')
+  const floatingMicSizeValue = qs('ime-floating-mic-size-value')
+  floatingMicSize.value = String(imePending.floatingMicSize ?? 30)
+  floatingMicSizeValue.textContent = `${floatingMicSize.value} px`
+  floatingMicSize.oninput = () => {
+    imePending.floatingMicSize = Number(floatingMicSize.value)
+    floatingMicSizeValue.textContent = `${floatingMicSize.value} px`
+    markImeDirty()
+  }
   const autoCommit = qs('ime-auto-commit')
   autoCommit.checked = imePending.autoCommit
   autoCommit.onchange = () => {

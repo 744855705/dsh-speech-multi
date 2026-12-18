@@ -1,11 +1,12 @@
 import { afterEach, describe, expect, it } from 'vitest'
+import { spawnSync } from 'node:child_process'
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import type { Context } from '@deepseek-ai/cordis'
 import { Config as ConfigSchema, type Config } from '../src/config.ts'
 import { MimoProvider, mimoProviderInfo } from '../src/mimo/provider.ts'
-import { CRISPASR_VERSION, MIMO_SOURCE_ARCHIVES, ensureCrispBinary, mimoBuildDirectory, mimoRuntimeDirectory, mimoSourceDirectory, mimoWorkDirectory, supportsCrispSourceBuild } from '../src/mimo/build.ts'
+import { CRISPASR_VERSION, HIPCC_QUOTE_LAUNCHER_FILE, HIPCC_QUOTE_LAUNCHER_SOURCE, MIMO_SOURCE_ARCHIVES, ensureCrispBinary, mimoBuildDirectory, mimoRuntimeDirectory, mimoSourceDirectory, mimoWorkDirectory, supportsCrispSourceBuild, windowsHipBuiltinsInclude, windowsHipQuoteLauncher } from '../src/mimo/build.ts'
 import { MIMO_LANGUAGES, MIMO_MODELS, mimoBinaryPath, mimoLanguage, mimoModelRoot, mimoPaths, runnableMimoModels } from '../src/mimo/spec.ts'
 import { runtimeEnvironment, serverArguments, transcriptionText } from '../src/mimo/server.ts'
 import { assetFor, loadManifest } from '../src/runtime/assets.ts'
@@ -154,6 +155,49 @@ describe('MiMo providers', () => {
     expect(supportsCrispSourceBuild('vulkan')).toBe(true)
     expect(supportsCrispSourceBuild('metal')).toBe(false)
     expect(supportsCrispSourceBuild('opencl')).toBe(false)
+  })
+
+  it('uses the hipcc quote launcher only for a Windows HIP build', async () => {
+    const work = await tempDir()
+    expect(windowsHipQuoteLauncher('win32', 'hip', process.execPath, work))
+      .toBe(`${process.execPath};${join(work, 'hipcc-quotes.cjs')}`)
+    expect(windowsHipQuoteLauncher('linux', 'hip', process.execPath, work)).toBeUndefined()
+    expect(windowsHipQuoteLauncher('win32', 'cuda', process.execPath, work)).toBeUndefined()
+    expect(windowsHipQuoteLauncher('win32', 'vulkan', process.execPath, work)).toBeUndefined()
+    expect(windowsHipQuoteLauncher('darwin', 'hip', process.execPath, work)).toBeUndefined()
+  })
+
+  it('keeps string-valued -D definitions intact when the launcher calls hipcc', async () => {
+    const dir = await tempDir()
+    const launcher = join(dir, HIPCC_QUOTE_LAUNCHER_FILE)
+    const compiler = join(dir, 'fake-hipcc.cjs')
+    await writeFile(launcher, HIPCC_QUOTE_LAUNCHER_SOURCE)
+    await writeFile(compiler, 'process.stdout.write(JSON.stringify(process.argv.slice(2)))')
+    const args = [
+      '-DCRISPASR_VERSION="0.8.60"',
+      '-DGGML_CUDA_FA_QUANTS="q4_0-q4_0,q8_0-q8_0"',
+      '-DTEST_HELLO=hello',
+      '-Iinclude',
+      '-O2',
+    ]
+    const result = spawnSync(process.execPath, [launcher, process.execPath, compiler, ...args], { encoding: 'utf8' })
+    expect(result.status).toBe(0)
+    expect(JSON.parse(result.stdout)).toEqual([
+      '-DCRISPASR_VERSION=\\"0.8.60\\"',
+      '-DGGML_CUDA_FA_QUANTS=\\"q4_0-q4_0,q8_0-q8_0\\"',
+      '-DTEST_HELLO=hello',
+      '-Iinclude',
+      '-O2',
+    ])
+    await writeFile(compiler, 'process.exit(7)')
+    expect(spawnSync(process.execPath, [launcher, process.execPath, compiler, ...args]).status).toBe(7)
+  })
+
+  it('appends clang builtins to the Windows HIP C++ libraries without replacing them', () => {
+    const include = windowsHipBuiltinsInclude('C:\\TheRock\\build\\lib\\llvm\\lib\\clang\\24\\lib\\windows\\clang_rt.builtins-x86_64.lib')
+    expect(include).toContain('string(APPEND CMAKE_CXX_STANDARD_LIBRARIES " C:/TheRock/build/lib/llvm/lib/clang/24/lib/windows/clang_rt.builtins-x86_64.lib")')
+    expect(include).not.toContain('set(CMAKE_CXX_STANDARD_LIBRARIES ')
+    expect(include).toContain('if(NOT SPEECH_MULTI_HIPCC_BUILTINS_ADDED)')
   })
 
   it('publishes the MiMo models and framework source under the release', () => {

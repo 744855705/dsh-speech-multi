@@ -17,7 +17,7 @@ not have to be copied or maintained twice.
 | `ime/remote/config.ts`, `controller.ts` | IME-owned remote settings and the optional device-link controller. |
 | `ime/settings-web/` | Local browser settings page (SVG remote diagram, device picker, key editor). |
 | `ime/linux/` | fcitx5 C++ addon, config schema, IBus skeleton and desktop entry. |
-| `ime/windows/` | Windows tray/TSF code, WASAPI recorder, PowerShell settings, and the native remote helper. |
+| `ime/windows/` | Windows tray/TSF code, microphone icon, WASAPI recorder, Web settings entry, and the native remote helper. |
 | `ime/macos/` | macOS InputMethodKit input method (Swift): controller/runtime, local recording and CGEvent bridge, Info.plist. |
 
 The DSH plugin package contains `lib/` and `src/` only; IME sources and compiled IME artifacts
@@ -149,8 +149,8 @@ after 30 minutes without requests.
   needs the hidraw rule for the remote (shown by the copied access probe) and, for shortcut/media
   injection, `/dev/uinput` access.
 - The page is opened from the new **遥控器设置…** button on the fcitx5 addon config page, the
-  installed `DSH 语音输入法设置` desktop entry, or the Windows `遥控器设置…` button in
-  `settings.ps1`.
+  installed `DSH 语音输入法设置` desktop entry, or the Windows tray **设置...** menu and the
+  Start Menu `DSH 语音输入设置` shortcut (both use `entry.js settings-web`; no PowerShell).
 - The same page also carries a **语音输入设置** card (visible on every platform once served by
   the IME helper): provider, recognition language, hotkey, hold/toggle trigger mode, auto-commit,
   VAD auto-stop, hotword list and applicable model families. It reads and writes the IME's own
@@ -182,19 +182,34 @@ current state.
 | Platform | Device transports | Actions | Status |
 |---|---|---|---|
 | Linux | Copied BlueZ/Python ATVV voice and hidraw keys | uinput shortcut/media; `xdg-open` launch; shell/IME actions | Implemented; unit-tested; not installed into the live system or tested with the physical remote in this task. |
-| Windows | C++/WinRT helper: BLE GATT voice, HID raw reports | SendInput helper; `cmd /c start` launch; shell/IME actions | First version written; not compiled or run on Windows in this environment. |
+| Windows | Copied C++/WinRT helper: BLE GATT voice, firmware-routed raw HID keys, 26.2 BthPort ETW keys bound to the selected voice connection | Tray global-hotkey SendInput fallback; TSF composition/preview; helper `inject`; `cmd /c start` launch; shell/IME actions | Ported from dsh-g9n9n-remote@dbae54a; built and unit-tested on the Windows host; not exercised with a physical remote in this task. |
 | macOS | Copied Swift/CoreBluetooth/IOHID helper (`build/darwin/g9n9n-helper`) | CGEvent keyboard/media bridge in the IMK bundle; `open` launch; shell/IME actions | First version written, including an InputMethodKit input method; Swift is not compiled or run in this Linux environment. |
 
-Known Windows first-version caveats (to resolve on a Windows branch):
+Windows notes:
 
-- The helper target is not built on the Linux host. `ime/build-windows-package.mjs` copies it only
-  if CMake produced `dsh-speech-ime-remote-helper.exe`; otherwise the settings page reports the
-  helper as missing.
-- Mapping a Bluetooth address to one of several matching HID interfaces relies on the address
-  appearing in the HID device path; if it does not, the helper accepts a single candidate and
-  otherwise asks for a path fix. Multi-remote key selection needs real-machine validation.
-- GATT characteristic UUIDs and ATVV frames are implemented against the Windows Runtime APIs but
-  were not compiled here.
+- `ime/windows/CMakeLists.txt` builds the copied WinRT remote helper as `g9n9n-helper.exe`, along
+  with the tray helper, WASAPI recorder and TSF DLL. The Windows package builder copies the
+  remote helper to `app/native/g9n9n-helper.exe` and the Node resolver finds it there.
+- The Windows remote backend is the current dsh-g9n9n-remote implementation (firmware-based key
+  routing, 26.2 ETW connection-handle binding, address attribution). An IME-only `inject <vk>...`
+  mode was added to that helper for remote-bound shortcuts and media keys.
+- Windows also has a topmost, no-activate floating microphone button (30 px logical, scaled with
+  system DPI). Left click toggles local recording through the `toggle-dictation` helper message
+  (independent of the hotkey toggle mode); it confirms a preview and can be dragged. Its size is
+  adjustable in the Web settings page (floatingMicSize, 20–64 px, default 30, applied live).
+  Right click opens a menu (取消录音 / 确认上屏 / 取消预览 when applicable, plus 设置..., 隐藏/显示悬浮窗,
+  打开配置目录, 退出). Green/red/grey/blue icons show
+  preview/recording/busy/idle. The installer uses `CloseApplications=no`, stops only the input
+  method's own processes under `{app}`, and registers a per-build content-hashed TSF DLL
+  filename (`onlyifdoesntexist`) so upgrading never asks the user to close DeepSeek Harness or
+  other apps.
+- The 26.2/A0 batch needs the three BthPort ETW registry values (the settings page shows the
+  copyable administrator command and requires a Bluetooth adapter restart). Windows 10 was not
+  validated for this ETW path.
+- Windows uses the TSF text service for composition/preview; the tray's global low-level hook is
+  the single hotkey source, and the tray falls back to SendInput only when no TSF context owns
+  the focused document. `autoCommit=false` therefore shows a real TSF composition (or the tray's
+  floating preview) instead of only waiting for a hidden confirm.
 
 Known IME remote limitation:
 
@@ -218,17 +233,18 @@ Known macOS first-version caveats (to resolve on a Mac):
 - `pnpm typecheck` covers both the DSH plugin and the IME TypeScript.
 - `pnpm test` includes the existing plugin/engine/IME tests plus remote tests for defaults,
   validation, chord mapping, action execution, controller gating, the local settings server, the
-  ATVV voice capture path, macOS settings/protocol/bridge tests and shared device-assignment tests
-  (foreign source dropped for voice and keys, selected source accepted, BlueZ path attribution).
-  The baseline was 350 tests before this work; the suite is now 383.
-- The Linux payload build compiles the fcitx5 addon (including the new settings external option).
-- Not verified in this task: installation to the system, a real remote press/voice capture,
-  uinput injection into a live window, Windows C++/WinRT build/run, macOS Swift build/run and the
-  IMK bundle on a real desktop session.
+  ATVV voice capture path, shared device-assignment tests and the ported Windows remote backend
+  tests (candidate parsing, ETW report normalization/registry gate, address-bound handles, helper
+  voice/key wrappers, TSF owner routing and the Windows hotkey spec).
+- The Windows native targets and the Inno Setup installer were built on this host; the Windows
+  tests pass apart from the pre-existing 23 Windows-hostile baseline failures.
+- Not verified in this task: installation to the system, a real physical remote press/voice
+  capture, uinput injection into a live window, TSF composition in a real Windows application,
+  or the macOS Swift build/run and IMK bundle on a real desktop session.
 
 ## Source provenance
 
 The files under `ime/remote/host/` and `ime/remote/shared/` are adapted from
-`dsh-g9n9n-remote` (version `0.3.0-rc.3.0.1`, Apache-2.0, Copyright 2026 744855705) with the
+`dsh-g9n9n-remote` (version `0.3.0-rc.4.0.1`, commit `dbae54a`, Apache-2.0, Copyright 2026 744855705) with the
 DSH page/routes/DOM layers and its official-speech transcriber removed. See `ime/remote/NOTICE.md`
 and `THIRD_PARTY_NOTICES.md`.

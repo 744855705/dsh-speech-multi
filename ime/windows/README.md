@@ -1,39 +1,132 @@
-# Windows IME (route C)
+# Windows IME
 
-Route C has two layers: SendInput (first) and the TSF text service (second):
+The Windows input method is a TSF text service plus a tray helper, both talking to the
+shared Node IME helper over the named pipe `\\.\pipe\dsh-speech-ime-control`:
 
-1. `dsh-speech-ime-windows.exe` is the tray helper. It registers the global hotkey with a
-   low-level keyboard hook, starts the shared Node IME helper, and speaks the same JSON-line
-   protocol as the Linux fcitx5 addon. Committed text is injected with `SendInput` Unicode.
-2. `wasapi-recorder.exe` records the default capture endpoint to 16 kHz mono PCM16 WAV. The Node
-   helper starts it and stops it by writing `stop\n` to stdin.
-3. `ime/build-windows-package.mjs` (run on a Windows build machine) assembles the payload:
-   `node.exe`, `wasapi-recorder.exe`, `dsh-speech-ime-windows.exe`, `dsh-speech-ime-tsf.dll`, the
-   compiled `app/` tree, the remote helper (when produced) and the production `node_modules`
-   closure. `installer.iss` is the Inno Setup recipe and registers the TSF DLL with `regsvr32`.
-4. `ime/windows/tsf/tsf-service.cpp` is the TSF text service: a COM in-proc TIP with trigger key
-   forwarding and commit via `ITfInsertAtSelection`. Preview composition is still missing; see
-   `ime/windows/tsf/README.md`.
-5. The tray menu's `设置...` launches `app/settings.ps1`, a PowerShell WinForms dialog for the
-   provider/language/hotkey/mode/auto-commit/hotwords/VAD fields. It writes only
-   `%APPDATA%\dsh-speech-ime\config.json`. Its **遥控器设置…** button opens the local web settings
-   page served by the Node helper (or a standalone settings server) for the optional G9N9N remote.
-   Remote settings live separately in `%APPDATA%\dsh-speech-ime\remote.json`.
-6. `dsh-speech-ime-remote-helper.exe` is the first version of the Windows remote backend. It uses
-   C++/WinRT for Bluetooth LE GATT (ATVV voice) and raw HID keys, and Win32 `SendInput` for mapped
-   shortcut/media actions. It lives at `app/native/dsh-speech-ime-remote-helper.exe`. The tray
-   helper's Node helper starts it; it is not required for local system-microphone dictation.
+1. `dsh-speech-ime-windows.exe` is the tray helper. It owns the global hotkey (low-level
+   keyboard hook), starts the shared Node IME helper, shows the tray tooltip, and offers the
+   floating preview window for the SendInput path. It reads the parsed `hotkeySpec` from the
+   helper's `hello` / `settings` events, so a configured hotkey takes effect without a
+   restart. One instance per session; its microphone icon comes from `app.rc`, and its
+   **设置...** menu opens the shared Web settings page in the browser.
+2. `dsh-speech-ime-tsf.dll` is the COM in-proc TSF text service (zh-CN keyboard profile
+   “DSH 语音输入”). It does not consume keys. It mirrors recorder/transcriber state and
+   the optional preview into an `ITfComposition`, and commits the final transcript through
+   the composition (with an `ITfInsertAtSelection` fallback). When its thread has the
+   focused document it sends `tsf-focus:true` to the Node helper; the helper marks events
+   for that socket only, and the tray skips its SendInput fallback. With no focused TSF
+   context the tray inserts with SendInput Unicode.
+3. `wasapi-recorder.exe` records the default capture endpoint to 16 kHz mono PCM16 WAV.
+   The Node helper starts it and stops it by writing `stop` on stdin so the WAV is
+   finalized before exit.
+4. `app/native/g9n9n-helper.exe` is the Windows remote backend, ported from
+   `dsh-g9n9n-remote` commit `dbae54a` (0.3.0-rc.4.0.1): WinRT BLE GATT ATVV voice,
+   firmware-based key routing (26.2/A0 via BthPort ETW with the handle bound from the
+   selected remote's voice connection; other batches via its own HID node), per-device
+   address attribution, and an IME-only `inject <vk>...` mode for shortcut/media actions.
+   It lives under `app/native/` in the packaged payload.
+5. The tray menu’s **设置...** starts `node.exe app/lib/ime/helper/entry.js settings-web`
+   with `CREATE_NO_WINDOW`; the helper reuses its local Web settings server and opens the
+   browser, so there is no PowerShell dialog or console flash. The same page is behind the
+   Start Menu shortcut **DSH 语音输入设置** the installer adds. The page edits the IME
+   settings and the optional G9N9N remote; saving applies to a live helper immediately.
+   `settings.ps1` remains a legacy manual fallback only (UTF-8 with BOM); the tray no longer
+   calls it.
+6. `ime/windows/resources/dsh-speech-ime.ico` is the microphone icon (multiple sizes). It is
+   embedded in the tray exe through `app.rc`, passed as the TSF language-profile icon
+   (installed as `dsh-speech-ime.ico`), and used by the installer and Start Menu shortcuts.
+7. `ime/build-windows-package.mjs` (run on Windows after `pnpm install`) runs
+   `pnpm build:ime`, CMake (MSVC x64: tray, TSF DLL, WASAPI recorder, remote helper,
+   installer-only process cleanup helper), stages the TSF DLL in `bin/` under a
+   content-derived name `dsh-speech-ime-tsf-<sha256 first 16>.dll`, writes
+   `dist/windows/tsf-artifact.iss` for the installer, copies `node.exe` and the compiled
+   Node IME/engine payload, then `installer.iss` is compiled with Inno Setup (ISCC) into
+   `ime/windows/dist/dsh-speech-ime-setup.exe`.
 
-No Windows machine was available during this rework. These native sources are written and
-reviewed against the Win32/WASAPI APIs. On the Linux dev host `ime/windows/compile-check.sh`
-compiles and links the original helper/TSF sources with `wineg++` against Wine's Win32 headers;
-that is a compile check, not a Windows PE build, and nothing was run on Windows. The new remote
-helper needs the Windows SDK/C++/WinRT headers and is **not** covered by that Wine compile check;
-it must be built with the CMake target `dsh-speech-ime-remote-helper` in a Windows environment and
-tested there. Both the SendInput tray helper and the TSF service use the same Node helper protocol,
-so the engine and provider selection do not change. Elevated applications and some raw-input
-applications remain outside SendInput's reach until the TSF DLL is validated and installed on
-Windows.
+The shared Node helper owns provider selection, recording start/stop, transcription,
+hotwords/VAD and the selection hold. No engine or model logic is Windows-specific.
 
-Settings stay in `%APPDATA%\dsh-speech-ime\config.json`; the shared machine settings remain
-`<dataRoot>\config.json` written by the plugin.
+## Ownership and preview
+
+- The tray’s global hook is the only hotkey source. The TSF service never eats ordinary
+  keys; while a preview is pending the tray hook swallows Enter (confirm) and Esc (cancel).
+- Event delivery is single-owner: the last TSF connection reporting a focused document
+  becomes `tsfOwner` and receives text-bearing events directly with `tsfOwner:true`; the
+  tray receives the same events with `owner:"tsf"` and does not SendInput them. If that
+  connection closes, or the service reports focus false, events are plain broadcasts again.
+- With `autoCommit` off the TSF path shows the preview text as a real composition; the
+  SendInput path shows a small topmost no-activate preview window near the cursor with the
+  same Enter/Esc hints. Recording/transcribing/preparing states are shown in TSF composition
+  and the tray tooltip. Windows uses no notify-send/busctl.
+
+## Installer independence
+
+- The installer sets `CloseApplications=no` and `RestartApplications=no`: Inno Setup never
+  uses Windows Restart Manager to scan, prompt about, or close applications. It does not
+  touch DeepSeek Harness, its backend processes, or other apps. `SetupLogging=yes` writes a
+  Setup log under `%TEMP%` for verification.
+- `PrepareToInstall` extracts and runs `dsh-speech-ime-install-cleanup.exe` from `{tmp}`. The
+  helper terminates only processes whose full executable path is under `{app}` (the tray, its
+  bundled `node.exe`, `wasapi-recorder.exe` and its bundled `g9n9n-helper.exe`). It never
+  matches by image name, so a DSH-owned `node.exe` or the separate DSH plugin-owned
+  `g9n9n-helper.exe` (under another directory) is left running.
+- The in-proc TSF DLL uses a per-build content-hashed filename
+  (`dsh-speech-ime-tsf-<sha256 first 16>.dll`). It lives in `ime/dist/windows/bin` rather than
+  the `root\*` wildcard and is copied separately with `onlyifdoesntexist ignoreversion`:
+  a new build gets a new filename, so it never overwrites a DLL that other running apps may
+  still have loaded; reinstalling the same build skips the already-present identical file
+  instead of attempting `DeleteFile`. `regsvr32` points the COM/TSF registration at the new
+  hashed DLL. Existing apps keep their old in-memory copy until they restart on their own.
+  Previously installed `dsh-speech-ime-tsf.dll` / `dsh-speech-ime-tsf-v2.dll` files are left
+  untouched during an upgrade.
+- The standalone payload bundles Node and its 25-package runtime dependency closure; it has no
+  DeepSeek Harness executable, asar, or peer-host libraries. The installer writes its own
+  files under `{app}` and its own COM/TSF/uninstall entries only.
+
+## Floating microphone button
+
+The tray helper also owns a small topmost no-activate microphone button (30 px logical by
+default at 96 DPI, scaled with the system DPI; no taskbar entry). It is shown by default at
+the lower-right of the work area and can be dragged. The size is configurable from the Web
+settings page's **语音输入设置** card as **悬浮球大小（仅 Windows）** (slider 20–64 px, default 30):
+the value is stored as `floatingMicSize` in the IME's own `config.json`, published in the
+`hello`/`settings` events, and applied live by the tray (center-anchored, rounded region
+rebuilt, current icon repainted). Left click sends
+`{"type":"toggle-dictation"}` on the helper pipe: idle starts local recording, recording stops
+and transcribes. This uses `ImeSession.toggleLocalDictation()` and is independent of the
+hotkey’s hold/toggle setting. While a preview is pending, left click confirms it. Right click
+opens a popup menu with state-sensitive items at the top (取消录音 while recording; 确认上屏 /
+取消预览 while previewing), followed by 设置..., 隐藏/显示麦克风悬浮窗, 打开配置目录 and 退出. The
+menu does not call `SetForegroundWindow` for the floating button, so it never takes focus and the
+previously focused app (and the TSF owner decision) stays intact. Click commands are queued to
+a dedicated writer thread and a separate write-only helper connection: the tray never performs
+synchronous `WriteFile` on the handle that its reader thread has blocked in `ReadFile` (Windows
+serializes non-overlapped named-pipe I/O per handle, which previously froze the tray on click).
+The writer connection is marked `{"type":"writer"}` so the helper does not broadcast events to it.
+
+State is shown by the button icon: blue microphone = idle, red with a stop badge = recording,
+grey = preparing/transcribing, green with a check = preview. The tray menu has a
+**显示/隐藏麦克风悬浮窗** item (the visibility resets to shown on the next tray start). The icon
+variants live in `ime/windows/resources/` and are embedded through `app.rc`.
+
+## Build and verification
+
+Requirements on the Windows build host: Node + pnpm, Visual Studio Build Tools with the
+C++ workload, Windows SDK (C++/WinRT headers), CMake, and Inno Setup 6 for the installer.
+
+```powershell
+pnpm install
+node ime/build-windows-package.mjs   # staging payload: ime/dist/windows/root
+& "$env:LOCALAPPDATA\Programs\Inno Setup 6\ISCC.exe" ime/windows/installer.iss
+```
+
+The tray, TSF DLL, recorder and remote helper compile on this Windows host. `pnpm typecheck`,
+`pnpm build:ime`, the Windows remote tests and the IME helper tests were run here; the
+installer was compiled with Inno Setup 6.7.3. Installation and real-app TSF composition/
+microphone/remote validation are left to the user's install test (this task did not install
+or register the input method into the system).
+
+Known limits: TSF composition support varies by host application; 26.2 ETW requires the
+one-time administrator registry settings and a Bluetooth adapter restart (the settings page
+shows the exact copied command); only x64 is packaged; the WASAPI recorder always opens the
+default capture endpoint (no per-IME microphone picker yet).

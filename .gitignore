@@ -6,4 +6,5 @@ node_modules/
 .dsh-code-index/
 mimo-v2.5-asr-gguf/
 ime/dist/
+ime/windows/dist/
 /build/

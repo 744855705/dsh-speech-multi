@@ -56,7 +56,7 @@ MiMo-V2.5-ASR 的 Hugging Face 模型卡（下载日期 2026-12-16，文本见 `
 ## G9N9N remote controller host code
 
 `ime/remote/host/` and `ime/remote/shared/` contain code adapted from
-[`dsh-g9n9n-remote`](https://github.com/744855705/dsh-g9n9n-remote) version `0.3.0-rc.3.0.1`,
+[`dsh-g9n9n-remote`](https://github.com/744855705/dsh-g9n9n-remote) version `0.3.0-rc.4.0.1` (commit `dbae54a`),
 licensed under the Apache License, Version 2.0 (Copyright 2026 744855705). The adapted copy keeps
 the device protocol, platform transports, voice/key sessions and settings-page geometry; the DSH
 client routes, DOM key actions and official-speech transcriber are not included. It is packaged

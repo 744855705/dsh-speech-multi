@@ -23,6 +23,7 @@ import type { ImeSettings } from './settings.ts'
 import { readImeSettings } from './settings.ts'
 import { writeImeSettings } from './settings.ts'
 import type { TriggerEvent, TriggerHub } from './triggers.ts'
+import type { WindowsHotkeySpec } from './hotkey-spec.ts'
 
 /** Events the session sends to its UI (addon or CLI). */
 export type ImeSessionEvent =
@@ -32,7 +33,7 @@ export type ImeSessionEvent =
   | { readonly type: 'error'; readonly message: string; readonly code?: string }
   | { readonly type: 'providers'; readonly selected: string; readonly providers: readonly { readonly id: string; readonly name: string; readonly device: string }[] }
   | { readonly type: 'prepare'; readonly providerId: string; readonly preparation: unknown }
-  | { readonly type: 'settings'; readonly settings: { readonly hotkey: string; readonly triggerMode: 'hold' | 'toggle'; readonly autoCommit: boolean; readonly language: string } }
+  | { readonly type: 'settings'; readonly settings: { readonly hotkey: string; readonly triggerMode: 'hold' | 'toggle'; readonly autoCommit: boolean; readonly language: string; readonly floatingMicSize: number; readonly hotkeySpec?: WindowsHotkeySpec | null } }
 
 /** Options for creating a session. */
 export interface ImeSessionOptions {
@@ -541,6 +542,7 @@ export class ImeSession {
         triggerMode: incoming.triggerMode,
         autoCommit: incoming.autoCommit,
         language: incoming.language,
+        floatingMicSize: incoming.floatingMicSize,
       },
     })
   }

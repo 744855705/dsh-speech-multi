@@ -1,13 +1,12 @@
 /*
- * Minimal TSF text service for route C's second step.
+ * Windows TSF text service for the DSH speech input method.
  *
- * The service is a COM in-proc server that registers a language profile, captures the trigger key
- * through ITfKeyEventSink, and connects to the same Node helper named pipe as the SendInput tray
- * helper. Helper deliveries are polled from a hidden window timer on the TSF UI thread, so the
- * synchronous edit session that inserts committed text stays on the thread that owns the document.
- *
- * Preview composition is intentionally not part of this first TSF step; when auto-commit is off,
- * the helper still waits for confirm/cancel, but this service cannot display the preview text.
+ * The tray helper owns the global hotkey and starts the shared Node IME helper.
+ * This COM in-proc service is the text input processor: it mirrors helper state
+ * into an ITfComposition (recording/transcribing states and the optional preview)
+ * and inserts the final transcript through the focused TSF context. It consumes
+ * no keys; the tray low-level hook is the single hotkey source, and the helper
+ * marks events sent to the TSF connection that currently owns the focused context.
  */
 #define NOMINMAX
 #define _WIN32_WINNT 0x0600
@@ -19,6 +18,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <functional>
 #include <string>
 #include <utility>
 
@@ -34,8 +34,8 @@ constexpr LANGID kLanguage = 0x0804; // zh-CN
 const GUID kServiceClsid = {0x4f0d7a2b, 0x2c71, 0x4e5a, {0x9b, 0x4c, 0x3a, 0x1f, 0x8e, 0x76, 0x2d, 0x41}};
 const GUID kProfileGuid = {0x8a3f1c64, 0x7b90, 0x4d12, {0xa4, 0x1e, 0x5c, 0x9d, 0x63, 0xb2, 0x0f, 0x58}};
 
-// TSF class identifiers. Trying to link CLSID_TF_* through Wine's import libraries is not portable;
-// these values are the documented TSF coclass identities.
+// TSF class identifiers (documented coclass identities; linking CLSID_TF_* through Wine's
+// import libraries was not portable for the cross-platform compile check).
 const CLSID kClsidInputProcessorProfiles = {0x33c53a50, 0xf456, 0x4884, {0xb0, 0x49, 0x85, 0xfd, 0x64, 0x3e, 0xcf, 0xed}};
 const CLSID kClsidCategoryMgr = {0xa4b544a1, 0x438d, 0x4b41, {0x93, 0x25, 0x86, 0x95, 0x23, 0xe2, 0xd6, 0xc7}};
 const GUID kGuidTfcatTipKeyboard = {0x34745c63, 0xb2f0, 0x4784, {0x8b, 0x67, 0x5e, 0x12, 0xc8, 0x70, 0x1a, 0x31}};
@@ -43,17 +43,10 @@ const GUID kGuidTfcatTipKeyboard = {0x34745c63, 0xb2f0, 0x4784, {0x8b, 0x67, 0x5
 HINSTANCE gInstance = nullptr;
 volatile LONG gObjectCount = 0;
 
-std::string utf8FromWide(const std::wstring &value) {
-    if (value.empty()) return {};
-    const int size = WideCharToMultiByte(CP_UTF8, 0, value.data(), static_cast<int>(value.size()), nullptr, 0, nullptr, nullptr);
-    std::string out(static_cast<size_t>(size), '\0');
-    WideCharToMultiByte(CP_UTF8, 0, value.data(), static_cast<int>(value.size()), out.data(), size, nullptr, nullptr);
-    return out;
-}
-
 std::wstring wideFromUtf8(const std::string &value) {
     if (value.empty()) return {};
     const int size = MultiByteToWideChar(CP_UTF8, 0, value.data(), static_cast<int>(value.size()), nullptr, 0);
+    if (size <= 0) return {};
     std::wstring out(static_cast<size_t>(size), L'\0');
     MultiByteToWideChar(CP_UTF8, 0, value.data(), static_cast<int>(value.size()), out.data(), size);
     return out;
@@ -91,7 +84,10 @@ std::string jsonString(const std::string &line, const char *field) {
                     else if (h >= 'A' && h <= 'F') code |= static_cast<unsigned int>(h - 'A' + 10);
                 }
                 const wchar_t wide[1] = {static_cast<wchar_t>(code)};
-                out += utf8FromWide(std::wstring(wide, 1));
+                const int size = WideCharToMultiByte(CP_UTF8, 0, wide, 1, nullptr, 0, nullptr, nullptr);
+                std::string utf8(static_cast<size_t>(size), '\0');
+                WideCharToMultiByte(CP_UTF8, 0, wide, 1, utf8.data(), size, nullptr, nullptr);
+                out += utf8;
                 break;
             }
             default: out.push_back(escaped); break;
@@ -100,15 +96,20 @@ std::string jsonString(const std::string &line, const char *field) {
     return out;
 }
 
-/** One edit session that inserts the helper's committed text at the current selection. */
-class InsertTextEditSession final : public ITfEditSession {
+bool jsonBool(const std::string &line, const char *field) {
+    return line.find(std::string("\"") + field + "\":true") != std::string::npos;
+}
+
+/** One edit session that runs a lambda on the thread that owns the focused context. */
+class EditSession final : public ITfEditSession {
 public:
-    InsertTextEditSession(ITfContext *context, std::wstring text)
-        : context_(context), text_(std::move(text)) {
+    using Body = std::function<HRESULT(ITfContext *, TfEditCookie)>;
+
+    EditSession(ITfContext *context, Body body) : context_(context), body_(std::move(body)) {
         if (context_ != nullptr) context_->AddRef();
     }
 
-    ~InsertTextEditSession() {
+    ~EditSession() {
         if (context_ != nullptr) context_->Release();
     }
 
@@ -134,36 +135,18 @@ public:
     }
 
     HRESULT STDMETHODCALLTYPE DoEditSession(TfEditCookie ec) override {
-        if (context_ == nullptr || text_.empty()) return S_OK;
-        ITfInsertAtSelection *insert = nullptr;
-        HRESULT hr = context_->QueryInterface(IID_ITfInsertAtSelection, reinterpret_cast<void **>(&insert));
-        if (SUCCEEDED(hr) && insert != nullptr) {
-            ITfRange *range = nullptr;
-            hr = insert->InsertTextAtSelection(ec, 0, text_.c_str(), static_cast<LONG>(text_.size()), &range);
-            if (range != nullptr) range->Release();
-            insert->Release();
-            if (SUCCEEDED(hr)) return hr;
-        }
-        TF_SELECTION selection{};
-        ULONG fetched = 0;
-        hr = context_->GetSelection(ec, TF_DEFAULT_SELECTION, 1, &selection, &fetched);
-        if (SUCCEEDED(hr) && fetched == 1 && selection.range != nullptr) {
-            hr = selection.range->SetText(ec, 0, text_.c_str(), static_cast<LONG>(text_.size()));
-            if (SUCCEEDED(hr)) selection.range->Collapse(ec, TF_ANCHOR_END);
-            selection.range->Release();
-        }
-        return hr;
+        return body_ ? body_(context_, ec) : S_OK;
     }
 
 private:
     LONG references_ = 1;
     ITfContext *context_;
-    std::wstring text_;
+    Body body_;
 };
 
 class DshTextService final : public ITfTextInputProcessor,
                              public ITfThreadMgrEventSink,
-                             public ITfKeyEventSink {
+                             public ITfCompositionSink {
 public:
     DshTextService() {
         InterlockedIncrement(&gObjectCount);
@@ -182,8 +165,8 @@ public:
             *ppv = static_cast<ITfTextInputProcessor *>(this);
         } else if (IsEqualIID(riid, IID_ITfThreadMgrEventSink)) {
             *ppv = static_cast<ITfThreadMgrEventSink *>(this);
-        } else if (IsEqualIID(riid, IID_ITfKeyEventSink)) {
-            *ppv = static_cast<ITfKeyEventSink *>(this);
+        } else if (IsEqualIID(riid, IID_ITfCompositionSink)) {
+            *ppv = static_cast<ITfCompositionSink *>(this);
         } else {
             return E_NOINTERFACE;
         }
@@ -214,12 +197,6 @@ public:
             source->AdviseSink(IID_ITfThreadMgrEventSink, static_cast<ITfThreadMgrEventSink *>(this), &threadSinkCookie_);
             source->Release();
         }
-        ITfKeystrokeMgr *keystroke = nullptr;
-        if (SUCCEEDED(threadMgr_->QueryInterface(IID_ITfKeystrokeMgr, reinterpret_cast<void **>(&keystroke))) && keystroke != nullptr) {
-            keystroke->AdviseKeyEventSink(clientId_, static_cast<ITfKeyEventSink *>(this), TRUE);
-            keystroke->Release();
-            keySinkAdvised_ = true;
-        }
 
         WNDCLASSW windowClass{};
         windowClass.lpfnWndProc = &DshTextService::windowProc;
@@ -231,6 +208,7 @@ public:
             SetWindowLongPtrW(window_, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(this));
             SetTimer(window_, 1, 100, nullptr);
         }
+        refreshFocus();
         return S_OK;
     }
 
@@ -242,72 +220,23 @@ public:
     // ITfThreadMgrEventSink
     HRESULT STDMETHODCALLTYPE OnInitDocumentMgr(ITfDocumentMgr *) override { return S_OK; }
     HRESULT STDMETHODCALLTYPE OnUninitDocumentMgr(ITfDocumentMgr *) override { return S_OK; }
-    HRESULT STDMETHODCALLTYPE OnSetFocus(ITfDocumentMgr *, ITfDocumentMgr *) override { return S_OK; }
+    HRESULT STDMETHODCALLTYPE OnSetFocus(ITfDocumentMgr *, ITfDocumentMgr *) override {
+        refreshFocus();
+        return S_OK;
+    }
     HRESULT STDMETHODCALLTYPE OnPushContext(ITfContext *) override { return S_OK; }
     HRESULT STDMETHODCALLTYPE OnPopContext(ITfContext *) override { return S_OK; }
 
-    // ITfKeyEventSink
-    HRESULT STDMETHODCALLTYPE OnSetFocus(BOOL foreground) override {
-        if (!foreground && hotkeyDown_) {
-            hotkeyDown_ = false;
-            sendTrigger("release");
+    // ITfCompositionSink
+    HRESULT STDMETHODCALLTYPE OnCompositionTerminated(TfEditCookie, ITfComposition *composition) override {
+        if (composition_ != nullptr && composition == composition_) {
+            composition_->Release();
+            composition_ = nullptr;
         }
-        return S_OK;
-    }
-
-    HRESULT STDMETHODCALLTYPE OnTestKeyDown(ITfContext *, WPARAM wParam, LPARAM, BOOL *pfEaten) override {
-        if (pfEaten == nullptr) return E_POINTER;
-        *pfEaten = shouldEat(wParam) ? TRUE : FALSE;
-        return S_OK;
-    }
-
-    HRESULT STDMETHODCALLTYPE OnTestKeyUp(ITfContext *, WPARAM wParam, LPARAM, BOOL *pfEaten) override {
-        if (pfEaten == nullptr) return E_POINTER;
-        *pfEaten = (hotkeyDown_ && wParam == VK_SPACE) || eatenKey_ == wParam ? TRUE : FALSE;
-        return S_OK;
-    }
-
-    HRESULT STDMETHODCALLTYPE OnKeyDown(ITfContext *, WPARAM wParam, LPARAM, BOOL *pfEaten) override {
-        if (pfEaten == nullptr) return E_POINTER;
-        *pfEaten = FALSE;
-        if (wParam == VK_SPACE && hotkeyModifiers()) {
-            if (!hotkeyDown_) {
-                hotkeyDown_ = true;
-                sendTrigger("press");
-            }
-            *pfEaten = TRUE;
-            return S_OK;
+        if (compositionContext_ != nullptr) {
+            compositionContext_->Release();
+            compositionContext_ = nullptr;
         }
-        if (state_ == "preview" && (wParam == VK_RETURN || wParam == VK_ESCAPE)) {
-            sendTrigger(wParam == VK_RETURN ? "confirm" : "cancel");
-            eatenKey_ = wParam;
-            *pfEaten = TRUE;
-            return S_OK;
-        }
-        if (state_ == "recording" && wParam == VK_ESCAPE) {
-            sendTrigger("cancel");
-            eatenKey_ = wParam;
-            *pfEaten = TRUE;
-        }
-        return S_OK;
-    }
-
-    HRESULT STDMETHODCALLTYPE OnKeyUp(ITfContext *, WPARAM wParam, LPARAM, BOOL *pfEaten) override {
-        if (pfEaten == nullptr) return E_POINTER;
-        *pfEaten = FALSE;
-        if (wParam == VK_SPACE && hotkeyDown_) {
-            hotkeyDown_ = false;
-            sendTrigger("release");
-            *pfEaten = TRUE;
-        } else if (eatenKey_ == wParam) {
-            eatenKey_ = 0;
-            *pfEaten = TRUE;
-        }
-        return S_OK;
-    }
-
-    HRESULT STDMETHODCALLTYPE OnPreservedKey(ITfContext *, REFGUID, BOOL *pfEaten) override {
-        if (pfEaten != nullptr) *pfEaten = FALSE;
         return S_OK;
     }
 
@@ -321,24 +250,13 @@ private:
         return DefWindowProcW(window, message, wParam, lParam);
     }
 
-    bool hotkeyModifiers() const {
-        return (GetKeyState(VK_CONTROL) & 0x8000) != 0 && (GetKeyState(VK_MENU) & 0x8000) != 0;
-    }
-
-    bool shouldEat(WPARAM wParam) const {
-        if (wParam == VK_SPACE && hotkeyModifiers()) return true;
-        if (state_ == "preview" && (wParam == VK_RETURN || wParam == VK_ESCAPE)) return true;
-        if (state_ == "recording" && wParam == VK_ESCAPE) return true;
-        return false;
-    }
-
     void deactivate() {
         if (window_ != nullptr) {
             KillTimer(window_, 1);
             DestroyWindow(window_);
             window_ = nullptr;
         }
-        closePipe();
+        cancelComposition();
         if (threadMgr_ != nullptr) {
             if (threadSinkCookie_ != 0) {
                 ITfSource *source = nullptr;
@@ -348,21 +266,13 @@ private:
                 }
                 threadSinkCookie_ = 0;
             }
-            if (keySinkAdvised_) {
-                ITfKeystrokeMgr *keystroke = nullptr;
-                if (SUCCEEDED(threadMgr_->QueryInterface(IID_ITfKeystrokeMgr, reinterpret_cast<void **>(&keystroke))) && keystroke != nullptr) {
-                    keystroke->UnadviseKeyEventSink(clientId_);
-                    keystroke->Release();
-                }
-                keySinkAdvised_ = false;
-            }
+            sendFocus(false);
             threadMgr_->Release();
             threadMgr_ = nullptr;
         }
         clientId_ = 0;
-        hotkeyDown_ = false;
-        eatenKey_ = 0;
         state_ = "idle";
+        closePipe();
     }
 
     void tryConnect() {
@@ -372,6 +282,7 @@ private:
         pipe_ = pipe;
         buffer_.clear();
         writeLine("{\"type\":\"hello\"}");
+        refreshFocus();
     }
 
     void closePipe() {
@@ -380,6 +291,7 @@ private:
             pipe_ = INVALID_HANDLE_VALUE;
         }
         buffer_.clear();
+        reportedFocus_ = false;
     }
 
     void writeLine(const std::string &line) {
@@ -392,13 +304,207 @@ private:
         }
     }
 
-    void sendTrigger(const char *action) {
-        writeLine(std::string("{\"type\":\"trigger\",\"action\":\"") + action + "\"}");
+    void sendFocus(bool focused) {
+        writeLine(std::string("{\"type\":\"tsf-focus\",\"focused\":") + (focused ? "true" : "false") + "}");
+    }
+
+    void refreshFocus() {
+        bool focused = false;
+        if (threadMgr_ != nullptr) {
+            ITfDocumentMgr *document = nullptr;
+            if (SUCCEEDED(threadMgr_->GetFocus(&document)) && document != nullptr) {
+                focused = true;
+                document->Release();
+            }
+        }
+        // Thread focus alone is not enough: another app may have the foreground while
+        // this thread still retains its focused document. Only claim when this TSF
+        // thread also owns the foreground window, otherwise the tray would skip
+        // SendInput for a commit this service then never inserts.
+        if (focused) {
+            HWND foreground = GetForegroundWindow();
+            if (foreground == nullptr) {
+                focused = false;
+            } else {
+                DWORD processId = 0;
+                focused = GetWindowThreadProcessId(foreground, &processId) == GetCurrentThreadId();
+            }
+        }
+        if (focused == reportedFocus_) return;
+        reportedFocus_ = focused;
+        sendFocus(focused);
+    }
+
+    bool requestEdit(const EditSession::Body &body) {
+        if (threadMgr_ == nullptr) return false;
+        ITfDocumentMgr *document = nullptr;
+        if (FAILED(threadMgr_->GetFocus(&document)) || document == nullptr) return false;
+        ITfContext *context = nullptr;
+        const HRESULT contextResult = document->GetTop(&context);
+        document->Release();
+        if (FAILED(contextResult) || context == nullptr) return false;
+        auto *session = new EditSession(context, body);
+        HRESULT editResult = E_FAIL;
+        const HRESULT requested = context->RequestEditSession(clientId_, session, TF_ES_SYNC | TF_ES_READWRITE, &editResult);
+        session->Release();
+        context->Release();
+        return SUCCEEDED(requested) && SUCCEEDED(editResult);
+    }
+
+    HRESULT startComposition(TfEditCookie ec, ITfContext *context, const std::wstring &text) {
+        ITfInsertAtSelection *insert = nullptr;
+        HRESULT hr = context->QueryInterface(IID_ITfInsertAtSelection, reinterpret_cast<void **>(&insert));
+        if (FAILED(hr) || insert == nullptr) return hr;
+        ITfRange *range = nullptr;
+        hr = insert->InsertTextAtSelection(ec, TF_IAS_QUERYONLY, nullptr, 0, &range);
+        insert->Release();
+        if (FAILED(hr) || range == nullptr) {
+            if (range != nullptr) range->Release();
+            return hr;
+        }
+        ITfContextComposition *contextComposition = nullptr;
+        hr = context->QueryInterface(IID_ITfContextComposition, reinterpret_cast<void **>(&contextComposition));
+        if (FAILED(hr) || contextComposition == nullptr) {
+            range->Release();
+            return hr;
+        }
+        ITfComposition *composition = nullptr;
+        hr = contextComposition->StartComposition(ec, range, static_cast<ITfCompositionSink *>(this), &composition);
+        contextComposition->Release();
+        range->Release();
+        if (FAILED(hr) || composition == nullptr) return hr;
+
+        composition_ = composition;
+        context->AddRef();
+        compositionContext_ = context;
+
+        ITfRange *compositionRange = nullptr;
+        hr = composition_->GetRange(&compositionRange);
+        if (SUCCEEDED(hr) && compositionRange != nullptr) {
+            hr = compositionRange->SetText(ec, 0, text.c_str(), static_cast<LONG>(text.size()));
+            if (SUCCEEDED(hr)) compositionRange->Collapse(ec, TF_ANCHOR_END);
+            compositionRange->Release();
+        }
+        return hr;
+    }
+
+    void showComposition(const std::wstring &text) {
+        if (text.empty()) return;
+        requestEdit([this, text](ITfContext *context, TfEditCookie ec) -> HRESULT {
+            if (composition_ != nullptr && compositionContext_ != context) return S_OK;
+            if (composition_ != nullptr) {
+                ITfRange *range = nullptr;
+                HRESULT hr = composition_->GetRange(&range);
+                if (FAILED(hr) || range == nullptr) return hr;
+                hr = range->SetText(ec, 0, text.c_str(), static_cast<LONG>(text.size()));
+                if (SUCCEEDED(hr)) range->Collapse(ec, TF_ANCHOR_END);
+                range->Release();
+                return hr;
+            }
+            return startComposition(ec, context, text);
+        });
+    }
+
+    HRESULT insertAtSelection(TfEditCookie ec, ITfContext *context, const std::wstring &text) {
+        ITfInsertAtSelection *insert = nullptr;
+        HRESULT hr = context->QueryInterface(IID_ITfInsertAtSelection, reinterpret_cast<void **>(&insert));
+        if (SUCCEEDED(hr) && insert != nullptr) {
+            ITfRange *range = nullptr;
+            hr = insert->InsertTextAtSelection(ec, 0, text.c_str(), static_cast<LONG>(text.size()), &range);
+            if (range != nullptr) range->Release();
+            insert->Release();
+            if (SUCCEEDED(hr)) return hr;
+        }
+        TF_SELECTION selection{};
+        ULONG fetched = 0;
+        hr = context->GetSelection(ec, TF_DEFAULT_SELECTION, 1, &selection, &fetched);
+        if (SUCCEEDED(hr) && fetched == 1 && selection.range != nullptr) {
+            hr = selection.range->SetText(ec, 0, text.c_str(), static_cast<LONG>(text.size()));
+            if (SUCCEEDED(hr)) selection.range->Collapse(ec, TF_ANCHOR_END);
+            selection.range->Release();
+        }
+        return hr;
+    }
+
+    void commitText(const std::wstring &text) {
+        if (text.empty()) {
+            cancelComposition();
+            return;
+        }
+        requestEdit([this, text](ITfContext *context, TfEditCookie ec) -> HRESULT {
+            if (composition_ != nullptr && compositionContext_ == context) {
+                HRESULT hr = S_OK;
+                ITfRange *range = nullptr;
+                if (SUCCEEDED(composition_->GetRange(&range)) && range != nullptr) {
+                    hr = range->SetText(ec, 0, text.c_str(), static_cast<LONG>(text.size()));
+                    if (SUCCEEDED(hr)) range->Collapse(ec, TF_ANCHOR_END);
+                    range->Release();
+                }
+                ITfComposition *composition = composition_;
+                composition_ = nullptr;
+                if (compositionContext_ != nullptr) {
+                    compositionContext_->Release();
+                    compositionContext_ = nullptr;
+                }
+                const HRESULT ended = composition->EndComposition(ec);
+                composition->Release();
+                return FAILED(hr) ? hr : ended;
+            }
+            return insertAtSelection(ec, context, text);
+        });
+    }
+
+    void cancelComposition() {
+        if (composition_ == nullptr) return;
+        requestEdit([this](ITfContext *context, TfEditCookie ec) -> HRESULT {
+            if (composition_ == nullptr || compositionContext_ != context) return S_OK;
+            ITfRange *range = nullptr;
+            if (SUCCEEDED(composition_->GetRange(&range)) && range != nullptr) {
+                range->SetText(ec, 0, L"", 0);
+                range->Collapse(ec, TF_ANCHOR_END);
+                range->Release();
+            }
+            ITfComposition *composition = composition_;
+            composition_ = nullptr;
+            if (compositionContext_ != nullptr) {
+                compositionContext_->Release();
+                compositionContext_ = nullptr;
+            }
+            const HRESULT hr = composition->EndComposition(ec);
+            composition->Release();
+            return hr;
+        });
+    }
+
+    void showState(const std::string &state) {
+        if (state == "recording") showComposition(L"● 录音中… 松开结束");
+        else if (state == "transcribing") showComposition(L"… 识别中");
+        else if (state == "loading" || state == "preparing") showComposition(L"… 准备中");
+        else if (state == "idle") cancelComposition();
+    }
+
+    void handleLine(const std::string &line) {
+        const std::string type = jsonString(line, "type");
+        if (type != "state" && type != "preview" && type != "commit") return;
+        // Only the TSF connection that reported the focused context acts on the
+        // text-bearing events; the helper sends it with tsfOwner:true.
+        if (!jsonBool(line, "tsfOwner")) return;
+        if (type == "state") {
+            state_ = jsonString(line, "state");
+            showState(state_);
+        } else if (type == "preview") {
+            state_ = "preview";
+            showComposition(wideFromUtf8(jsonString(line, "text")));
+        } else if (type == "commit") {
+            state_ = "idle";
+            commitText(wideFromUtf8(jsonString(line, "text")));
+        }
     }
 
     void pollHelper() {
         if (pipe_ == INVALID_HANDLE_VALUE) tryConnect();
         if (pipe_ == INVALID_HANDLE_VALUE) return;
+        refreshFocus();
         DWORD available = 0;
         if (!PeekNamedPipe(pipe_, nullptr, 0, nullptr, &available, nullptr)) {
             closePipe();
@@ -424,46 +530,17 @@ private:
         buffer_.erase(0, position);
     }
 
-    void handleLine(const std::string &line) {
-        const std::string type = jsonString(line, "type");
-        if (type == "state") {
-            state_ = jsonString(line, "state");
-        } else if (type == "preview") {
-            state_ = "preview";
-        } else if (type == "commit") {
-            state_ = "idle";
-            commitText(wideFromUtf8(jsonString(line, "text")));
-        } else if (type == "error") {
-            state_ = "idle";
-        }
-    }
-
-    void commitText(const std::wstring &text) {
-        if (text.empty() || threadMgr_ == nullptr) return;
-        ITfDocumentMgr *document = nullptr;
-        if (FAILED(threadMgr_->GetFocus(&document)) || document == nullptr) return;
-        ITfContext *context = nullptr;
-        const HRESULT contextResult = document->GetTop(&context);
-        document->Release();
-        if (FAILED(contextResult) || context == nullptr) return;
-        auto *session = new InsertTextEditSession(context, text);
-        HRESULT sessionResult = E_FAIL;
-        context->RequestEditSession(clientId_, session, TF_ES_SYNC | TF_ES_READWRITE, &sessionResult);
-        session->Release();
-        context->Release();
-    }
-
     LONG references_ = 1;
     ITfThreadMgr *threadMgr_ = nullptr;
     TfClientId clientId_ = 0;
     DWORD threadSinkCookie_ = 0;
-    bool keySinkAdvised_ = false;
     HWND window_ = nullptr;
     HANDLE pipe_ = INVALID_HANDLE_VALUE;
     std::string buffer_;
     std::string state_ = "idle";
-    bool hotkeyDown_ = false;
-    WPARAM eatenKey_ = 0;
+    bool reportedFocus_ = false;
+    ITfComposition *composition_ = nullptr;
+    ITfContext *compositionContext_ = nullptr;
 };
 
 class DshClassFactory final : public IClassFactory {
@@ -534,35 +611,38 @@ HRESULT registerService() {
     const HRESULT initialized = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
     wchar_t modulePath[MAX_PATH]{};
     if (GetModuleFileNameW(gInstance, modulePath, MAX_PATH) == 0) return HRESULT_FROM_WIN32(GetLastError());
+    std::wstring profileIcon(modulePath);
+    const size_t moduleSlash = profileIcon.find_last_of(L"\\/");
+    if (moduleSlash != std::wstring::npos) profileIcon.resize(moduleSlash + 1);
+    profileIcon += L"dsh-speech-ime.ico";
     const std::wstring clsid = guidToString(kServiceClsid);
     const std::wstring clsidKey = L"CLSID\\" + clsid;
     HRESULT hr = writeRegistryString(HKEY_CLASSES_ROOT, clsidKey, nullptr, kDescription);
     if (SUCCEEDED(hr)) hr = writeRegistryString(HKEY_CLASSES_ROOT, clsidKey + L"\\InprocServer32", nullptr, modulePath);
     if (SUCCEEDED(hr)) hr = writeRegistryString(HKEY_CLASSES_ROOT, clsidKey + L"\\InprocServer32", L"ThreadingModel", L"Apartment");
 
+    // ITfInputProcessorProfiles::Register tells the input processor registry about the class;
+    // the profile manager adds the zh-CN keyboard profile itself.
+    ITfInputProcessorProfiles *legacy = nullptr;
+    HRESULT legacyResult = E_FAIL;
+    if (SUCCEEDED(CoCreateInstance(kClsidInputProcessorProfiles, nullptr, CLSCTX_INPROC_SERVER,
+                                   IID_ITfInputProcessorProfiles, reinterpret_cast<void **>(&legacy))) && legacy != nullptr) {
+        legacyResult = legacy->Register(kServiceClsid);
+        const HRESULT added = legacy->AddLanguageProfile(kServiceClsid, kLanguage, kProfileGuid, kDescription,
+                                                          static_cast<ULONG>(wcslen(kDescription)), profileIcon.c_str(), static_cast<ULONG>(profileIcon.size()), 0);
+        if (SUCCEEDED(added) || SUCCEEDED(legacyResult)) legacyResult = S_OK;
+        legacy->Release();
+    }
+
     HRESULT profileResult = E_FAIL;
     ITfInputProcessorProfileMgr *profiles = nullptr;
     if (SUCCEEDED(CoCreateInstance(kClsidInputProcessorProfiles, nullptr, CLSCTX_INPROC_SERVER,
                                    IID_ITfInputProcessorProfileMgr, reinterpret_cast<void **>(&profiles))) && profiles != nullptr) {
         profileResult = profiles->RegisterProfile(kServiceClsid, kLanguage, kProfileGuid, kDescription,
-                                                   static_cast<ULONG>(wcslen(kDescription)), nullptr, 0, 0, nullptr, 0, TRUE, 0);
+                                                   static_cast<ULONG>(wcslen(kDescription)), profileIcon.c_str(), static_cast<ULONG>(profileIcon.size()), 0, nullptr, 0, TRUE, 0);
         profiles->Release();
     }
-    if (FAILED(profileResult)) {
-        // The profile manager is the Windows 8+ path; ITfInputProcessorProfiles keeps older hosts
-        // registerable as well.
-        ITfInputProcessorProfiles *legacy = nullptr;
-        if (SUCCEEDED(CoCreateInstance(kClsidInputProcessorProfiles, nullptr, CLSCTX_INPROC_SERVER,
-                                       IID_ITfInputProcessorProfiles, reinterpret_cast<void **>(&legacy))) && legacy != nullptr) {
-            profileResult = legacy->Register(kServiceClsid);
-            if (SUCCEEDED(profileResult)) {
-                profileResult = legacy->AddLanguageProfile(kServiceClsid, kLanguage, kProfileGuid, kDescription,
-                                                           static_cast<ULONG>(wcslen(kDescription)), nullptr, 0, 0);
-            }
-            legacy->Release();
-        }
-    }
-    if (SUCCEEDED(hr) && FAILED(profileResult)) hr = profileResult;
+    if (SUCCEEDED(hr) && FAILED(profileResult) && FAILED(legacyResult)) hr = profileResult;
     ITfCategoryMgr *categories = nullptr;
     if (SUCCEEDED(hr) && SUCCEEDED(CoCreateInstance(kClsidCategoryMgr, nullptr, CLSCTX_INPROC_SERVER,
                                                     IID_ITfCategoryMgr, reinterpret_cast<void **>(&categories))) && categories != nullptr) {
@@ -580,14 +660,13 @@ HRESULT unregisterService() {
                                    IID_ITfInputProcessorProfileMgr, reinterpret_cast<void **>(&profiles))) && profiles != nullptr) {
         profiles->UnregisterProfile(kServiceClsid, kLanguage, kProfileGuid, 0);
         profiles->Release();
-    } else {
-        ITfInputProcessorProfiles *legacy = nullptr;
-        if (SUCCEEDED(CoCreateInstance(kClsidInputProcessorProfiles, nullptr, CLSCTX_INPROC_SERVER,
-                                       IID_ITfInputProcessorProfiles, reinterpret_cast<void **>(&legacy))) && legacy != nullptr) {
-            legacy->RemoveLanguageProfile(kServiceClsid, kLanguage, kProfileGuid);
-            legacy->Unregister(kServiceClsid);
-            legacy->Release();
-        }
+    }
+    ITfInputProcessorProfiles *legacy = nullptr;
+    if (SUCCEEDED(CoCreateInstance(kClsidInputProcessorProfiles, nullptr, CLSCTX_INPROC_SERVER,
+                                   IID_ITfInputProcessorProfiles, reinterpret_cast<void **>(&legacy))) && legacy != nullptr) {
+        legacy->RemoveLanguageProfile(kServiceClsid, kLanguage, kProfileGuid);
+        legacy->Unregister(kServiceClsid);
+        legacy->Release();
     }
     ITfCategoryMgr *categories = nullptr;
     if (SUCCEEDED(CoCreateInstance(kClsidCategoryMgr, nullptr, CLSCTX_INPROC_SERVER,
@@ -611,7 +690,7 @@ BOOL WINAPI DllMain(HINSTANCE instance, DWORD reason, LPVOID) {
     return TRUE;
 }
 
-extern "C" __declspec(dllexport) HRESULT STDAPICALLTYPE DllGetClassObject(REFCLSID clsid, REFIID riid, void **ppv) {
+extern "C" HRESULT STDAPICALLTYPE DllGetClassObject(REFCLSID clsid, REFIID riid, void **ppv) {
     if (ppv == nullptr) return E_POINTER;
     *ppv = nullptr;
     if (!IsEqualCLSID(clsid, kServiceClsid)) return CLASS_E_CLASSNOTAVAILABLE;
@@ -622,14 +701,14 @@ extern "C" __declspec(dllexport) HRESULT STDAPICALLTYPE DllGetClassObject(REFCLS
     return hr;
 }
 
-extern "C" __declspec(dllexport) HRESULT STDAPICALLTYPE DllCanUnloadNow() {
+extern "C" HRESULT STDAPICALLTYPE DllCanUnloadNow() {
     return gObjectCount == 0 ? S_OK : S_FALSE;
 }
 
-extern "C" __declspec(dllexport) HRESULT STDAPICALLTYPE DllRegisterServer() {
+extern "C" HRESULT STDAPICALLTYPE DllRegisterServer() {
     return registerService();
 }
 
-extern "C" __declspec(dllexport) HRESULT STDAPICALLTYPE DllUnregisterServer() {
+extern "C" HRESULT STDAPICALLTYPE DllUnregisterServer() {
     return unregisterService();
 }

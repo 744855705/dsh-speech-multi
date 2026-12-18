@@ -115,11 +115,12 @@ export type HostEvent =
  *
  * `hid` is the ordinary device path; `log` is the recovery path for the batches
  * macOS rejects before any input API sees them, which only works once the logging
- * profile is installed. The two are worth distinguishing on the settings page: it
- * is the difference between "this remote works" and "this remote works because a
- * profile is installed"."
+ * profile is installed; `etw` is the Windows path that reads the Bluetooth
+ * stack's own ATT notifications because HID user mode drops some batches'
+ * reports. Keeping them distinct lets the settings page say which one carried
+ * the keys.
  */
-export type KeyPath = 'hid' | 'log'
+export type KeyPath = 'hid' | 'log' | 'etw'
 
 /**
  * Read one event off the wire.
@@ -194,10 +195,12 @@ export function parseHostEvent(line: string): HostEvent | null {
       const connected = typeof record.connected === 'boolean' ? record.connected : undefined
       const keys = typeof record.keys === 'boolean' ? record.keys : undefined
       const reason = typeof record.reason === 'string' ? record.reason : undefined
-      // Only the two values a platform can actually report: a host from the
-      // future naming a third path must not make this page render it.
+      // Only the values a platform can actually report: a host from the future
+      // naming another path must not make this page render it.
       const keyPath =
-        record.keyPath === 'hid' || record.keyPath === 'log' ? record.keyPath : undefined
+        record.keyPath === 'hid' || record.keyPath === 'log' || record.keyPath === 'etw'
+          ? record.keyPath
+          : undefined
       return {
         kind: 'status',
         ...(connected === undefined ? {} : { connected }),

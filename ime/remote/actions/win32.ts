@@ -7,7 +7,7 @@ import { spawn } from 'node:child_process'
 import { needs, READY, type AccessState } from '../host/platform/backend.ts'
 import type { ParsedChord } from './chord.ts'
 import type { KeyboardPlatform, Launcher, PlatformActions } from './platform.ts'
-import { windowsRemoteHelperPath, windowsRemoteHelperProblem } from '../host/platform/win32/helper.ts'
+import { windowsRemoteHelperPath, windowsRemoteHelperProblem } from '../host/platform/win32/helper-process.ts'
 
 /** Windows virtual-key codes for the canonical `KeyboardEvent.code` names. */
 export const WINDOWS_VK_CODES: Readonly<Record<string, number>> = {
@@ -161,7 +161,7 @@ class WindowsKeyInjector implements KeyboardPlatform {
     const problem = windowsRemoteHelperProblem()
     if (problem !== null) {
       return needs(problem, [
-        { label: 'Build the dsh-speech-ime-remote-helper CMake target on Windows, then check again' },
+        { label: 'Build the g9n9n-helper CMake target on Windows, then check again' },
       ])
     }
     return READY

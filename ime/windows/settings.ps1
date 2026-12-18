@@ -1,7 +1,9 @@
-# DSH speech IME settings dialog (Windows PowerShell / WinForms).
+﻿# DSH speech IME settings dialog (Windows PowerShell / WinForms).
 #
 # The tray helper launches this script from its "设置..." menu. It edits the IME's own
 # %APPDATA%\dsh-speech-ime\config.json and never touches the shared <dataRoot>\config.json.
+# Legacy fallback only: the tray's Settings... now opens the shared web settings page
+# (node entry.js settings-web). Kept UTF-8 with BOM so Windows PowerShell 5.1 can parse it.
 param()
 
 Add-Type -AssemblyName System.Windows.Forms
@@ -100,7 +102,7 @@ $vad.Checked = [bool]$settings['vadAutoStop']
 $form.Controls.Add($vad)
 
 $note = New-Object System.Windows.Forms.Label
-$note.Text = '保存后请重启托盘 helper / 输入法进程使热键与设置生效。'
+$note.Text = '保存后立即生效；helper 未运行时在下次启动时生效。'
 $note.Left = 20; $note.Top = 290; $note.Width = 470
 $note.ForeColor = [System.Drawing.Color]::DimGray
 $form.Controls.Add($note)
@@ -150,3 +152,16 @@ $directory = Split-Path -Parent $configPath
 [void][System.IO.Directory]::CreateDirectory($directory)
 $json = $settings | ConvertTo-Json -Depth 5
 [System.IO.File]::WriteAllText($configPath, $json + "`n", (New-Object System.Text.UTF8Encoding($false)))
+
+# Tell a running helper to re-read its settings (hotkey, trigger mode, ...). The
+# old dialog used to write the file without this notification, so changes only
+# applied after a restart. The helper may not be running; that is fine.
+try {
+    $pipe = New-Object System.IO.Pipes.NamedPipeClientStream('.', 'dsh-speech-ime-control', [System.IO.Pipes.PipeDirection]::InOut)
+    $pipe.Connect(1000)
+    $writer = New-Object System.IO.StreamWriter($pipe)
+    $writer.AutoFlush = $true
+    $writer.WriteLine('{"type":"reload"}')
+    $writer.Dispose()
+    $pipe.Dispose()
+} catch { }

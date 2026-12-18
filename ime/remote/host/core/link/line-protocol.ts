@@ -16,7 +16,7 @@ export interface HelperMessage {
    * The two used to be the same event, which meant a remote going to sleep looked
    * like a broken helper and had the host kill a process that was working fine.
    */
-  readonly event: 'ready' | 'frame' | 'report' | 'access' | 'ended' | 'error' | 'log'
+  readonly event: 'ready' | 'frame' | 'report' | 'access' | 'ended' | 'error' | 'log' | 'bound'
   /** Hex payload of a frame or report. */
   readonly data?: string
   /**
@@ -28,6 +28,8 @@ export interface HelperMessage {
   readonly channel?: string
   /** Bluetooth address of the remote that actually produced a frame, when known. */
   readonly address?: string
+  /** HCI connection handle, when a helper binds its GATT link to a trace. */
+  readonly handle?: number
   /** Why the helper failed, or why the link ended. */
   readonly reason?: string
   /** Input Monitoring, as the system answers it. */

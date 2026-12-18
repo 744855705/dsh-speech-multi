@@ -47,8 +47,11 @@ function dataRootFor(environment: NodeJS.ProcessEnv): string {
 
 function readRecorderAvailability(environment: NodeJS.ProcessEnv): Record<string, string | undefined> {
   if (process.platform === 'win32') {
+    const explicit = environment.DSH_SPEECH_IME_RECORDER?.trim()
     return {
-      'wasapi-recorder.exe': findOnPath('wasapi-recorder.exe', environment),
+      'wasapi-recorder.exe': explicit !== undefined && explicit.length > 0 && existsSync(explicit)
+        ? explicit
+        : findOnPath('wasapi-recorder.exe', environment),
     }
   }
   if (process.platform === 'darwin') {

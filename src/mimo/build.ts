@@ -8,7 +8,7 @@
  */
 import { spawn } from 'node:child_process'
 import { existsSync } from 'node:fs'
-import { chmod, copyFile, cp, lstat, mkdir, readdir, readlink, rename, rm, symlink } from 'node:fs/promises'
+import { chmod, copyFile, cp, lstat, mkdir, readdir, readlink, rename, rm, symlink, writeFile } from 'node:fs/promises'
 import { basename, dirname, join } from 'node:path'
 import type { Config } from '../config.ts'
 import { assetFor, type AssetManifest } from '../runtime/assets.ts'
@@ -55,6 +55,87 @@ export const MIMO_SOURCE_ARCHIVES: readonly MimoSourceArchive[] = [
 /** Backends CrispASR can be compiled for by this plugin. */
 export function supportsCrispSourceBuild(backend: GpuBackend): boolean {
   return backend === 'hip' || backend === 'cuda' || backend === 'vulkan'
+}
+
+/** Name of the Node launcher written below the CrispASR work directory on Windows HIP builds. */
+export const HIPCC_QUOTE_LAUNCHER_FILE = 'hipcc-quotes.cjs'
+
+/**
+ * Source of the Windows HIP compiler launcher.
+ *
+ * CMake writes a quoted compile definition as `-DNAME=\"value\"`. Windows argument parsing gives
+ * hipcc one argument carrying the quotes, but hipcc drops them again when it composes the clang
+ * command line: the macro then expands to bare tokens (a version looks like a floating constant, a
+ * quant list looks like identifiers). hipcc passes an argument whose quotes are already escaped
+ * through to clang, so escape them once more before handing the command over.
+ */
+export const HIPCC_QUOTE_LAUNCHER_SOURCE = [
+  "'use strict'",
+  "const { spawnSync } = require('node:child_process')",
+  "const quote = String.fromCharCode(34)",
+  "const backslash = String.fromCharCode(92)",
+  "const [compiler, ...args] = process.argv.slice(2)",
+  "const escaped = args.map((arg) => arg.startsWith('-D') && arg.includes(quote) ? arg.replaceAll(quote, backslash + quote) : arg)",
+  "const child = spawnSync(compiler, escaped, { stdio: 'inherit', env: process.env })",
+  "if (child.error) { console.error(child.error); process.exit(1) }",
+  "process.exit(child.status ?? 1)",
+  "",
+].join('\n')
+
+/**
+ * The CMake compiler-launcher list that re-escapes quoted -D definitions for Windows hipcc.
+ * @param platform - host platform id.
+ * @param backend - GPU backend being built.
+ * @param node - executable that runs the launcher (the current Node runtime).
+ * @param work - CrispASR work directory holding the launcher file.
+ * @returns the launcher list, or undefined when the toolchain does not need it.
+ */
+export function windowsHipQuoteLauncher(platform: NodeJS.Platform, backend: GpuBackend, node: string, work: string): string | undefined {
+  if (platform !== 'win32' || backend !== 'hip') return undefined
+  return `${node};${join(work, HIPCC_QUOTE_LAUNCHER_FILE)}`
+}
+
+/** CMake include written on Windows HIP builds that supplies clang's compiler-rt builtins. */
+export const HIPCC_BUILTINS_CMAKE_FILE = 'hipcc-builtins.cmake'
+
+/**
+ * The compiler-rt builtins archive behind the Windows hipcc toolchain.
+ *
+ * hipcc links Windows binaries with -nostdlib, so clang's builtins are not pulled in implicitly.
+ * CrispASR's host code calls __builtin_cpu_supports, which needs __cpu_model from that archive;
+ * without it the DLLs fail to link with an undefined symbol.
+ * @param platform - host platform whose ROCm toolchain is queried.
+ * @returns the archive path, or undefined when the toolchain does not expose one.
+ */
+export function windowsHipCompilerBuiltins(platform: PlatformProfile): string | undefined {
+  const hipcc = hipCompiler(platform)
+  if (hipcc === undefined) return undefined
+  const resourceDir = probe(hipcc, ['-print-resource-dir'])?.trim()
+  if (resourceDir === undefined || resourceDir.length === 0) return undefined
+  const archive = join(resourceDir, 'lib', 'windows', 'clang_rt.builtins-x86_64.lib')
+  return existsSync(archive) ? archive : undefined
+}
+
+/**
+ * CMake include that appends the clang builtins archive to the C++ standard libraries.
+ *
+ * It is included through CMAKE_PROJECT_INCLUDE and has to append rather than assign:
+ * CMAKE_CXX_STANDARD_LIBRARIES already holds the Windows system libraries CMake selected,
+ * and replacing it would leave every DLL unable to resolve kernel32 or advapi32.
+ * @param archive - absolute path to clang_rt.builtins-x86_64.lib.
+ * @returns CMake source to write and pass to CMAKE_PROJECT_INCLUDE.
+ */
+export function windowsHipBuiltinsInclude(archive: string): string {
+  const path = archive.replaceAll('\\', '/')
+  return [
+    '# speech-multi: Windows hipcc links with -nostdlib, so clang builtins are not linked',
+    '# implicitly; CrispASR host code needs __cpu_model for __builtin_cpu_supports.',
+    'if(NOT SPEECH_MULTI_HIPCC_BUILTINS_ADDED)',
+    '  set(SPEECH_MULTI_HIPCC_BUILTINS_ADDED TRUE)',
+    `  string(APPEND CMAKE_CXX_STANDARD_LIBRARIES " ${path}")`,
+    'endif()',
+    '',
+  ].join('\n')
 }
 
 /** Working root for source and compiler output, outside the installed runtime directory. */
@@ -425,6 +506,22 @@ async function buildOnce(input: CrispBuildInput): Promise<string> {
   const toolchain = await platform.toolchain(join(work, 'toolchain'))
   const targets = input.backend === 'hip' ? amdTargets(platform, input.deviceName) : undefined
   const cuda = input.backend === 'cuda' ? cudaArchitecture() : undefined
+  const windowsHipArgs: string[] = []
+  const quoteLauncher = windowsHipQuoteLauncher(platform.id, input.backend, process.execPath, work)
+  if (quoteLauncher !== undefined) {
+    await writeFile(join(work, HIPCC_QUOTE_LAUNCHER_FILE), HIPCC_QUOTE_LAUNCHER_SOURCE, 'utf8')
+    const builtins = windowsHipCompilerBuiltins(platform)
+    if (builtins === undefined) {
+      throw new Error('speech-multi needs clang compiler-rt builtins for the Windows HIP build, but hipcc -print-resource-dir did not point at clang_rt.builtins-x86_64.lib')
+    }
+    const builtinsInclude = join(work, HIPCC_BUILTINS_CMAKE_FILE)
+    await writeFile(builtinsInclude, windowsHipBuiltinsInclude(builtins), 'utf8')
+    windowsHipArgs.push(
+      `-DCMAKE_C_COMPILER_LAUNCHER=${quoteLauncher}`,
+      `-DCMAKE_CXX_COMPILER_LAUNCHER=${quoteLauncher}`,
+      `-DCMAKE_PROJECT_INCLUDE=${builtinsInclude}`,
+    )
+  }
   input.onStep?.('compile')
   await runCommand('cmake', [
     '-S', source,
@@ -451,6 +548,7 @@ async function buildOnce(input: CrispBuildInput): Promise<string> {
       msvc: environmentBase !== undefined,
     }),
     ...backendArguments(platform, input.backend, targets, cuda),
+    ...windowsHipArgs,
   ], input.signal, environment)
   await runCommand('cmake', [
     '--build', build,

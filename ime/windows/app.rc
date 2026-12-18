@@ -1,0 +1,7 @@
+#include "resource.h"
+
+IDI_APP_ICON ICON "resources/dsh-speech-ime.ico"
+
+IDI_APP_ICON_RECORDING ICON "resources/dsh-speech-ime-recording.ico"
+IDI_APP_ICON_BUSY ICON "resources/dsh-speech-ime-busy.ico"
+IDI_APP_ICON_PREVIEW ICON "resources/dsh-speech-ime-preview.ico"

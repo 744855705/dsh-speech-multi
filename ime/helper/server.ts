@@ -13,6 +13,7 @@ import { decodeMessages, encodeMessage } from '../../src/engine/protocol.ts'
 import { listPrepareLocks } from '../../src/engine/prepare-lock.ts'
 import type { ImeSession, ImeSessionEvent } from './session.ts'
 import type { TriggerAction } from './triggers.ts'
+import { windowsHotkeySpec } from './hotkey-spec.ts'
 
 /** Default control socket path for this user. */
 export function imeServerSocketPath(environment: NodeJS.ProcessEnv = process.env): string {
@@ -40,6 +41,10 @@ export class ImeServer {
   private server: Server | undefined
   private lock: FileLock | undefined
   private readonly sockets = new Set<Socket>()
+  /** Write-only tray/keyboard control connections that must not receive event broadcasts. */
+  private readonly silentSockets = new Set<Socket>()
+  /** The TSF text-service connection most recently reporting a focused context. */
+  private tsfOwner: Socket | undefined
 
   constructor(private readonly options: ImeServerOptions) {
     this.socketPath = options.socketPath ?? imeServerSocketPath(options.environment)
@@ -77,6 +82,8 @@ export class ImeServer {
         })
         const cleanup = (): void => {
           this.sockets.delete(socket)
+          this.silentSockets.delete(socket)
+          if (this.tsfOwner === socket) this.tsfOwner = undefined
         }
         socket.on('close', cleanup)
         socket.on('error', cleanup)
@@ -121,6 +128,8 @@ export class ImeServer {
       })
       const cleanup = (): void => {
         this.sockets.delete(socket)
+        this.silentSockets.delete(socket)
+        if (this.tsfOwner === socket) this.tsfOwner = undefined
       }
       socket.on('close', cleanup)
       socket.on('error', cleanup)
@@ -142,12 +151,40 @@ export class ImeServer {
 
   /** Send one session event to every connected addon. */
   broadcast(event: ImeSessionEvent): void {
-    for (const socket of this.sockets) this.send(socket, event)
+    const message = this.withHotkeySpec(event)
+    if (this.tsfOwner === undefined) {
+      for (const socket of this.sockets) {
+        if (!this.silentSockets.has(socket)) this.send(socket, message)
+      }
+      return
+    }
+    for (const socket of this.sockets) {
+      if (this.silentSockets.has(socket)) continue
+      if (socket === this.tsfOwner) this.send(socket, { ...message, tsfOwner: true })
+      else this.send(socket, { ...message, owner: 'tsf' })
+    }
+  }
+
+  /**
+   * Add the parsed Windows hotkey to a settings event so the native frontends do not
+   * have to re-implement the chord grammar.
+   *
+   * The tray's global hook is the only hotkey source. When the TSF text service is
+   * active in the focused application it claims the commit via a `tsf-focus` message;
+   * the tray then skips SendInput so the text is inserted once, through TSF composition.
+   */
+  private withHotkeySpec(event: ImeSessionEvent): ImeSessionEvent {
+    if (event.type !== 'settings') return event
+    return { ...event, settings: { ...event.settings, hotkeySpec: windowsHotkeySpec(event.settings.hotkey) } }
   }
 
   private async handle(socket: Socket, raw: unknown): Promise<void> {
     if (typeof raw !== 'object' || raw === null) return
     const message = raw as Record<string, unknown>
+    if (message.type === 'writer') {
+      this.silentSockets.add(socket)
+      return
+    }
     if (message.type === 'hello') {
       const settings = this.options.session.currentSettings
       this.send(socket, {
@@ -159,6 +196,8 @@ export class ImeServer {
           triggerMode: settings.triggerMode,
           autoCommit: settings.autoCommit,
           language: settings.language,
+          floatingMicSize: settings.floatingMicSize,
+          hotkeySpec: windowsHotkeySpec(settings.hotkey),
         },
         providers: this.options.session.providerOptions,
         state: this.options.session.currentState,
@@ -171,6 +210,20 @@ export class ImeServer {
       if (action === 'press' || action === 'release' || action === 'cancel' || action === 'confirm') {
         this.options.onTrigger(action)
       }
+      return
+    }
+    if (message.type === 'toggle-dictation') {
+      try {
+        if (this.options.session.currentState === 'preview') await this.options.session.confirm()
+        else await this.options.session.toggleLocalDictation()
+      } catch (error) {
+        this.send(socket, { type: 'error', message: error instanceof Error ? error.message : String(error) })
+      }
+      return
+    }
+    if (message.type === 'tsf-focus') {
+      if (message.focused === true) this.tsfOwner = socket
+      else if (this.tsfOwner === socket) this.tsfOwner = undefined
       return
     }
     if (message.type === 'prepare') {
@@ -213,6 +266,7 @@ export class ImeServer {
   async close(): Promise<void> {
     for (const socket of this.sockets) socket.destroy()
     this.sockets.clear()
+    this.tsfOwner = undefined
     if (this.server !== undefined) {
       await new Promise<void>((resolve) => {
         this.server?.close(() => resolve())

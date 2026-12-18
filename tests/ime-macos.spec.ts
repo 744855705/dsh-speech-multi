@@ -35,7 +35,7 @@ describe('macOS IME settings paths and validation', () => {
 
   it('validates and merges basic settings without accepting an unknown provider', () => {
     const next = normalizeImeSettingsUpdate(
-      { providerId: 'cpu-a', language: ' zh ', triggerMode: 'toggle', hotkey: ' Ctrl+Shift+Space ', autoCommit: false, hotwords: [' 术语 ', ''], vadAutoStop: true },
+      { providerId: 'cpu-a', language: ' zh ', triggerMode: 'toggle', hotkey: ' Ctrl+Shift+Space ', autoCommit: false, floatingMicSize: 42, hotwords: [' 术语 ', ''], vadAutoStop: true },
       DEFAULT_IME_SETTINGS,
       [{ id: 'cpu-a' }, { id: 'cpu-b' }],
     )
@@ -45,6 +45,7 @@ describe('macOS IME settings paths and validation', () => {
       triggerMode: 'toggle',
       hotkey: 'Ctrl+Shift+Space',
       autoCommit: false,
+      floatingMicSize: 42,
       hotwords: ['术语'],
       vadAutoStop: true,
     })
@@ -55,6 +56,10 @@ describe('macOS IME settings paths and validation', () => {
       .toThrow(/triggerMode/)
     expect(() => normalizeImeSettingsUpdate({ hotkey: '   ' }, DEFAULT_IME_SETTINGS))
       .toThrow(/hotkey/)
+    for (const invalidSize of [19, 65, 30.5, '30', null]) {
+      expect(() => normalizeImeSettingsUpdate({ floatingMicSize: invalidSize }, DEFAULT_IME_SETTINGS))
+        .toThrow(/floatingMicSize/)
+    }
   })
 })
 
@@ -105,11 +110,11 @@ describe('macOS basic settings endpoint', () => {
       const update = await fetch(`http://127.0.0.1:${server.port}/api/ime-settings`, {
         method: 'POST',
         headers,
-        body: JSON.stringify({ settings: { providerId: 'cpu-b', hotkey: 'Ctrl+Shift+Space', autoCommit: false, triggerMode: 'toggle' } }),
+        body: JSON.stringify({ settings: { providerId: 'cpu-b', hotkey: 'Ctrl+Shift+Space', autoCommit: false, triggerMode: 'toggle', floatingMicSize: 44 } }),
       })
       expect(update.status).toBe(200)
       expect(saved).toHaveLength(1)
-      expect(saved[0]).toMatchObject({ providerId: 'cpu-b', hotkey: 'Ctrl+Shift+Space', autoCommit: false, triggerMode: 'toggle' })
+      expect(saved[0]).toMatchObject({ providerId: 'cpu-b', hotkey: 'Ctrl+Shift+Space', autoCommit: false, triggerMode: 'toggle', floatingMicSize: 44 })
       expect((await readFile(join(dir, 'config.json'), 'utf8').catch(() => ''))).toBe('')
     } finally {
       await server.close()
@@ -141,7 +146,7 @@ describe('macOS basic settings endpoint', () => {
       expect(await readImeSettings(env)).toMatchObject({ hotkey: 'Ctrl+Shift+Space', autoCommit: false, language: 'zh' })
       expect(events.find(event => event.type === 'settings')).toEqual({
         type: 'settings',
-        settings: { hotkey: 'Ctrl+Shift+Space', triggerMode: 'toggle', autoCommit: false, language: 'zh' },
+        settings: { hotkey: 'Ctrl+Shift+Space', triggerMode: 'toggle', autoCommit: false, language: 'zh', floatingMicSize: 30 },
       })
     } finally {
       await session.dispose()

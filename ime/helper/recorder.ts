@@ -13,7 +13,7 @@ import { spawn, type ChildProcess } from 'node:child_process'
 import { existsSync } from 'node:fs'
 import { mkdtemp, readFile, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { basename, dirname, join } from 'node:path'
+import { basename, delimiter, dirname, join } from 'node:path'
 
 /** Live recording handle. */
 export interface Recording {
@@ -47,8 +47,17 @@ function executableExists(path: string): boolean {
 }
 
 export function findOnPath(command: string, environment: NodeJS.ProcessEnv = process.env): string | undefined {
-  const path = environment.PATH ?? process.env.PATH ?? ''
-  for (const directory of path.split(':')) {
+  // Windows spells the variable Path and separates entries with ';'. Looking only
+  // for `PATH`/':' there silently broke recorder discovery on Windows.
+  let pathValue: string | undefined
+  for (const key of Object.keys(environment)) {
+    if (key.toLowerCase() === 'path') {
+      pathValue = environment[key]
+      break
+    }
+  }
+  const path = pathValue ?? process.env.PATH ?? ''
+  for (const directory of path.split(delimiter)) {
     if (directory.length === 0) continue
     const candidate = join(directory, command)
     if (executableExists(candidate)) return candidate

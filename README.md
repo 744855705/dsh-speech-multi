@@ -183,9 +183,14 @@ The source build uses the machine's toolchain: HIP with ROCm (and hipBLAS/rocBLA
 NVIDIA, or Vulkan with `glslc`; it needs CMake and a C++ compiler as well. Optional Opus, AMR and
 C2PA features are disabled. The first compile takes a few minutes; the runtime is replaced only after
 a successful build. Source archives and their SHA-256 digests are pinned in `runtime/assets.json`,
-are fetched from the `mimo-v1` release, and are cached under `<dataRoot>/.cache`. Linux is the
-exercised source-build platform; Windows uses the same flow but has not been run on Windows.
-Android and macOS are out of scope for this provider.
+are fetched from the `mimo-v1` release, and are cached under `<dataRoot>/.cache`. Linux and
+Windows HIP are the exercised source-build platforms; CUDA and Vulkan use the same flow but were
+not exercised here. On Windows HIP, hipcc strips the quotes from string-valued `-D` definitions
+and links with `-nostdlib`; preparation therefore runs hipcc through a Node launcher that
+re-escapes those definitions, and appends clang's compiler-rt builtins archive to the C++ standard
+libraries so the host code's `__builtin_cpu_supports` can resolve `__cpu_model`. Other platforms
+and backends keep the plain compiler command line. Android and macOS are out of scope for this
+provider.
 
 ### Hidden X-ASR CrispASR providers
 
@@ -373,13 +378,32 @@ behaviour with no disk write, so removing the plugin restores whatever was selec
   `dsh-speech-ime-helper settings-ui`; build the payload with
   `node ime/build-linux-package.mjs` (it does not install anything). `ime/linux/PKGBUILD` packages
   that payload.
-- **Windows IME (route C)**: `ime/windows/` contains the tray helper (global hotkey, route-C
-  SendInput text injection, starts the Node helper), a WASAPI recorder, a TSF text service that
-  forwards triggers and commits through `ITfInsertAtSelection`, and a PowerShell/WinForms settings
-  dialog reached from the tray menu. TSF preview composition is not implemented yet; preview stays
-  on the SendInput route. See `ime/windows/README.md`. No Windows machine was available here, so
-  those native sources were only compiled/linked against Wine's Win32/TSF headers, not built with
-  the Windows SDK or run on Windows.
+- **Windows IME**: `ime/windows/` contains the tray helper (single global hotkey source,
+  microphone icon), a WASAPI recorder, a TSF text service with `ITfComposition` preview and
+  commits, and a Web settings entry. The tray's **设置...** menu opens the shared Web
+  settings page via `node entry.js settings-web` (no PowerShell); the installer also adds a
+  Start Menu shortcut **DSH 语音输入设置** to the same page. The tray reads the parsed hotkey
+  from the Node helper's `hello`/`settings` events so changes apply without a restart; when a
+  TSF context owns the focus the helper marks text events for that socket only and the tray
+  skips SendInput, otherwise the tray inserts with SendInput Unicode. With auto-commit off, TSF
+  shows the preview as a real composition (or the tray shows a topmost preview window in the
+  SendInput fallback). A small topmost, no-activate floating microphone button (30 px logical,
+  system-DPI scaled) starts/stops local recording by left click (`toggle-dictation` server
+  message; independent of the hold/toggle hotkey setting), confirms a preview on left click, and
+  can be dragged or hidden from the tray menu. Its size is adjustable in the Web settings page's
+  语音输入设置 card (floatingMicSize, 20–64 px, default 30; stored in the IME config and applied
+  live to the tray). Right click opens a popup menu (取消录音 while
+  recording; 确认上屏/取消预览 while previewing; 设置..., 隐藏/显示麦克风悬浮窗, 打开配置目录, 退出). Its
+  blue/red/grey/green icons show idle/recording/busy/preview. The installer sets
+  `CloseApplications=no`/`RestartApplications=no`, stops only input-method-owned processes under
+  `{app}`, and registers a per-build content-hashed TSF DLL (`dsh-speech-ime-tsf-<hash>.dll`) that
+  is never overwritten on upgrade (`onlyifdoesntexist`), so upgrading never asks to close
+  DeepSeek Harness or unrelated apps.
+  `node ime/build-windows-package.mjs` builds the MSVC/CMake native targets and stages the payload;
+  `ime/windows/installer.iss` is compiled with Inno Setup into
+  `ime/windows/dist/dsh-speech-ime-setup.exe`. The Windows host build and installer compile were
+  run here; installing and live testing TSF composition/microphone/remote are left to the user.
+  See `ime/windows/README.md`.
 - **macOS IME (InputMethodKit)**: `ime/macos/` contains a Swift input method bundle whose server
   talks to the same Node IME helper over its control socket, honours the configured hotkey while
   the input method is active, renders state and preview through marked text and commits with
@@ -471,9 +495,10 @@ default.
 
 - The fcitx5 addon was compiled as a module and the helper socket protocol was exercised, but the
   addon was not installed into a live fcitx5 session or typed into real applications here.
-- The Windows tray helper, WASAPI recorder, and TSF text service were compiled/linked against
-  Wine's Win32/TSF headers on Linux and were not run on Windows; the TSF preview composition and
-  Windows SDK build remain unverified.
+- The Windows tray helper, WASAPI recorder, TSF text service and remote helper were built on the
+  Windows host and the Inno Setup package was produced, but the text service was not registered or
+  installed in this task; live TSF composition, microphone capture and the physical remote paths
+  remain the user's install test. The Windows 10 path for the 26.2 ETW key transport is unvalidated.
 - The macOS InputMethodKit source, its local recorder and the copied Swift remote helper were
   written for this first version but not compiled or run on macOS in this environment; only its
   Node-side platform branches, protocol mapping and settings API are covered by tests.
@@ -494,8 +519,10 @@ default.
   first preparation; local files and `mimoBinary` still take precedence. Without `mimoBinary`, the
   runtime is compiled from pinned CrispASR 0.8.60 source with the machine's detected HIP, CUDA or
   Vulkan toolchain. The Linux source build has been exercised end to end with ROCm 10.2 on an AMD
-  RX 7900 XTX and 212-second recordings for Q8_0 and Q6_K. Windows source builds are implemented but
-  have not been run on Windows; Android and macOS are not part of this provider. MiMo's VRAM
+  RX 7900 XTX and 212-second recordings for Q8_0 and Q6_K. On Windows, the HIP source build has been
+  exercised from a clean build directory: the CLI starts, reports version 0.8.60 and lists the CPU
+  and HIP backends; a transcription with a MiMo model has not been run there. Windows CUDA and
+  Vulkan have not been run; Android and macOS are not part of this provider. MiMo's VRAM
   thresholds are conservative estimates from one ROCm machine, so a different driver or GPU
   generation should be checked for false negatives. MiMo has no native hotword interface and
   ignores the hotword list.

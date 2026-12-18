@@ -35,9 +35,10 @@ export class ImeStatusNotifier {
     this.environment = options.environment ?? process.env
     this.notifySendCommand = options.notifySendCommand ?? 'notify-send'
     this.closeCommand = options.closeCommand ?? 'busctl'
-    // The macOS IMK process mirrors states into the client's marked text; there is
-    // no notify-send/busctl pair to drive.
-    this.enabled = (options.platform ?? process.platform) !== 'darwin'
+    // macOS mirrors states into the client's marked text; Windows shows them in
+    // the tray tooltip and in TSF composition. Neither has notify-send/busctl.
+    const platform = options.platform ?? process.platform
+    this.enabled = platform !== 'darwin' && platform !== 'win32'
   }
 
   /** Consume one session event. Other event types are ignored. */
