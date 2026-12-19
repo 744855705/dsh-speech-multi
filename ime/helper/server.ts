@@ -53,17 +53,9 @@ export class ImeServer {
   /** Start listening and publish session events to connected addons. */
   async listen(): Promise<void> {
     if (process.platform === 'win32') {
-      const lockDirectory = this.options.environment?.TEMP ?? this.options.environment?.TMP ?? tmpdir()
-      try {
-        this.lock = await acquireFileLock(join(lockDirectory, 'dsh-speech-ime-control.lock'), {
-          purpose: 'dsh-speech-ime-control',
-          waitMs: 0,
-          stale: 'clear',
-        })
-      } catch (error) {
-        if (error instanceof LockHeldError) throw new Error('speech-multi IME control server is already running')
-        throw error
-      }
+      // The control named pipe is a Windows single-instance primitive: the OS rejects a
+      // second exclusive listener and removes the pipe when this process exits or reboots.
+      // No temp-file lock belongs here; a leftover lock from a previous boot must not gate startup.
       this.server = createServer((socket) => {
         this.sockets.add(socket)
         socket.setEncoding('utf8')
@@ -88,13 +80,20 @@ export class ImeServer {
         socket.on('close', cleanup)
         socket.on('error', cleanup)
       })
-      await new Promise<void>((resolve, reject) => {
-        this.server?.once('error', reject)
-        this.server?.listen(this.socketPath, () => {
-          this.server?.off('error', reject)
-          resolve()
+      try {
+        await new Promise<void>((resolve, reject) => {
+          this.server?.once('error', reject)
+          this.server?.listen(this.socketPath, () => {
+            this.server?.off('error', reject)
+            resolve()
+          })
         })
-      })
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === 'EADDRINUSE') {
+          throw new Error(`speech-multi IME control server is already running at ${this.socketPath}`)
+        }
+        throw error
+      }
       return
     }
     const directory = this.socketPath.slice(0, Math.max(0, this.socketPath.lastIndexOf('/')))

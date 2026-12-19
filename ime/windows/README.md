@@ -9,6 +9,10 @@ shared Node IME helper over the named pipe `\\.\pipe\dsh-speech-ime-control`:
    helper's `hello` / `settings` events, so a configured hotkey takes effect without a
    restart. One instance per session; its microphone icon comes from `app.rc`, and its
    **设置...** menu opens the shared Web settings page in the browser.
+   Single-instance is enforced by the Windows named mutex `Local\DshSpeechImeTray`. The tray
+   monitors its own helper process handle and restarts it with 2/4/8/15 s backoff when it
+   exits or fails to start, so one failed launch cannot permanently disable the floating
+   button, hotkey and remote triggers.
 2. `dsh-speech-ime-tsf.dll` is the COM in-proc TSF text service (zh-CN keyboard profile
    “DSH 语音输入”). It does not consume keys and draws no status or preview text. While a
    session is active it keeps an invisible zero-length `ITfComposition` target and commits
@@ -17,6 +21,10 @@ shared Node IME helper over the named pipe `\\.\pipe\dsh-speech-ime-control`:
    focused document it sends `tsf-focus:true` to the Node helper; the helper marks events
    for that socket only, and the tray skips its SendInput fallback. With no focused TSF
    context the tray inserts with SendInput Unicode.
+   On Windows the control helper has no temp-file lock: the exclusive named pipe
+   `\.pipedsh-speech-ime-control` is the single-instance mechanism (the OS rejects a
+   second listener and releases the pipe on process exit or reboot). Any legacy
+   `%TEMP%\dsh-speech-ime-control.lock` is ignored and left untouched.
 3. `wasapi-recorder.exe` records the default capture endpoint to 16 kHz mono PCM16 WAV.
    The Node helper starts it and stops it by writing `stop` on stdin so the WAV is
    finalized before exit.
@@ -31,6 +39,9 @@ shared Node IME helper over the named pipe `\\.\pipe\dsh-speech-ime-control`:
    browser, so there is no PowerShell dialog or console flash. The same page is behind the
    Start Menu shortcut **DSH 语音输入设置** the installer adds. The page edits the IME
    settings and the optional G9N9N remote; saving applies to a live helper immediately.
+   The page has one footer **保存设置** button that saves both the remote settings and the
+   basic voice-input settings. Validation and partial-save errors appear in the footer;
+   a section that failed to save stays dirty for retry without discarding a successful section.
    `settings.ps1` remains a legacy manual fallback only (UTF-8 with BOM); the tray no longer
    calls it.
 6. `ime/windows/resources/dsh-speech-ime.ico` is the microphone icon (multiple sizes). It is
@@ -134,6 +145,8 @@ otherwise starts the tray next to the TSF DLL. Module loading/`DllMain` never st
 tray/helper; it keeps running until the user chooses **退出**. The global hotkey/floating
 button/SendInput path remains available without switching input methods, and Microsoft Pinyin
 or other input methods are left untouched.
+ The helper watchdog runs on a 1 s tray timer, never starts a second helper concurrently,
+ and resets its retry backoff after a helper has been healthy for at least 15 s.
 
 ## Build and verification
 

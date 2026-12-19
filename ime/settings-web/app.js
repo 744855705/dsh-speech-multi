@@ -105,8 +105,6 @@ let captureListener = null
 let imeView = null
 let imePending = null
 let imeDirty = false
-let imeSaving = false
-let imeNotice = ''
 
 function el(tag, props = {}, ...children) {
   const node = document.createElement(tag)
@@ -186,7 +184,7 @@ function touch() {
 function updateSaveState() {
   const button = qs('save')
   if (button === null) return
-  button.disabled = !dirty || saving
+  button.disabled = saving || (!dirty && !imeDirty)
   button.textContent = saving ? '保存中…' : '保存设置'
   qs('save-status').textContent = notice
 }
@@ -684,30 +682,52 @@ function validatePending() {
 }
 
 async function save() {
-  const problem = validatePending()
+  if (saving || (!dirty && !imeDirty)) return
+  const problem = dirty ? validatePending() : null
   if (problem !== null) {
     notice = problem
+    updateSaveState()
+    return
+  }
+  if (imeDirty && imePending !== null && String(imePending.hotkey ?? '').trim() === '') {
+    notice = '请填写语音热键。'
     updateSaveState()
     return
   }
   saving = true
   notice = ''
   render()
-  try {
-    const next = await api('/api/remote', {
-      method: 'POST',
-      body: JSON.stringify({ settings: pending }),
-    })
-    state = next
-    pending = clone(state.settings)
-    dirty = false
-    notice = '已保存并应用。'
-  } catch (error) {
-    notice = error instanceof Error ? error.message : String(error)
-  } finally {
-    saving = false
-    render()
+  renderImeSettings()
+  const failures = []
+  if (dirty && pending !== null) {
+    try {
+      const next = await api('/api/remote', {
+        method: 'POST',
+        body: JSON.stringify({ settings: pending }),
+      })
+      state = next
+      pending = clone(state.settings)
+      dirty = false
+    } catch (error) {
+      failures.push(error instanceof Error ? error.message : String(error))
+    }
   }
+  if (imeDirty && imePending !== null && imeView !== null) {
+    try {
+      imeView = await api('/api/ime-settings', {
+        method: 'POST',
+        body: JSON.stringify({ settings: imePending }),
+      })
+      imePending = clone(imeView.settings)
+      imeDirty = false
+    } catch (error) {
+      failures.push(error instanceof Error ? error.message : String(error))
+    }
+  }
+  notice = failures.length === 0 ? '已保存并应用。' : failures.join('；')
+  saving = false
+  render()
+  renderImeSettings()
 }
 
 async function refresh() {
@@ -805,45 +825,14 @@ function renderImeSettings() {
     imePending.hotwordsModels = hotwordsModels.value.split(',').map(term => term.trim()).filter(term => term.length > 0)
     markImeDirty()
   }
-  const button = qs('ime-save')
-  button.disabled = !imeDirty || imeSaving
-  button.textContent = imeSaving ? '保存中…' : '保存语音输入设置'
-  qs('ime-save-status').textContent = imeNotice !== '' ? imeNotice : imeDirty ? '有未保存的更改。' : ''
   qs('ime-config-path').textContent = imeView.path ? `配置文件：${imeView.path}` : ''
+  updateSaveState()
 }
 
 function markImeDirty() {
   imeDirty = true
-  imeNotice = ''
-  qs('ime-save-status').textContent = '有未保存的更改。'
-  const button = qs('ime-save')
-  if (button !== null) button.disabled = imeSaving
-}
-
-async function saveImeSettings() {
-  if (imePending === null || imeSaving) return
-  if (String(imePending.hotkey ?? '').trim() === '') {
-    imeNotice = '请填写语音热键。'
-    qs('ime-save-status').textContent = '请填写语音热键。'
-    return
-  }
-  imeSaving = true
-  imeNotice = ''
-  renderImeSettings()
-  try {
-    imeView = await api('/api/ime-settings', {
-      method: 'POST',
-      body: JSON.stringify({ settings: imePending }),
-    })
-    imePending = clone(imeView.settings)
-    imeDirty = false
-    imeNotice = '已保存并应用。'
-  } catch (error) {
-    imeNotice = error instanceof Error ? error.message : String(error)
-  } finally {
-    imeSaving = false
-    renderImeSettings()
-  }
+  notice = ''
+  updateSaveState()
 }
 
 async function loadImeSettings() {
@@ -873,7 +862,6 @@ async function load() {
 }
 
 qs('save').onclick = () => { void save() }
-qs('ime-save').onclick = () => { void saveImeSettings() }
 qs('refresh').onclick = () => { void refresh() }
 qs('refresh-access').onclick = () => { void refresh() }
 qs('enabled-toggle').onchange = event => {

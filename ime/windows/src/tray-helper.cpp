@@ -37,6 +37,10 @@ constexpr UINT kStateMessage = WM_APP + 1;
 constexpr UINT kCommitMessage = WM_APP + 2;
 constexpr UINT kPreviewMessage = WM_APP + 3;
 constexpr UINT kMicSizeMessage = WM_APP + 5;
+constexpr UINT_PTR kHelperWatchdogTimerId = 2;
+constexpr UINT kHelperWatchdogTickMs = 1000;
+constexpr ULONGLONG kHelperHealthyMs = 15000;
+constexpr ULONGLONG kHelperRetryDelaysMs[] = {2000, 4000, 8000, 15000};
 constexpr int kMicSizeMin = 20;
 constexpr int kMicSizeMax = 64;
 constexpr int kMicSizeDefault = 30;
@@ -53,6 +57,9 @@ HHOOK gKeyboardHook = nullptr;
 bool gHotkeyDown = false;
 NOTIFYICONDATAW gTray{};
 PROCESS_INFORMATION gHelperProcess{};
+size_t gHelperRetryIndex = 0;
+ULONGLONG gHelperStartedAt = 0;
+ULONGLONG gHelperNextRetryAt = 0;
 std::wstring gConfigDirectory;
 std::wstring gPreview;
 std::mutex gStateMutex;
@@ -475,9 +482,41 @@ void startHelper(const std::wstring &directory) {
     STARTUPINFOW startup{};
     startup.cb = sizeof(startup);
     gHelperProcess = {};
+    gHelperStartedAt = 0;
     if (CreateProcessW(nullptr, const_cast<wchar_t *>(command.c_str()), nullptr, nullptr, FALSE,
                        CREATE_NO_WINDOW, nullptr, directory.c_str(), &startup, &gHelperProcess) != 0) {
         CloseHandle(gHelperProcess.hThread);
+        gHelperStartedAt = GetTickCount64();
+    }
+}
+
+void superviseHelper() {
+    if (!gRunning) return;
+    const ULONGLONG now = GetTickCount64();
+    if (gHelperProcess.hProcess != nullptr) {
+        if (WaitForSingleObject(gHelperProcess.hProcess, 0) == WAIT_TIMEOUT) {
+            if (gHelperStartedAt != 0 && now - gHelperStartedAt >= kHelperHealthyMs) {
+                gHelperRetryIndex = 0;
+                gHelperNextRetryAt = 0;
+            }
+            return;
+        }
+        CloseHandle(gHelperProcess.hProcess);
+        gHelperProcess = {};
+        gHelperStartedAt = 0;
+        const size_t delayIndex = gHelperRetryIndex < 3 ? gHelperRetryIndex : 3;
+        gHelperNextRetryAt = now + kHelperRetryDelaysMs[delayIndex];
+        if (gHelperRetryIndex < 3) ++gHelperRetryIndex;
+        return;
+    }
+    if (gHelperNextRetryAt != 0 && now < gHelperNextRetryAt) return;
+    startHelper(executableDirectory());
+    if (gHelperProcess.hProcess == nullptr) {
+        const size_t delayIndex = gHelperRetryIndex < 3 ? gHelperRetryIndex : 3;
+        gHelperNextRetryAt = now + kHelperRetryDelaysMs[delayIndex];
+        if (gHelperRetryIndex < 3) ++gHelperRetryIndex;
+    } else {
+        gHelperNextRetryAt = 0;
     }
 }
 
@@ -1017,6 +1056,10 @@ void createMicWindow(HINSTANCE instance) {
 }
 
 LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lParam) {
+    if (message == WM_TIMER && wParam == kHelperWatchdogTimerId) {
+        superviseHelper();
+        return 0;
+    }
     if (message == kCommitMessage) {
         std::wstring *text = reinterpret_cast<std::wstring *>(lParam);
         if (text != nullptr) {
@@ -1042,6 +1085,7 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
     }
     if (message == WM_DESTROY) {
         gRunning = false;
+        KillTimer(window, kHelperWatchdogTimerId);
         Shell_NotifyIconW(NIM_DELETE, &gTray);
         if (gPreviewWindow != nullptr) {
             DestroyWindow(gPreviewWindow);
@@ -1069,6 +1113,10 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
     const std::wstring directory = executableDirectory();
     gConfigDirectory = configDirectory();
     startHelper(directory);
+    if (gHelperProcess.hProcess == nullptr) {
+        gHelperNextRetryAt = GetTickCount64() + kHelperRetryDelaysMs[0];
+        gHelperRetryIndex = 1;
+    }
 
     WNDCLASSW windowClass{};
     windowClass.lpfnWndProc = windowProc;
@@ -1077,6 +1125,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
     windowClass.hIcon = LoadIconW(instance, MAKEINTRESOURCEW(IDI_APP_ICON));
     RegisterClassW(&windowClass);
     gWindow = CreateWindowW(windowClass.lpszClassName, L"DSH Speech Input", 0, 0, 0, 0, 0, nullptr, nullptr, instance, nullptr);
+    if (gWindow != nullptr) SetTimer(gWindow, kHelperWatchdogTimerId, kHelperWatchdogTickMs, nullptr);
 
     gTray.cbSize = sizeof(gTray);
     gTray.hWnd = gWindow;
