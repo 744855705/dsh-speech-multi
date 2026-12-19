@@ -203,6 +203,20 @@ Windows notes:
   method's own processes under `{app}`, and registers a per-build content-hashed TSF DLL
   filename (`onlyifdoesntexist`) so upgrading never asks the user to close DeepSeek Harness or
   other apps.
+  When no TSF context owns the focused document, a topmost click-through no-activate HUD near
+  the caret is placed below the caret line (left edge aligned with the caret's left edge and
+  top edge at the caret line bottom). It uses the Win32 caret first and the UI Automation
+  focused TextPattern selection rectangle for Chromium/Electron windows, with the mouse only
+  as a final fallback, clamped to the monitor work area. It shows `● 录音中…` (with the
+  trigger-mode ending hint/Esc), `… 识别中`, `… 准备中` and `输入到：<foreground window title>`;
+  it also carries the `autoCommit=false` preview text and Enter/Esc hints, refreshes every
+  300 ms, and hides when TSF owns the document or the helper disconnects. The installer no
+  longer writes a login Startup shortcut, deletes a legacy one during upgrade, and leaves the
+  finish-page launch checkbox unchecked; the tray/helper starts when the user launches it
+  manually or when the TSF text service is activated by selecting **DSH 语音输入**. Switching
+  away from the input method does not stop the tray/helper; it remains running until **退出**.
+  Global hotkey/SendInput use without switching input methods and Microsoft Pinyin behavior are
+  unchanged.
 - The 26.2/A0 batch needs the three BthPort ETW registry values (the settings page shows the
   copyable administrator command and requires a Bluetooth adapter restart). Windows 10 was not
   validated for this ETW path.

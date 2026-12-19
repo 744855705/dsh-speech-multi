@@ -41,6 +41,10 @@ const run = (command, argv, cwd) => {
   }
 }
 if (!skipBuild) {
+  // Always rebuild the IME library payload from scratch: tsc does not remove files
+  // for deleted/renamed modules, and a stale partial copy was how the shipped helper
+  // lost engine/backend-entry.js and the provider implementations.
+  await rm(join(repoRoot, 'ime', 'dist', 'imelib'), { recursive: true, force: true })
   run('pnpm', ['build:ime'], repoRoot)
   await mkdir(nativeBuild, { recursive: true })
   run('cmake', ['-S', join(repoRoot, 'ime', 'windows'), '-B', nativeBuild, '-A', 'x64'], repoRoot)
@@ -90,6 +94,26 @@ await rm(join(output, 'bin'), { recursive: true, force: true })
 await mkdir(join(output, 'bin'), { recursive: true })
 await mkdir(app, { recursive: true })
 await cp(join(repoRoot, 'ime', 'dist', 'imelib'), join(app, 'lib'), { recursive: true, dereference: true })
+// Compiled src/runtime/assets.js resolves ../../runtime/assets.json, which lands at
+// app/lib/runtime/assets.json in the installed layout (not app/runtime/assets.json).
+await mkdir(join(app, 'lib', 'runtime'), { recursive: true })
+await cp(join(repoRoot, 'runtime', 'assets.json'), join(app, 'lib', 'runtime', 'assets.json'))
+for (const required of [
+  'src/engine/backend-entry.js',
+  'src/engine/backend.js',
+  'src/engine/provider-factory.js',
+  'src/engine/standalone-subprocess.js',
+  'src/gpu/provider.js',
+  'src/gpu/server.js',
+  'src/gpu/registry.js',
+  'src/gpu/run.js',
+  'src/mimo/provider.js',
+  'src/mimo/server.js',
+  'src/worker/entry.js',
+  'runtime/assets.json',
+]) {
+  if (!existsSync(join(app, 'lib', required))) throw new Error(`incomplete IME payload: missing app/lib/${required}`)
+}
 await cp(
   join(repoRoot, 'ime', 'remote', 'host', 'platform', 'darwin', 'profiles'),
   join(app, 'lib', 'ime', 'remote', 'host', 'platform', 'darwin', 'profiles'),

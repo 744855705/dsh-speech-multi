@@ -8,7 +8,8 @@
   },
   "include": [
     "helper/**/*.ts",
-    "remote/**/*.ts"
+    "remote/**/*.ts",
+    "../src/**/*.ts"
   ],
   "exclude": [
     "dist",

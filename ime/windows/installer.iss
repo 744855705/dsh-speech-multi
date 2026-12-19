@@ -36,16 +36,20 @@ Source: "..\dist\windows\bin\dsh-speech-ime-install-cleanup.exe"; Flags: dontcop
 Source: "..\dist\windows\bin\{#TsfDllName}"; DestDir: "{app}"; Flags: onlyifdoesntexist ignoreversion
 Source: "..\dist\windows\root\*"; DestDir: "{app}"; Flags: recursesubdirs ignoreversion
 
+[InstallDelete]
+; Older releases installed a login Startup shortcut. The tray now starts only when the user
+; launches it or selects the DSH input method, so remove that legacy shortcut on upgrade.
+Type: files; Name: "{userstartup}\{#AppName}.lnk"
+
 [Icons]
 Name: "{group}\{#AppName}"; Filename: "{app}\dsh-speech-ime-windows.exe"
 Name: "{group}\DSH 语音输入设置"; Filename: "{app}\node.exe"; Parameters: """{app}\app\lib\ime\helper\entry.js"" settings-web"; WorkingDir: "{app}"; IconFilename: "{app}\dsh-speech-ime.ico"
-Name: "{userstartup}\{#AppName}"; Filename: "{app}\dsh-speech-ime-windows.exe"
 
 [Run]
 ; The content-hashed TSF DLL filename means a new build never overwrites a DLL that other
 ; running apps may have loaded. Existing apps keep their old in-memory copy until restart.
 Filename: "regsvr32.exe"; Parameters: "/s ""{app}\{#TsfDllName}"""; StatusMsg: "Registering DSH voice input text service..."; Flags: runhidden waituntilterminated
-Filename: "{app}\dsh-speech-ime-windows.exe"; Description: "Start {#AppName}"; Flags: nowait postinstall skipifsilent
+Filename: "{app}\dsh-speech-ime-windows.exe"; Description: "Start {#AppName}"; Flags: nowait postinstall skipifsilent unchecked
 
 [UninstallRun]
 Filename: "{cmd}"; Parameters: "/c taskkill /IM dsh-speech-ime-windows.exe /T /F"; Flags: runhidden; RunOnceId: "StopTray"

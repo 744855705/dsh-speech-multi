@@ -43,6 +43,35 @@ const GUID kGuidTfcatTipKeyboard = {0x34745c63, 0xb2f0, 0x4784, {0x8b, 0x67, 0x5
 HINSTANCE gInstance = nullptr;
 volatile LONG gObjectCount = 0;
 
+// The tray helper is started on demand when the user switches to this input method
+// (Activate), or manually from the Start Menu. Switching away deliberately leaves it
+// running so voice input keeps working without re-selecting the input method.
+void ensureTrayRunning() {
+    HANDLE existing = OpenMutexW(SYNCHRONIZE, FALSE, L"Local\\DshSpeechImeTray");
+    if (existing != nullptr) {
+        CloseHandle(existing);
+        return;
+    }
+    wchar_t modulePath[MAX_PATH]{};
+    if (GetModuleFileNameW(gInstance, modulePath, MAX_PATH) == 0) return;
+    std::wstring directory(modulePath);
+    const size_t slash = directory.find_last_of(L"\\/");
+    if (slash == std::wstring::npos) return;
+    directory.resize(slash);
+    const std::wstring executable = directory + L"\\dsh-speech-ime-windows.exe";
+    if (GetFileAttributesW(executable.c_str()) == INVALID_FILE_ATTRIBUTES) return;
+    std::wstring commandLine = L"\"" + executable + L"\"";
+    STARTUPINFOW startup{};
+    startup.cb = sizeof(startup);
+    PROCESS_INFORMATION process{};
+    if (CreateProcessW(executable.c_str(), commandLine.data(), nullptr, nullptr, FALSE, 0, nullptr,
+                       directory.c_str(), &startup, &process) == 0) {
+        return;
+    }
+    CloseHandle(process.hThread);
+    CloseHandle(process.hProcess);
+}
+
 std::wstring wideFromUtf8(const std::string &value) {
     if (value.empty()) return {};
     const int size = MultiByteToWideChar(CP_UTF8, 0, value.data(), static_cast<int>(value.size()), nullptr, 0);
@@ -208,11 +237,14 @@ public:
             SetWindowLongPtrW(window_, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(this));
             SetTimer(window_, 1, 100, nullptr);
         }
+        ensureTrayRunning();
         refreshFocus();
         return S_OK;
     }
 
     HRESULT STDMETHODCALLTYPE Deactivate() override {
+        // Do not stop the tray/helper here: switching away from this input method leaves
+        // voice input available until the user explicitly exits it.
         deactivate();
         return S_OK;
     }

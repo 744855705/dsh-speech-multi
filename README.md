@@ -387,7 +387,19 @@ behaviour with no disk write, so removing the plugin restores whatever was selec
   TSF context owns the focus the helper marks text events for that socket only and the tray
   skips SendInput, otherwise the tray inserts with SendInput Unicode. With auto-commit off, TSF
   shows the preview as a real composition (or the tray shows a topmost preview window in the
-  SendInput fallback). A small topmost, no-activate floating microphone button (30 px logical,
+  SendInput fallback). In the SendInput fallback that topmost click-through HUD also shows
+  `● 录音中…`, `… 识别中` or `… 准备中` and `输入到：<foreground window title>` near the
+  caret, with the HUD's left edge on the caret's left and its top edge on the next line below
+  the caret. Caret location uses the Win32 caret first and the UI Automation focused
+  TextPattern selection rectangle for Chromium/Electron windows, falling back to the pointer
+  only last; the HUD is clamped to the work area and refreshed every 300 ms. TSF
+  composition owns the display when active, and a helper disconnect hides the HUD. The installer
+  no longer creates a login Startup shortcut (it removes a legacy one on upgrade and leaves the
+  finish-page launch checkbox unchecked): the tray/helper starts only when the user launches it
+  manually or switches to the DSH input method, whose TSF `Activate` starts the tray on demand;
+  switching away keeps it running until **退出**. The global hotkey still works without
+  switching input methods, leaving Microsoft Pinyin and other input methods unchanged. A small
+  topmost, no-activate floating microphone button (30 px logical,
   system-DPI scaled) starts/stops local recording by left click (`toggle-dictation` server
   message; independent of the hold/toggle hotkey setting), confirms a preview on left click, and
   can be dragged or hidden from the tray menu. Its size is adjustable in the Web settings page's

@@ -40,8 +40,9 @@ shared Node IME helper over the named pipe `\\.\pipe\dsh-speech-ime-control`:
    installer-only process cleanup helper), stages the TSF DLL in `bin/` under a
    content-derived name `dsh-speech-ime-tsf-<sha256 first 16>.dll`, writes
    `dist/windows/tsf-artifact.iss` for the installer, copies `node.exe` and the compiled
-   Node IME/engine payload, then `installer.iss` is compiled with Inno Setup (ISCC) into
-   `ime/windows/dist/dsh-speech-ime-setup.exe`.
+   Node IME/engine payload (the complete `src` compile: engine backends, GPU/MiMo/X-ASR
+   providers and workers, plus `app/lib/runtime/assets.json`), then `installer.iss` is
+   compiled with Inno Setup (ISCC) into `ime/windows/dist/dsh-speech-ime-setup.exe`.
 
 The shared Node helper owns provider selection, recording start/stop, transcription,
 hotwords/VAD and the selection hold. No engine or model logic is Windows-specific.
@@ -55,9 +56,20 @@ hotwords/VAD and the selection hold. No engine or model logic is Windows-specifi
   tray receives the same events with `owner:"tsf"` and does not SendInput them. If that
   connection closes, or the service reports focus false, events are plain broadcasts again.
 - With `autoCommit` off the TSF path shows the preview text as a real composition; the
-  SendInput path shows a small topmost no-activate preview window near the cursor with the
-  same Enter/Esc hints. Recording/transcribing/preparing states are shown in TSF composition
-  and the tray tooltip. Windows uses no notify-send/busctl.
+  SendInput path shows the same preview text and Enter/Esc hints in a HUD near the caret.
+  While TSF is not the owner, that topmost click-through no-activate HUD also shows
+  `● 录音中…` (with the trigger-mode ending hint and Esc), `… 识别中` or `… 准备中`, plus
+  `输入到：<foreground window title>` so the insertion target is visible. It anchors to the
+  foreground caret through the classic Win32 caret (`GetGUIThreadInfo`), and for Chromium/
+  Electron-style windows without a Win32 caret through UI Automation's focused TextPattern
+  selection rectangle. The HUD's left edge aligns with the caret's left edge and its top edge
+  sits on the line below the caret (the caret line's bottom); if there is no room below it
+  flips above. The mouse pointer is only the final fallback when neither caret API yields a
+  valid rectangle. It is clamped to the monitor work area and follows the caret/target on a
+  300 ms timer. When TSF owns the
+  focused document its in-app composition carries the state and the HUD hides to avoid
+  duplication; a helper-pipe disconnect resets the tray state and hides the HUD. Windows uses
+  no notify-send/busctl.
 
 ## Installer independence
 
@@ -109,6 +121,20 @@ grey = preparing/transcribing, green with a check = preview. The tray menu has a
 **显示/隐藏麦克风悬浮窗** item (the visibility resets to shown on the next tray start). The icon
 variants live in `ime/windows/resources/` and are embedded through `app.rc`.
 
+## Startup and lifecycle
+
+The installer no longer creates a login Startup shortcut, removes a legacy
+`{userstartup}\dsh-speech-ime.lnk` on upgrade, and leaves the finish-page tray launch checkbox
+unchecked. The tray/helper therefore does not run after login until the user starts
+`dsh-speech-ime-windows.exe` manually (Start Menu shortcut) or switches to the **DSH 语音输入**
+TSF input method. The TSF service calls `ensureTrayRunning()` only from
+`ITfTextInputProcessor::Activate`: it skips when the `Local\DshSpeechImeTray` mutex exists and
+otherwise starts the tray next to the TSF DLL. Module loading/`DllMain` never starts it.
+`Deactivate` and switching back to another input method deliberately do not close or stop the
+tray/helper; it keeps running until the user chooses **退出**. The global hotkey/floating
+button/SendInput path remains available without switching input methods, and Microsoft Pinyin
+or other input methods are left untouched.
+
 ## Build and verification
 
 Requirements on the Windows build host: Node + pnpm, Visual Studio Build Tools with the
@@ -122,9 +148,12 @@ node ime/build-windows-package.mjs   # staging payload: ime/dist/windows/root
 
 The tray, TSF DLL, recorder and remote helper compile on this Windows host. `pnpm typecheck`,
 `pnpm build:ime`, the Windows remote tests and the IME helper tests were run here; the
-installer was compiled with Inno Setup 6.7.3. Installation and real-app TSF composition/
-microphone/remote validation are left to the user's install test (this task did not install
-or register the input method into the system).
+installer was compiled with Inno Setup 6.7.3. The package build asserts that the complete
+engine backend chain and runtime manifest are present in the staged payload before packaging;
+the status HUD and disconnected-helper reset were exercised in isolated staging tray runs, and
+TSF `Activate` on-demand tray startup was exercised by loading the staged DLL and invoking its
+`ITfTextInputProcessor::Activate`. Installer upgrade/login behavior and real Windows
+input-method switching and real-app TSF composition/remote validation remain on the user's host.
 
 Known limits: TSF composition support varies by host application; 26.2 ETW requires the
 one-time administrator registry settings and a Bluetooth adapter restart (the settings page
