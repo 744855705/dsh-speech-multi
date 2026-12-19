@@ -16,6 +16,12 @@ describe('unified settings page save', () => {
     expect(html).not.toContain('ime-save-status')
   })
 
+  it('labels the floating microphone size for both Windows and Linux', async () => {
+    const html = await readFile(join(settingsDir, 'index.html'), 'utf8')
+    expect(html).toContain('悬浮球大小（Windows / Linux）')
+    expect(html).not.toContain('悬浮球大小（仅 Windows）')
+  })
+
   it('wires the single save handler to both remote and IME settings endpoints', async () => {
     const app = await readFile(join(settingsDir, 'app.js'), 'utf8')
     expect(app).not.toContain('ime-save')

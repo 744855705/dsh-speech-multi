@@ -111,7 +111,7 @@ hotwords/VAD and the selection hold. No engine or model logic is Windows-specifi
 The tray helper also owns a small topmost no-activate microphone button (30 px logical by
 default at 96 DPI, scaled with the system DPI; no taskbar entry). It is shown by default at
 the lower-right of the work area and can be dragged. The size is configurable from the Web
-settings page's **语音输入设置** card as **悬浮球大小（仅 Windows）** (slider 20–64 px, default 30):
+settings page's **语音输入设置** card as **悬浮球大小（Windows / Linux）** (slider 20–64 px, default 30):
 the value is stored as `floatingMicSize` in the IME's own `config.json`, published in the
 `hello`/`settings` events, and applied live by the tray (center-anchored, rounded region
 rebuilt, current icon repainted). Left click sends

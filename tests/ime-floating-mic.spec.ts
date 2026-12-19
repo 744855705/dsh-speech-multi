@@ -20,7 +20,11 @@ const waitFor = async (predicate: () => boolean, timeoutMs = 3000): Promise<void
   }
 }
 
-describe.runIf(process.platform === 'win32')('floating mic toggle-dictation message', () => {
+const socketPathFor = (dir: string, label: string): string => process.platform === 'win32'
+  ? `\\\\.\\pipe\\dsh-speech-ime-${label}-test-${process.pid}-${Date.now()}`
+  : join(dir, `${label}.sock`)
+
+describe('floating mic toggle-dictation message', () => {
   const cleanups: (() => Promise<void>)[] = []
   afterEach(async () => { for (const cleanup of cleanups.splice(0).reverse()) await cleanup() })
 
@@ -42,7 +46,7 @@ describe.runIf(process.platform === 'win32')('floating mic toggle-dictation mess
       toggleLocalDictation: async () => { toggles += 1 },
       confirm: async () => { confirms += 1 },
     } as unknown as ImeSession
-    const socketPath = `\\\\.\\pipe\\dsh-speech-ime-float-test-${process.pid}-${Date.now()}`
+    const socketPath = socketPathFor(dir, 'float')
     const server = new ImeServer({
       session,
       socketPath,
@@ -81,7 +85,7 @@ describe.runIf(process.platform === 'win32')('floating mic toggle-dictation mess
       currentState: 'idle',
       root: dir,
     } as unknown as ImeSession
-    const socketPath = `\\\\.\\pipe\\dsh-speech-ime-writer-test-${process.pid}-${Date.now()}`
+    const socketPath = socketPathFor(dir, 'writer')
     const server = new ImeServer({ session, socketPath, onTrigger: () => undefined, environment: { ...process.env, TEMP: dir, TMP: dir } })
     await server.listen()
     cleanups.push(async () => { await server.close() })

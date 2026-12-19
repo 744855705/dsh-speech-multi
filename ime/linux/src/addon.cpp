@@ -27,8 +27,10 @@
 #include <nlohmann/json.hpp>
 
 #include <fcntl.h>
+#include <sys/file.h>
 #include <sys/socket.h>
 #include <sys/un.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -275,6 +277,7 @@ public:
 
     void activate(const fcitx::InputMethodEntry &, fcitx::InputContextEvent &) override {
         ensureHelper();
+        spawnOverlay();
     }
 
     void deactivate(const fcitx::InputMethodEntry &, fcitx::InputContextEvent &) override {
@@ -450,6 +453,32 @@ private:
         return true;
     }
 
+    static void reapMiddleChild(pid_t pid) {
+        if (pid <= 0) return;
+        int status = 0;
+        while (::waitpid(pid, &status, 0) < 0 && errno == EINTR) {
+        }
+    }
+
+    std::string overlayLockPath() {
+        const std::string socket = socketPath();
+        const size_t slash = socket.find_last_of('/');
+        return (slash == std::string::npos ? std::string(".") : socket.substr(0, slash)) + "/overlay.lock";
+    }
+
+    // Cheap equivalent of the Windows named-mutex precheck: the overlay holds an
+    // exclusive flock on overlay.lock for its lifetime. If it is held, skip the fork
+    // instead of starting a full Qt/Wayland process only to lose the lock race.
+    bool overlayRunning() {
+        const std::string path = overlayLockPath();
+        const int fd = ::open(path.c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0600);
+        if (fd < 0) return false;
+        const bool locked = ::flock(fd, LOCK_EX | LOCK_NB) != 0;
+        if (!locked) ::flock(fd, LOCK_UN);
+        ::close(fd);
+        return locked;
+    }
+
     void spawnHelper() {
         std::string helper = environmentValue("DSH_SPEECH_IME_HELPER");
         if (helper.empty()) helper = "dsh-speech-ime-helper";
@@ -463,6 +492,27 @@ private:
             }
             ::_exit(0);
         }
+        reapMiddleChild(pid);
+    }
+
+    // Mirrors the Windows TSF Activate path: selecting the DSH voice input starts the
+    // floating button/tray helper on demand. The overlay's own instance lock makes a
+    // repeated activate cheap, and switching away never stops it.
+    void spawnOverlay() {
+        if (overlayRunning()) return;
+        std::string overlay = environmentValue("DSH_SPEECH_IME_OVERLAY");
+        if (overlay.empty()) overlay = "dsh-speech-ime-overlay";
+        pid_t pid = ::fork();
+        if (pid == 0) {
+            ::setsid();
+            pid_t second = ::fork();
+            if (second == 0) {
+                ::execlp(overlay.c_str(), overlay.c_str(), static_cast<char *>(nullptr));
+                ::_exit(127);
+            }
+            ::_exit(0);
+        }
+        reapMiddleChild(pid);
     }
 
     void closeHelper() {

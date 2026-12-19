@@ -372,10 +372,18 @@ behaviour with no disk write, so removing the plugin restores whatever was selec
   confirmations (`ime-helper locks clear <name>` or the settings dialog); the DSH page is unchanged.
 - **Linux IME**: `ime/linux/` is a C++/CMake fcitx5 addon providing a “语音输入” input source. It
   passes normal keys through, captures the trigger key (default hold `Ctrl+Alt+Space`, Esc cancels),
-  shows state in preedit, and commits the helper's text. The addon only forwards trigger keys; a
-  lightweight Node helper (`ime/helper/`, built into `lib/ime/helper/entry.js`) reuses the engine
-  client logic and records through `pw-record`, `parecord` or `arecord` at 16 kHz mono PCM16. The settings dialog is
-  `dsh-speech-ime-helper settings-ui`; build the payload with
+  shows state in preedit, and commits the helper's text. The addon also includes
+  `dsh-speech-ime-overlay` (Qt6 Widgets/Network/DBus + LayerShellQt): a topmost no-activate floating
+  microphone button shown by default at the lower-right of the work area, draggable, with the same
+  left-click `toggle-dictation`/preview-confirm behavior, state colours, right-click menu, tray icon
+  and `floatingMicSize` live sizing as Windows. It starts when the fcitx5 input method activates or
+  from its desktop entry (no login autostart), stays running when switching input methods, and
+  exits only from 退出; its watchdog restarts the Node helper with 2/4/8/15 s backoff. The overlay
+  needs `qt6-base` and `layer-shell-qt` and does not draw a caret-following HUD (Wayland has no
+  global caret API; status/preview stay in the fcitx5 preedit/candidate panel and notifications).
+  A lightweight Node helper (`ime/helper/`, built into `lib/ime/helper/entry.js`) reuses the engine
+  client logic and records through `pw-record`, `parecord` or `arecord` at 16 kHz mono PCM16. The
+  Web settings page is `dsh-speech-ime-helper settings-web`; build the payload with
   `node ime/build-linux-package.mjs` (it does not install anything). `ime/linux/PKGBUILD` packages
   that payload.
 - **Windows IME**: `ime/windows/` contains the tray helper (single global hotkey source,

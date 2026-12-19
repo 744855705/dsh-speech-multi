@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * Build the Linux IME payload: fcitx5 addon + Node helper + bundled Node runtime.
+ * Build the Linux IME payload: fcitx5 addon + floating overlay + Node helper + bundled Node runtime.
  *
  * This is a staging builder, not an installer. It writes a normal DESTDIR-like tree under
  * `ime/dist/linux/root/usr/...`; `ime/linux/PKGBUILD` packages that tree. It never touches
@@ -109,12 +109,17 @@ const addonLibrary = join(addonBuild, 'libdshspeechime.so')
 if (!existsSync(addonLibrary)) throw new Error(`fcitx5 addon was not built at ${addonLibrary}`)
 await mkdir(join(root, 'usr', 'lib', 'fcitx5'), { recursive: true })
 await cp(addonLibrary, join(root, 'usr', 'lib', 'fcitx5', 'libdshspeechime.so'))
+const overlayBinary = join(addonBuild, 'dsh-speech-ime-overlay')
+if (!existsSync(overlayBinary)) throw new Error(`floating overlay was not built at ${overlayBinary}`)
+await mkdir(join(root, 'usr', 'bin'), { recursive: true })
+await cp(overlayBinary, join(root, 'usr', 'bin', 'dsh-speech-ime-overlay'))
 await mkdir(join(root, 'usr', 'share', 'fcitx5', 'addon'), { recursive: true })
 await cp(join(repoRoot, 'ime', 'linux', 'data', 'dshspeechime.conf'), join(root, 'usr', 'share', 'fcitx5', 'addon', 'dshspeechime.conf'))
 await mkdir(join(root, 'usr', 'share', 'fcitx5', 'inputmethod'), { recursive: true })
 await cp(join(repoRoot, 'ime', 'linux', 'data', 'dshspeechime-im.conf'), join(root, 'usr', 'share', 'fcitx5', 'inputmethod', 'dshspeechime-im.conf'))
 await mkdir(join(root, 'usr', 'share', 'applications'), { recursive: true })
 await cp(join(repoRoot, 'ime', 'linux', 'data', 'dsh-speech-ime-settings.desktop'), join(root, 'usr', 'share', 'applications', 'dsh-speech-ime-settings.desktop'))
+await cp(join(repoRoot, 'ime', 'linux', 'data', 'dsh-speech-ime-overlay.desktop'), join(root, 'usr', 'share', 'applications', 'dsh-speech-ime-overlay.desktop'))
 await mkdir(join(root, 'usr', 'share', 'dsh-speech-ime', 'ibus'), { recursive: true })
 await cp(join(repoRoot, 'ime', 'linux', 'ibus', 'dsh_speech_ime.py'), join(root, 'usr', 'share', 'dsh-speech-ime', 'ibus', 'dsh_speech_ime.py'))
 await cp(join(repoRoot, 'ime', 'linux', 'ibus', 'README.md'), join(root, 'usr', 'share', 'dsh-speech-ime', 'ibus', 'README.md'))
@@ -137,6 +142,8 @@ await writeFile(join(output, 'manifest.json'), `${JSON.stringify({
     'usr/share/fcitx5/addon/dshspeechime.conf',
     'usr/share/fcitx5/inputmethod/dshspeechime-im.conf',
     'usr/share/applications/dsh-speech-ime-settings.desktop',
+    'usr/share/applications/dsh-speech-ime-overlay.desktop',
+    'usr/bin/dsh-speech-ime-overlay',
     'usr/bin/dsh-speech-ime-helper',
     'usr/share/ibus/component/dsh-speech-ime.xml',
     'usr/share/dsh-speech-ime/ibus/dsh_speech_ime.py',

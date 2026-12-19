@@ -16,7 +16,7 @@ not have to be copied or maintained twice.
 | `ime/remote/actions/` | Platform-independent action executor plus Linux (uinput), Windows (helper/SendInput) and macOS (CGEvent bridge) action backends. |
 | `ime/remote/config.ts`, `controller.ts` | IME-owned remote settings and the optional device-link controller. |
 | `ime/settings-web/` | Local browser settings page (SVG remote diagram, device picker, key editor). |
-| `ime/linux/` | fcitx5 C++ addon, config schema, IBus skeleton and desktop entry. |
+| `ime/linux/` | fcitx5 C++ addon, Qt6/LayerShellQt floating microphone overlay and tray, config schema, IBus skeleton and desktop entries. |
 | `ime/windows/` | Windows tray/TSF code, microphone icon, WASAPI recorder, Web settings entry, and the native remote helper. |
 | `ime/macos/` | macOS InputMethodKit input method (Swift): controller/runtime, local recording and CGEvent bridge, Info.plist. |
 
@@ -34,8 +34,10 @@ pnpm test
 node ime/build-linux-package.mjs           # staged Linux payload; does not install
 ```
 
-`ime/build-linux-package.mjs` runs `pnpm build:ime`, builds the fcitx5 addon, and writes a staged
-tree under `ime/dist/linux/`. It copies `ime/settings-web/` into the payload. The Windows package
+`ime/build-linux-package.mjs` runs `pnpm build:ime`, builds the fcitx5 addon and the
+`dsh-speech-ime-overlay` Qt6/LayerShellQt executable, and writes a staged tree under
+`ime/dist/linux/`. The Linux build needs Qt 6 Widgets/Network/DBus and LayerShellQt development files
+(`qt6-base`, `layer-shell-qt` on Arch). It copies `ime/settings-web/` into the payload. The Windows package
 builder (`ime/build-windows-package.mjs`, run on Windows) uses the same IME build, compiles the
 native targets with CMake, and copies the remote helper to `app/native/` when it was produced.
 On macOS the helper source can be compiled separately with
@@ -184,6 +186,47 @@ current state.
 | Linux | Copied BlueZ/Python ATVV voice and hidraw keys | uinput shortcut/media; `xdg-open` launch; shell/IME actions | Implemented; unit-tested; not installed into the live system or tested with the physical remote in this task. |
 | Windows | Copied C++/WinRT helper: BLE GATT voice, firmware-routed raw HID keys, 26.2 BthPort ETW keys bound to the selected voice connection | Tray global-hotkey SendInput fallback; TSF composition/preview; helper `inject`; `cmd /c start` launch; shell/IME actions | Ported from dsh-g9n9n-remote@dbae54a; built and unit-tested on the Windows host; not exercised with a physical remote in this task. |
 | macOS | Copied Swift/CoreBluetooth/IOHID helper (`build/darwin/g9n9n-helper`) | CGEvent keyboard/media bridge in the IMK bundle; `open` launch; shell/IME actions | First version written, including an InputMethodKit input method; Swift is not compiled or run in this Linux environment. |
+
+Linux notes:
+
+- `ime/linux/` also builds `dsh-speech-ime-overlay` (C++20, Qt6 Widgets/Network/DBus, LayerShellQt).
+  On Wayland it creates a wl-layer-shell overlay surface anchored to the primary screen; on X11 it
+  uses a frameless always-on-top Tool window. It connects to the shared helper's Unix control
+  socket (`$XDG_RUNTIME_DIR/dsh-speech-ime/control.sock`, or `DSH_SPEECH_IME_SOCKET`) with a reader
+  connection (`hello`) and a separate writer connection marked `writer`; commands are queued on
+  the writer so a busy reader never blocks the click (the same split the Windows tray uses).
+- On KDE Wayland it asks the running Plasma shell for the visible panels' geometry (read-only
+  `org.kde.PlasmaShell.evaluateScript`) so the default position stays 24 px inside the panel's
+  work area; other desktops and X11 use Qt's available geometry.
+- The floating microphone mirrors the Windows mechanisms: topmost and no-activate, shown by
+  default at the lower-right of the primary work area 24 px from the edges, 30 logical pixels by
+  default and scaled by Qt's DPI handling, rounded 41%, draggable with a 4 px threshold (a click
+  below the threshold sends `toggle-dictation`; a drag does not). Left click starts/stops local
+  dictation independently of the hotkey hold/toggle setting and confirms a pending preview; right
+  click opens the state-sensitive menu (取消录音 while recording; 确认上屏 / 取消预览 while
+  previewing; 设置..., 隐藏/显示麦克风悬浮窗, 打开配置目录, 退出). On Wayland this popup is a
+  dedicated small wl-layer-shell surface (Qt QMenu popups do not attach to the no-focus layer
+  surface); X11 and the tray menu use QMenu/QSystemTrayIcon. The tray menu has the common actions
+  only, matching the Windows tray helper. The floatingMicSize setting (20–64 px, default 30,
+  shared with Windows in the IME config) is published in `hello`/`settings` events and applied live
+  while keeping the button's centre fixed.
+- State icons follow the session: blue microphone = idle, red with a stop badge = recording, grey =
+  preparing/transcribing/loading, green with a check = preview. A `QSystemTrayIcon` tray icon
+  offers the common menu actions and a tooltip with the state (plus preview/error text truncated
+  to 40 characters); hiding the button leaves the tray to restore it, and visibility resets to
+  shown on the next overlay start. The overlay is single-instance per control socket
+  (`overlay.lock`, flock-based).
+- The overlay supervises the Node helper from a 1 s watchdog with 2/4/8/15 s retry backoff and a
+  15 s healthy reset, starts it on launch, and terminates only its own helper child on exit. A
+  helper disconnect resets the button/tooltip to idle and clears the preview. The fcitx5 addon's
+  `activate()` starts the overlay on demand (or launch it from the `DSH 语音输入` desktop entry);
+  there is no login autostart, switching away from the input method does not stop it, and only
+  the menu's 退出 ends it. 设置... runs `dsh-speech-ime-helper settings-web`; 打开配置目录 opens
+  `$XDG_CONFIG_HOME/dsh-speech-ime` with the platform launcher.
+- The Linux overlay does not draw a caret-following HUD: Wayland has no global API for another
+  application's caret or foreground-window title. Status, preview text and confirm/cancel stay in
+  the fcitx5 preedit/candidate panel and the helper's desktop notifications; the floating button
+  and tray tooltip mirror the helper state instead.
 
 Windows notes:
 
