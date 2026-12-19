@@ -715,13 +715,11 @@ LRESULT CALLBACK previewWindowProc(HWND window, UINT message, WPARAM wParam, LPA
 void updatePreviewWindow() {
     std::string state;
     std::wstring preview;
-    bool ownerTsf = false;
     std::string triggerMode;
     {
         std::lock_guard<std::mutex> lock(gStateMutex);
         state = gState;
         preview = gPreview;
-        ownerTsf = gOwnerTsf;
         triggerMode = gTriggerMode;
     }
     bool show = false;
@@ -730,32 +728,30 @@ void updatePreviewWindow() {
     std::wstring detail;
     std::wstring title;
     COLORREF mainColor = RGB(245, 245, 245);
-    if (!ownerTsf) {
-        if (state == "preview" && !preview.empty()) {
+    if (state == "preview" && !preview.empty()) {
             show = true;
             isPreview = true;
             mainText = preview;
             detail = L"Enter 上屏 · Esc 取消";
             title = L"DSH 语音输入 — 预览";
-        } else if (state == "recording") {
+    } else if (state == "recording") {
             show = true;
             mainText = L"● 录音中…";
             detail = triggerMode == "toggle" ? L"再按一次结束 · Esc 取消" : L"松开结束 · Esc 取消";
             title = L"DSH 语音输入 — 录音中";
             mainColor = RGB(255, 190, 180);
-        } else if (state == "transcribing") {
+    } else if (state == "transcribing") {
             show = true;
             mainText = L"… 识别中";
             detail = L"正在把语音转换为文字…";
             title = L"DSH 语音输入 — 识别中";
             mainColor = RGB(255, 225, 160);
-        } else if (state == "preparing" || state == "loading") {
+    } else if (state == "preparing" || state == "loading") {
             show = true;
             mainText = L"… 准备中";
             detail = L"正在加载语音模型…";
             title = L"DSH 语音输入 — 准备中";
             mainColor = RGB(210, 220, 255);
-        }
     }
     const std::wstring targetTitle = show ? foregroundTargetTitle() : std::wstring();
     const std::wstring targetText = targetTitle.empty() ? std::wstring() : (L"输入到：" + targetTitle);

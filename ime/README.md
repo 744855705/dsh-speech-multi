@@ -203,14 +203,16 @@ Windows notes:
   method's own processes under `{app}`, and registers a per-build content-hashed TSF DLL
   filename (`onlyifdoesntexist`) so upgrading never asks the user to close DeepSeek Harness or
   other apps.
-  When no TSF context owns the focused document, a topmost click-through no-activate HUD near
-  the caret is placed below the caret line (left edge aligned with the caret's left edge and
+  In every input-method mode (SendInput fallback and active DSH TSF), a topmost click-through
+  no-activate HUD is placed below the caret line (left edge aligned with the caret's left edge and
   top edge at the caret line bottom). It uses the Win32 caret first and the UI Automation
   focused TextPattern selection rectangle for Chromium/Electron windows, with the mouse only
   as a final fallback, clamped to the monitor work area. It shows `● 录音中…` (with the
   trigger-mode ending hint/Esc), `… 识别中`, `… 准备中` and `输入到：<foreground window title>`;
   it also carries the `autoCommit=false` preview text and Enter/Esc hints, refreshes every
-  300 ms, and hides when TSF owns the document or the helper disconnects. The installer no
+  300 ms, and hides on idle or helper disconnect. TSF never draws status or preview text in
+  the field; it keeps only an invisible zero-length composition target for final transcript
+  insertion (with an `ITfInsertAtSelection` fallback). The installer no
   longer writes a login Startup shortcut, deletes a legacy one during upgrade, and leaves the
   finish-page launch checkbox unchecked; the tray/helper starts when the user launches it
   manually or when the TSF text service is activated by selecting **DSH 语音输入**. Switching
@@ -220,10 +222,11 @@ Windows notes:
 - The 26.2/A0 batch needs the three BthPort ETW registry values (the settings page shows the
   copyable administrator command and requires a Bluetooth adapter restart). Windows 10 was not
   validated for this ETW path.
-- Windows uses the TSF text service for composition/preview; the tray's global low-level hook is
-  the single hotkey source, and the tray falls back to SendInput only when no TSF context owns
-  the focused document. `autoCommit=false` therefore shows a real TSF composition (or the tray's
-  floating preview) instead of only waiting for a hidden confirm.
+ - The tray's global low-level hook is the single hotkey source. The TSF text service owns
+  final transcript commits (with an invisible zero-length composition target) while the tray
+  owns the unified status/preview HUD in every input-method mode; SendInput remains the
+  fallback when no TSF context owns the focused document. `autoCommit=false` shows preview
+  text in the same HUD and confirms/cancels through the same Enter/Esc path.
 
 Known IME remote limitation:
 

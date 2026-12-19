@@ -379,21 +379,23 @@ behaviour with no disk write, so removing the plugin restores whatever was selec
   `node ime/build-linux-package.mjs` (it does not install anything). `ime/linux/PKGBUILD` packages
   that payload.
 - **Windows IME**: `ime/windows/` contains the tray helper (single global hotkey source,
-  microphone icon), a WASAPI recorder, a TSF text service with `ITfComposition` preview and
-  commits, and a Web settings entry. The tray's **设置...** menu opens the shared Web
+  microphone icon), a WASAPI recorder, a TSF text service that commits final transcripts,
+  and a Web settings entry. The tray's **设置...** menu opens the shared Web
   settings page via `node entry.js settings-web` (no PowerShell); the installer also adds a
   Start Menu shortcut **DSH 语音输入设置** to the same page. The tray reads the parsed hotkey
   from the Node helper's `hello`/`settings` events so changes apply without a restart; when a
   TSF context owns the focus the helper marks text events for that socket only and the tray
-  skips SendInput, otherwise the tray inserts with SendInput Unicode. With auto-commit off, TSF
-  shows the preview as a real composition (or the tray shows a topmost preview window in the
-  SendInput fallback). In the SendInput fallback that topmost click-through HUD also shows
-  `● 录音中…`, `… 识别中` or `… 准备中` and `输入到：<foreground window title>` near the
-  caret, with the HUD's left edge on the caret's left and its top edge on the next line below
-  the caret. Caret location uses the Win32 caret first and the UI Automation focused
-  TextPattern selection rectangle for Chromium/Electron windows, falling back to the pointer
-  only last; the HUD is clamped to the work area and refreshed every 300 ms. TSF
-  composition owns the display when active, and a helper disconnect hides the HUD. The installer
+  skips SendInput, otherwise the tray inserts with SendInput Unicode. In every input-method
+  mode the tray shows one unified topmost click-through HUD below the text caret with
+  `● 录音中…`, `… 识别中`, `… 准备中`, the optional `autoCommit=false` preview text plus
+  Enter/Esc hints, and `输入到：<foreground window title>`. The TSF service no longer draws
+  status or preview composition text at the caret; it keeps an invisible zero-length
+  composition target only so the final transcript still commits through the same path (with
+  an `ITfInsertAtSelection` fallback). The HUD's left edge aligns with the caret's left edge
+  and its top edge sits on the line below the caret. Caret location uses the Win32 caret
+  first and the UI Automation focused TextPattern selection rectangle for Chromium/Electron
+  windows, falling back to the pointer only last; the HUD is clamped to the work area and
+  refreshed every 300 ms. A helper disconnect hides the HUD. The installer
   no longer creates a login Startup shortcut (it removes a legacy one on upgrade and leaves the
   finish-page launch checkbox unchecked): the tray/helper starts only when the user launches it
   manually or switches to the DSH input method, whose TSF `Activate` starts the tray on demand;

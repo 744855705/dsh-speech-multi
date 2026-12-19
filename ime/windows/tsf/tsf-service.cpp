@@ -413,27 +413,23 @@ private:
         ITfRange *compositionRange = nullptr;
         hr = composition_->GetRange(&compositionRange);
         if (SUCCEEDED(hr) && compositionRange != nullptr) {
-            hr = compositionRange->SetText(ec, 0, text.c_str(), static_cast<LONG>(text.size()));
-            if (SUCCEEDED(hr)) compositionRange->Collapse(ec, TF_ANCHOR_END);
+            if (!text.empty()) {
+                hr = compositionRange->SetText(ec, 0, text.c_str(), static_cast<LONG>(text.size()));
+                if (SUCCEEDED(hr)) compositionRange->Collapse(ec, TF_ANCHOR_END);
+            }
             compositionRange->Release();
         }
         return hr;
     }
 
-    void showComposition(const std::wstring &text) {
-        if (text.empty()) return;
-        requestEdit([this, text](ITfContext *context, TfEditCookie ec) -> HRESULT {
-            if (composition_ != nullptr && compositionContext_ != context) return S_OK;
-            if (composition_ != nullptr) {
-                ITfRange *range = nullptr;
-                HRESULT hr = composition_->GetRange(&range);
-                if (FAILED(hr) || range == nullptr) return hr;
-                hr = range->SetText(ec, 0, text.c_str(), static_cast<LONG>(text.size()));
-                if (SUCCEEDED(hr)) range->Collapse(ec, TF_ANCHOR_END);
-                range->Release();
-                return hr;
-            }
-            return startComposition(ec, context, text);
+    // The tray HUD is the single status/preview surface for every input method. Keep an
+    // invisible, zero-length composition only as the edit target so commitText still replaces
+    // and ends the same composition the host has already accepted.
+    void ensureEmptyComposition() {
+        if (composition_ != nullptr) return;
+        requestEdit([this](ITfContext *context, TfEditCookie ec) -> HRESULT {
+            if (composition_ != nullptr) return S_OK;
+            return startComposition(ec, context, std::wstring());
         });
     }
 
@@ -509,10 +505,12 @@ private:
     }
 
     void showState(const std::string &state) {
-        if (state == "recording") showComposition(L"● 录音中… 松开结束");
-        else if (state == "transcribing") showComposition(L"… 识别中");
-        else if (state == "loading" || state == "preparing") showComposition(L"… 准备中");
-        else if (state == "idle") cancelComposition();
+        if (state == "recording" || state == "transcribing" || state == "loading"
+            || state == "preparing" || state == "preview") {
+            ensureEmptyComposition();
+        } else if (state == "idle") {
+            cancelComposition();
+        }
     }
 
     void handleLine(const std::string &line) {
@@ -526,7 +524,7 @@ private:
             showState(state_);
         } else if (type == "preview") {
             state_ = "preview";
-            showComposition(wideFromUtf8(jsonString(line, "text")));
+            ensureEmptyComposition();
         } else if (type == "commit") {
             state_ = "idle";
             commitText(wideFromUtf8(jsonString(line, "text")));

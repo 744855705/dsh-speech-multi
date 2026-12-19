@@ -5,14 +5,15 @@ shared Node IME helper over the named pipe `\\.\pipe\dsh-speech-ime-control`:
 
 1. `dsh-speech-ime-windows.exe` is the tray helper. It owns the global hotkey (low-level
    keyboard hook), starts the shared Node IME helper, shows the tray tooltip, and offers the
-   floating preview window for the SendInput path. It reads the parsed `hotkeySpec` from the
+   unified status/preview HUD for every input-method mode. It reads the parsed `hotkeySpec` from the
    helper's `hello` / `settings` events, so a configured hotkey takes effect without a
    restart. One instance per session; its microphone icon comes from `app.rc`, and its
    **设置...** menu opens the shared Web settings page in the browser.
 2. `dsh-speech-ime-tsf.dll` is the COM in-proc TSF text service (zh-CN keyboard profile
-   “DSH 语音输入”). It does not consume keys. It mirrors recorder/transcriber state and
-   the optional preview into an `ITfComposition`, and commits the final transcript through
-   the composition (with an `ITfInsertAtSelection` fallback). When its thread has the
+   “DSH 语音输入”). It does not consume keys and draws no status or preview text. While a
+   session is active it keeps an invisible zero-length `ITfComposition` target and commits
+   the final transcript through that composition (with an `ITfInsertAtSelection` fallback).
+   When its thread has the
    focused document it sends `tsf-focus:true` to the Node helper; the helper marks events
    for that socket only, and the tray skips its SendInput fallback. With no focused TSF
    context the tray inserts with SendInput Unicode.
@@ -55,10 +56,8 @@ hotwords/VAD and the selection hold. No engine or model logic is Windows-specifi
   becomes `tsfOwner` and receives text-bearing events directly with `tsfOwner:true`; the
   tray receives the same events with `owner:"tsf"` and does not SendInput them. If that
   connection closes, or the service reports focus false, events are plain broadcasts again.
-- With `autoCommit` off the TSF path shows the preview text as a real composition; the
-  SendInput path shows the same preview text and Enter/Esc hints in a HUD near the caret.
-  While TSF is not the owner, that topmost click-through no-activate HUD also shows
-  `● 录音中…` (with the trigger-mode ending hint and Esc), `… 识别中` or `… 准备中`, plus
+ - In every input-method mode the topmost click-through no-activate HUD shows the same
+   `● 录音中…` (with the trigger-mode ending hint and Esc), `… 识别中` or `… 准备中`, plus
   `输入到：<foreground window title>` so the insertion target is visible. It anchors to the
   foreground caret through the classic Win32 caret (`GetGUIThreadInfo`), and for Chromium/
   Electron-style windows without a Win32 caret through UI Automation's focused TextPattern
@@ -66,10 +65,11 @@ hotwords/VAD and the selection hold. No engine or model logic is Windows-specifi
   sits on the line below the caret (the caret line's bottom); if there is no room below it
   flips above. The mouse pointer is only the final fallback when neither caret API yields a
   valid rectangle. It is clamped to the monitor work area and follows the caret/target on a
-  300 ms timer. When TSF owns the
-  focused document its in-app composition carries the state and the HUD hides to avoid
-  duplication; a helper-pipe disconnect resets the tray state and hides the HUD. Windows uses
-  no notify-send/busctl.
+   300 ms timer. With `autoCommit` off the same HUD carries the preview text and Enter/Esc
+   hints; the TSF service never draws in-field status or preview composition text. It keeps
+   only an invisible zero-length composition target until commit/cancel so the final transcript
+   still enters through the composition path. A helper-pipe disconnect resets the tray state
+   and hides the HUD. Windows uses no notify-send/busctl.
 
 ## Installer independence
 
