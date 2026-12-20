@@ -3,7 +3,7 @@
 # `node ime/build-linux-package.mjs` and never runs an installer against the live system.
 pkgname=dsh-speech-ime
 pkgver=0.1.0
-pkgrel=4
+pkgrel=5
 pkgdesc="System voice input and floating microphone for fcitx5 backed by the dsh-speech-multi engine"
 arch=('x86_64')
 url="https://github.com/744855705/dsh-speech-multi"
