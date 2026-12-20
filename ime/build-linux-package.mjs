@@ -97,6 +97,10 @@ await cp(
 )
 await cp(join(repoRoot, 'ime', 'settings-web'), join(app, 'ime', 'settings-web'), { recursive: true, dereference: true })
 await cp(join(repoRoot, 'runtime'), join(app, 'runtime'), { recursive: true, dereference: true })
+// Compiled lib/src/runtime/assets.js resolves ../../runtime/assets.json, which lands at
+// app/lib/runtime/assets.json in the installed layout (not app/runtime/assets.json).
+await mkdir(join(app, 'lib', 'runtime'), { recursive: true })
+await cp(join(repoRoot, 'runtime', 'assets.json'), join(app, 'lib', 'runtime', 'assets.json'))
 await cp(join(repoRoot, 'package.json'), join(app, 'package.json'))
 for (const doc of ['LICENSE', 'NOTICE', 'THIRD_PARTY_NOTICES.md', 'README.md']) {
   if (existsSync(join(repoRoot, doc))) await cp(join(repoRoot, doc), join(app, doc))
@@ -153,6 +157,7 @@ await writeFile(join(output, 'manifest.json'), `${JSON.stringify({
     'usr/lib/dsh-speech-ime/ime/settings-web/app.js',
     'usr/lib/dsh-speech-ime/ime/settings-web/style.css',
     'usr/lib/dsh-speech-ime/runtime/assets.json',
+    'usr/lib/dsh-speech-ime/lib/runtime/assets.json',
   ],
 }, null, 2)}\n`, 'utf8')
 process.stdout.write(`Linux IME payload written to ${root}\n`)
