@@ -7,7 +7,8 @@
  * the conversation — the same split the Linux transport uses with its Python
  * helper, so a reader who knows one knows the other.
  *
- * The helper is compiled from `helper/main.swift` by `npm run build:helper`.
+ * The helper is compiled from `helper/main.swift` by
+ * `node ime/scripts/build-darwin-helper.mjs`.
  * A missing helper is reported as exactly that, not as a remote that went quiet:
  * the two need different fixes.
  */
@@ -50,6 +51,27 @@ const BUILT_HELPER = join(packageRoot(), 'build', 'darwin', 'g9n9n-helper')
  * are tested without a Bluetooth remote; the shipped build never sets it.
  */
 const HELPER_PATH = process.env.G9N9N_HELPER_PATH ?? BUILT_HELPER
+
+/**
+ * A program that runs the helper path, for tests.
+ *
+ * The tests substitute the compiled helper with a script so they can drive its protocol
+ * without a Bluetooth remote. On macOS a script runs by its shebang, but Windows cannot
+ * execute one that way — `spawn` fails with EFTYPE — so the suite could not run there at
+ * all. This says what should interpret the substituted path; the shipped build never sets
+ * it, and without it the helper is spawned exactly as before.
+ */
+const HELPER_PREFIX = process.env.G9N9N_HELPER_PREFIX
+
+/**
+ * What to spawn for one helper run.
+ * @param args - the mode and its arguments.
+ * @returns the command and its arguments, with the test prefix applied when one is set.
+ */
+function invocation(args: readonly string[]): { command: string; argv: string[] } {
+  if (HELPER_PREFIX === undefined) return { command: HELPER_PATH, argv: [...args] }
+  return { command: HELPER_PREFIX, argv: [HELPER_PATH, ...args] }
+}
 
 /** How long a helper may take to report itself ready. */
 const READY_TIMEOUT_MS = 20_000
@@ -121,7 +143,8 @@ export async function readInputMonitoring(): Promise<
 > {
   if (helperProblem() !== null) return 'unknown'
   let answer: 'granted' | 'denied' | 'undecided' | 'unknown' = 'unknown'
-  const child: ChildProcess = spawn(HELPER_PATH, ['access'], { stdio: ['pipe', 'pipe', 'pipe'] })
+  const probe = invocation(['access'])
+  const child: ChildProcess = spawn(probe.command, probe.argv, { stdio: ['pipe', 'pipe', 'pipe'] })
   await new Promise<void>(resolve => {
     let done = false
     const finish = (): void => {
@@ -135,8 +158,8 @@ export async function readInputMonitoring(): Promise<
     // timer per open is a leak the test process would show.
     const timer = setTimeout(finish, PROBE_TIMEOUT_MS)
     let buffer = ''
-    child.stdout!.setEncoding('utf8')
-    child.stdout!.on('data', (chunk: string) => {
+    child.stdout?.setEncoding('utf8')
+    child.stdout?.on('data', (chunk: string) => {
       const parsed = parseChunk(buffer + chunk)
       buffer = parsed.rest
       for (const message of parsed.messages) {
@@ -156,6 +179,92 @@ export async function readInputMonitoring(): Promise<
 }
 
 /**
+ * Resolve the CoreBluetooth peripheral UUID for one Bluetooth address.
+ *
+ * CoreBluetooth identifies a peripheral by a per-host UUID rather than its
+ * Bluetooth address. The helper reads both from the same IOHID device, where
+ * `DeviceAddress` and `PhysicalDeviceUniqueID` name the same remote, so a
+ * missing or ambiguous answer is an error rather than a reason to guess.
+ * @param address - canonical Bluetooth address of the selected remote.
+ * @returns the upper-case CoreBluetooth peripheral UUID.
+ */
+export async function resolveRemotePeripheral(address: string): Promise<string> {
+  const missing = helperProblem()
+  if (missing !== null) throw new Error(missing)
+  const probe = invocation(['identity', address])
+  const child: ChildProcess = spawn(probe.command, probe.argv, {
+    stdio: ['ignore', 'pipe', 'pipe'],
+  })
+  return await new Promise<string>((resolve, reject) => {
+    let done = false
+    let buffer = ''
+    let lastStderr = ''
+    const finish = (error: Error | null, value?: string): void => {
+      if (done) return
+      done = true
+      clearTimeout(timer)
+      try {
+        child.kill()
+      } catch {
+        /* already gone */
+      }
+      if (error !== null) reject(error)
+      else resolve(value ?? '')
+    }
+    const timer = setTimeout(() => {
+      finish(new Error('the macOS helper did not answer the identity query in time'))
+    }, PROBE_TIMEOUT_MS)
+    child.stdout?.setEncoding('utf8')
+    child.stdout?.on('data', (chunk: string) => {
+      const parsed = parseChunk(buffer + chunk)
+      buffer = parsed.rest
+      for (const message of parsed.messages) {
+        if (message.event === 'identity') {
+          const peripheral = typeof message.peripheral === 'string' ? message.peripheral.trim() : ''
+          if (peripheral === '') {
+            finish(new Error('the macOS helper returned no CoreBluetooth identity'))
+            return
+          }
+          finish(null, peripheral.toUpperCase())
+          return
+        }
+        if (message.event === 'error') {
+          finish(
+            new Error(message.reason ?? 'the macOS helper could not resolve the remote identity'),
+          )
+          return
+        }
+      }
+    })
+    child.stderr?.setEncoding('utf8')
+    child.stderr?.on('data', (text: string) => {
+      const lines = text
+        .trim()
+        .split('\n')
+        .filter(line => line !== '')
+      const line = lines[lines.length - 1]
+      if (line !== undefined) lastStderr = line
+    })
+    child.on('error', error => {
+      finish(
+        new Error(
+          `the macOS helper could not start: ${error instanceof Error ? error.message : String(error)}`,
+        ),
+      )
+    })
+    child.on('exit', code => {
+      finish(
+        new Error(
+          lastStderr === ''
+            ? `the macOS helper exited while resolving the remote identity${code === null ? '' : ` (code ${code})`}`
+            : lastStderr,
+        ),
+      )
+    })
+  })
+}
+
+/**
  * Start the helper and wait until it says it is ready.
  *
  * The lifecycle itself lives in `core/link/child-transport.ts`: both platforms run
@@ -163,7 +272,7 @@ export async function readInputMonitoring(): Promise<
  * and the exit guard are not macOS-specific. What stays here is which binary to
  * run and what the modes mean.
  * @param mode - which link to own: `voice` or `keys`.
- * @param args - address and, for voice, the name the system reports.
+ * @param args - address and, for voice, the CoreBluetooth peripheral UUID.
  * @param onMessage - receives every line after `ready`.
  * @param onEnd - called once if the helper disappears after becoming ready.
  * @returns the running helper.
@@ -176,9 +285,10 @@ export async function startHelper(
 ): Promise<HelperProcess> {
   const missing = helperProblem()
   if (missing !== null) throw new Error(missing)
+  const run = invocation([mode, ...args])
   return await startChildTransport({
-    command: HELPER_PATH,
-    args: [mode, ...args],
+    command: run.command,
+    args: run.argv,
     label: 'the macOS helper',
     readyTimeoutMs: READY_TIMEOUT_MS,
     onMessage,

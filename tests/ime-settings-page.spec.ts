@@ -18,7 +18,7 @@ describe('unified settings page save', () => {
 
   it('labels the floating microphone size for both Windows and Linux', async () => {
     const html = await readFile(join(settingsDir, 'index.html'), 'utf8')
-    expect(html).toContain('悬浮球大小（Windows / Linux）')
+    expect(html).toContain('悬浮球大小（Windows / Linux / macOS）')
     expect(html).not.toContain('悬浮球大小（仅 Windows）')
   })
 
@@ -31,5 +31,18 @@ describe('unified settings page save', () => {
     expect(saveBody).toContain("'/api/remote'")
     expect(saveBody).toContain("'/api/ime-settings'")
     expect(saveBody).toContain('failures.join')
+  })
+
+  it('offers click-to-record hotkey binding with platform labels and a conflict hint', async () => {
+    const html = await readFile(join(settingsDir, 'index.html'), 'utf8')
+    expect(html).toContain('id="ime-hotkey-record"')
+    expect(html).toContain('type="button"')
+    expect(html).toContain('id="ime-hotkey-warning"')
+    const app = await readFile(join(settingsDir, 'app.js'), 'utf8')
+    expect(app).toContain("qs('ime-hotkey-record')")
+    expect(app).toContain('function startImeHotkeyRecording')
+    expect(app).toContain('function platformHotkeyText')
+    expect(app).toContain('imeView?.hotkeyConflict')
+    expect(app).toContain('isModifierKeyCode')
   })
 })

@@ -362,7 +362,7 @@ behaviour with no disk write, so removing the plugin restores whatever was selec
   that plugin-only setting. The IME default is the visible CPU provider with the smallest advertised
   memory, currently `multi-xasr`.
 - **Backends**: one process per `(dataRoot, providerId)`, started on demand by the first client and
-  guarded by a single-instance lock and local socket (Unix socket on Linux, named pipe on Windows).
+  guarded by a single-instance lock and local socket (Unix socket on Linux and macOS, named pipe on Windows).
   There is no global daemon. Closing the plugin or the IME does not stop a backend another client
   still holds.
 - **Preparation**: provider preparation still performs its own downloads and builds. Shared
@@ -427,16 +427,22 @@ behaviour with no disk write, so removing the plugin restores whatever was selec
   run here; installing and live testing TSF composition/microphone/remote are left to the user.
   See `ime/windows/README.md`.
 - **macOS IME (InputMethodKit)**: `ime/macos/` contains a Swift input method bundle whose server
-  talks to the same Node IME helper over its control socket, honours the configured hotkey while
-  the input method is active, renders state and preview through marked text and commits with
-  `insertText`. The bundle executable also implements `--record` (AVAudioEngine → 16 kHz mono
-  PCM16 WAV), `--inject-key`/`--inject-media` (CGEvent) and `--access` (Accessibility probe), and
-  the Node helper's macOS branches call those modes. Build a staged `.app` on macOS with
+  talks to the same Node IME helper over its control socket. The app process carries the IMK
+  controller plus the macOS desktop surfaces: a global `CGEventTap` hotkey (with IMK fallback
+  that releases on modifier polling or a second press and helper-side queued release),
+  menu-bar and floating microphone controls, a caret-following HUD, CGEvent Unicode text fallback
+  and a 1 s helper watchdog with 2/4/8/15 s backoff. Committed text uses `insertText` while an
+  IMK client is active and falls back to CGEvent injection otherwise. The helper's single
+  instance is decided by the OS socket binding, not a file lock. The bundle executable also
+  implements `--record` (AVAudioEngine → 16 kHz mono PCM16 WAV), `--inject-key`/`--inject-media`/
+  `--inject-text` (CGEvent) and `--access` (Accessibility probe), and the Node helper's macOS
+  branches call those modes. Build a staged `.app` on macOS with
   `node ime/build-macos-package.mjs`; it defaults to the host architecture (Intel x86_64 on an
-  Intel Mac) and supports `--universal` when both Node runtimes are supplied. The settings web
-  page served by the helper also edits the basic IME settings (`config.json`). Swift and the
-  macOS remote helper were not compiled or run in this Linux environment; see `ime/macos/README.md`
-  and `ime/README.md`.
+  Intel Mac) and supports `--universal` when both Node runtimes are supplied. The macOS remote
+  layer follows the latest address ↔ CoreBluetooth UUID identity binding and per-frame/report
+  source filtering from the DSH remote plugin. The app and remote helper were compiled, signed
+  and exercised locally on this Mac; installing the input source, TCC grants, real dictation and
+  a physical remote remain manual. See `ime/macos/README.md` and `ime/README.md`.
 - **Triggers and remote controls**: `ime/helper/triggers.ts` defines a `TriggerSource` that
   emits press/release/cancel/confirm. The keyboard addon is the first source; the optional G9N9N
   remote adds its own capture path under `ime/remote/` without changing the local recording path.
@@ -521,9 +527,17 @@ default.
   Windows host and the Inno Setup package was produced, but the text service was not registered or
   installed in this task; live TSF composition, microphone capture and the physical remote paths
   remain the user's install test. The Windows 10 path for the 26.2 ETW key transport is unvalidated.
-- The macOS InputMethodKit source, its local recorder and the copied Swift remote helper were
-  written for this first version but not compiled or run on macOS in this environment; only its
-  Node-side platform branches, protocol mapping and settings API are covered by tests.
+- The macOS InputMethodKit app, its native UI/hotkey tap/helper supervisor and the copied Swift
+  remote helper compile and run on this Mac; the staged app was verified with workspace paths
+  (menu-bar item, floating button, HUD, hotkey tap, preview keys, settings reload, helper
+  restart and stale-socket recovery). Installing and selecting the input source in a real login
+  session, TCC permission grants, live microphone dictation and a physical remote remain manual.
+  The default Control+Option+Space chord is also a macOS symbolic shortcut (“Select the next
+  source in the Input menu”); the app detects and warns about the conflict, and the system
+  shortcut must be disabled in System Settings → Keyboard → Keyboard Shortcuts → Input Sources.
+  Ad-hoc macOS builds pin their designated requirement to the bundle identifier so granted TCC
+  permissions survive rebuilds; after replacing a pre-0.1.6 build, remove and re-add the old
+  Accessibility entry once.
 - The IBus engine was not run (IBus is absent in this environment). Remote-control trigger capture
   is intentionally left as an interface only.
 - The plugin still registers all visible providers at activation; the engine backends start only

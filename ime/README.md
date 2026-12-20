@@ -18,7 +18,7 @@ not have to be copied or maintained twice.
 | `ime/settings-web/` | Local browser settings page (SVG remote diagram, device picker, key editor). |
 | `ime/linux/` | fcitx5 C++ addon, Qt6/LayerShellQt floating microphone overlay and tray, config schema, IBus skeleton and desktop entries. |
 | `ime/windows/` | Windows tray/TSF code, microphone icon, WASAPI recorder, Web settings entry, and the native remote helper. |
-| `ime/macos/` | macOS InputMethodKit input method (Swift): controller/runtime, local recording and CGEvent bridge, Info.plist. |
+| `ime/macos/` | macOS InputMethodKit input method (Swift): IMK controller, native runtime/UI, global hotkey tap, local recording, CGEvent bridge, Info.plist. |
 
 The DSH plugin package contains `lib/` and `src/` only; IME sources and compiled IME artifacts
 live under `ime/` and are excluded from the package. `package.json` `files` has no `ime` entry and
@@ -40,9 +40,10 @@ node ime/build-linux-package.mjs           # staged Linux payload; does not inst
 (`qt6-base`, `layer-shell-qt` on Arch). It copies `ime/settings-web/` into the payload. The Windows package
 builder (`ime/build-windows-package.mjs`, run on Windows) uses the same IME build, compiles the
 native targets with CMake, and copies the remote helper to `app/native/` when it was produced.
-On macOS the helper source can be compiled separately with
-`node ime/scripts/build-darwin-helper.mjs` (Xcode command line tools required). The macOS IME
-bundle builder is `node ime/build-macos-package.mjs`; see `ime/macos/README.md`.
+On macOS the full IME bundle builder is `node ime/build-macos-package.mjs` (Xcode command line
+tools required); it runs the IME TypeScript build, compiles the Swift IME, builds the remote
+helper with `node ime/scripts/build-darwin-helper.mjs`, verifies the payload and signs the app.
+See `ime/macos/README.md`.
 
 ## Remote control
 
@@ -127,10 +128,12 @@ transport reports the remote address that actually produced a frame or report al
 data. The shared rule in `ime/remote/host/core/device-assignment.ts` compares that source with the
 session's selected address and drops anything attributed to another remote before it can reach the
 voice state machine, key folding, notifications or actions. Linux BlueZ supplies the real device
-address parsed from the D-Bus characteristic path (`path_keyword`); Linux hidraw, the macOS
-voice/keys wrappers and the Windows helper attach the address they opened. The DSH remote plugin
-carries the same shared rule in its own copy of this code; both processes keep working without
-detecting or locking against each other.
+address parsed from the D-Bus characteristic path (`path_keyword`); Linux hidraw and the Windows
+helper attach the address they opened. On macOS the selected Bluetooth address is resolved
+through the IOHID device's `DeviceAddress`/`PhysicalDeviceUniqueID` to its CoreBluetooth UUID;
+the voice helper binds only that UUID and each frame/report carries both the address and UUID,
+which the host checks again. The DSH remote plugin carries the same shared rule in its own copy
+of this code; both processes keep working without detecting or locking against each other.
 
 ### Settings page
 
@@ -185,7 +188,7 @@ current state.
 |---|---|---|---|
 | Linux | Copied BlueZ/Python ATVV voice and hidraw keys | uinput shortcut/media; `xdg-open` launch; shell/IME actions | Implemented; unit-tested; not installed into the live system or tested with the physical remote in this task. |
 | Windows | Copied C++/WinRT helper: BLE GATT voice, firmware-routed raw HID keys, 26.2 BthPort ETW keys bound to the selected voice connection | Tray global-hotkey SendInput fallback; TSF composition/preview; helper `inject`; `cmd /c start` launch; shell/IME actions | Ported from dsh-g9n9n-remote@dbae54a; built and unit-tested on the Windows host; not exercised with a physical remote in this task. |
-| macOS | Copied Swift/CoreBluetooth/IOHID helper (`build/darwin/g9n9n-helper`) | CGEvent keyboard/media bridge in the IMK bundle; `open` launch; shell/IME actions | First version written, including an InputMethodKit input method; Swift is not compiled or run in this Linux environment. |
+| macOS | Copied Swift/CoreBluetooth/IOHID helper (`build/darwin/g9n9n-helper`) with address ↔ CoreBluetooth UUID identity binding, per-frame/report source filtering and UUID-filtered log recovery | CGEvent keyboard/media/text bridge in the IMK bundle; `open` launch; shell/IME actions | Implemented and compiled on this Mac; remote identity/switch tests and local UI/hotkey/helper checks pass; installation, TCC grants and a physical remote remain manual. |
 
 Linux notes:
 
@@ -277,16 +280,38 @@ Known IME remote limitation:
   preview, that press is currently skipped (the settings status records the busy press) instead of
   being queued. Local hotkey recording and transcription look like the previous IME behavior.
 
-Known macOS first-version caveats (to resolve on a Mac):
+macOS notes:
 
-- The Swift sources in `ime/macos/Sources/` and the copied remote helper have not been
-  compiled or run here; `swiftc`/InputMethodKit/CoreGraphics assumptions need device validation.
-- Permission attribution (Microphone, Accessibility, Input Monitoring) between the IMK app and
-  the Node/remote helpers it spawns must be checked in System Settings on the Mac. The source
-  states the intended permissions and the settings page shows each platform's reported state.
-- The remote's some-batch key compatibility profile is shipped next to the compiled profile
-  module, but the settings page does not yet serve it as a download; install it manually if the
-  page reports dropped key reports on a specific firmware batch.
+- The macOS frontend is one IMK app process that also owns the menu-bar item, floating microphone,
+  HUD, global hotkey tap, CGEvent text injection and helper supervision. It adds no instance lock;
+  the system owns the input-method process and the helper's Unix socket ownership decides
+  single-instance start/attach. Only the engine's model selection/preparation lock remains.
+- The default macOS chord is Control+Option+Space (the shared config stores it as
+  `Ctrl+Alt+Space`; Alt is Option on macOS). With Accessibility and Input Monitoring
+  granted, the global tap consumes it and preview Enter/Escape in every application.
+  Without them, the IMK controller keeps a hotkey/preview fallback while the DSH input
+  source is active and entered text is marked in the client. Because IMK delivers only
+  keyDown/mouse events, the fallback releases on modifier-flag polling or a second
+  hotkey press, and the helper queues a release that arrives during `startUtterance()`.
+- macOS reserves Control+Option+Space for its own “Select the next source in the Input
+  menu” shortcut. The native app detects an enabled symbolic-shortcut conflict from
+  `com.apple.symbolichotkeys`, warns in its menus, and opens Keyboard settings; the user
+  must disable that system shortcut for the IME hotkey to work. The app never changes
+  system shortcuts automatically.
+- Every launch checks the real Microphone, Accessibility and Input Monitoring grant
+  state and requests what is missing, so the app appears in those Privacy & Security
+  lists; Bluetooth is requested from **权限与授权…** (remote control only). The
+  Accessibility prompt is only sent when `AXIsProcessTrusted()` is false and is
+  deduplicated per launch; the explicit menu request can ask again. The ad-hoc macOS
+  build pins its designated requirement to `identifier "io.github.inputmethod.dshspeechime.macos"`
+  instead of a per-build cdhash, so TCC grants survive later rebuilds. After replacing
+  a pre-0.1.6 build, remove and re-add the old Accessibility entry once.
+- The voice hotkey in the settings page is recorded by clicking **录制快捷键** and
+  pressing the chord; the helper validates saved chords and warns about macOS system
+  shortcut conflicts.
+- The settings page serves the shipped Bluetooth-logging profile for download on macOS.
+- Still manual: installing the bundle, registering the input source after login, TCC attribution
+  between the app/Node helper/remote helper, live microphone dictation and a physical remote.
 
 ## Verification
 
@@ -295,16 +320,28 @@ Known macOS first-version caveats (to resolve on a Mac):
   validation, chord mapping, action execution, controller gating, the local settings server, the
   ATVV voice capture path, shared device-assignment tests and the ported Windows remote backend
   tests (candidate parsing, ETW report normalization/registry gate, address-bound handles, helper
-  voice/key wrappers, TSF owner routing and the Windows hotkey spec).
+  voice/key wrappers, TSF owner routing and the Windows hotkey spec). The macOS additions cover
+  the no-lock socket ownership path, the Darwin hotkey spec, the profile download, remote
+  identity resolution, bound-peripheral mismatch, per-frame/report filtering, log source
+  filtering, offline no-fallback, a switch during a pending firmware lookup, the 22×16-point
+  语音 keycap input-source icon format, hotkey recording/validation and macOS symbolic-shortcut
+  conflict detection.
 - The Windows native targets and the Inno Setup installer were built on this host; the Windows
   tests pass apart from the pre-existing 23 Windows-hostile baseline failures.
-- Not verified in this task: installation to the system, a real physical remote press/voice
-  capture, uinput injection into a live window, TSF composition in a real Windows application,
-  or the macOS Swift build/run and IMK bundle on a real desktop session.
+- On this Mac (macOS 15.8.3, x86_64) the staged app was compiled, signed, launched with workspace
+  paths, and observed to show its menu-bar item, floating mic and preview HUD; a synthetic hotkey
+  produced press/release, preview Enter produced confirm, a floating-button click produced
+  `toggle-dictation`, a settings reload resized the button live and a killed helper restarted with
+  the expected backoff. Stale-socket recovery and the absence of a lock file were also observed.
+- Not verified in this task: installation to the system, registering/selecting the input source
+  in a real login session, TCC permission grants, live microphone dictation, a real physical
+  remote press/voice capture, uinput injection into a live window, or TSF composition in a real
+  Windows application.
 
 ## Source provenance
 
 The files under `ime/remote/host/` and `ime/remote/shared/` are adapted from
-`dsh-g9n9n-remote` (version `0.3.0-rc.4.0.1`, commit `dbae54a`, Apache-2.0, Copyright 2026 744855705) with the
-DSH page/routes/DOM layers and its official-speech transcriber removed. See `ime/remote/NOTICE.md`
+`dsh-g9n9n-remote` (version `0.3.0-rc.4.0.1`, commit `dbae54a`, plus macOS remote identity
+isolation synced from commit `4e41526`; Apache-2.0, Copyright 2026 744855705) with the DSH
+page/routes/DOM layers and its official-speech transcriber removed. See `ime/remote/NOTICE.md`
 and `THIRD_PARTY_NOTICES.md`.

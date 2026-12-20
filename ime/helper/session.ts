@@ -23,7 +23,7 @@ import type { ImeSettings } from './settings.ts'
 import { readImeSettings } from './settings.ts'
 import { writeImeSettings } from './settings.ts'
 import type { TriggerEvent, TriggerHub } from './triggers.ts'
-import type { WindowsHotkeySpec } from './hotkey-spec.ts'
+import type { DarwinHotkeySpec, WindowsHotkeySpec } from './hotkey-spec.ts'
 
 /** Events the session sends to its UI (addon or CLI). */
 export type ImeSessionEvent =
@@ -33,7 +33,7 @@ export type ImeSessionEvent =
   | { readonly type: 'error'; readonly message: string; readonly code?: string }
   | { readonly type: 'providers'; readonly selected: string; readonly providers: readonly { readonly id: string; readonly name: string; readonly device: string }[] }
   | { readonly type: 'prepare'; readonly providerId: string; readonly preparation: unknown }
-  | { readonly type: 'settings'; readonly settings: { readonly hotkey: string; readonly triggerMode: 'hold' | 'toggle'; readonly autoCommit: boolean; readonly language: string; readonly floatingMicSize: number; readonly hotkeySpec?: WindowsHotkeySpec | null } }
+  | { readonly type: 'settings'; readonly settings: { readonly hotkey: string; readonly triggerMode: 'hold' | 'toggle'; readonly autoCommit: boolean; readonly language: string; readonly floatingMicSize: number; readonly hotkeySpec?: WindowsHotkeySpec | null; readonly darwinHotkeySpec?: DarwinHotkeySpec | null } }
 
 /** Options for creating a session. */
 export interface ImeSessionOptions {
@@ -68,6 +68,8 @@ export class ImeSession {
   private stopped = false
   private available = true
   private availabilityError: string | undefined
+  private startingUtterance = false
+  private pendingRelease = false
 
   constructor(options: ImeSessionOptions) {
     this.environment = options.environment ?? process.env
@@ -252,13 +254,27 @@ export class ImeSession {
       case 'press':
         if (this.state === 'preview') return
         if (this.state === 'idle') {
-          await this.startUtterance()
+          if (this.startingUtterance) return
+          this.startingUtterance = true
+          this.pendingRelease = false
+          try {
+            await this.startUtterance()
+          } finally {
+            this.startingUtterance = false
+            const finish = this.pendingRelease
+              && this.settings.triggerMode === 'hold'
+              && (this.state as SessionState) === 'recording'
+            this.pendingRelease = false
+            if (finish) await this.finishUtterance()
+          }
         } else if (this.state === 'recording' && this.settings.triggerMode === 'toggle') {
           await this.finishUtterance()
         }
         return
       case 'release':
-        if (this.state === 'recording' && this.settings.triggerMode === 'hold') await this.finishUtterance()
+        if (this.settings.triggerMode !== 'hold') return
+        if (this.state === 'recording') await this.finishUtterance()
+        else if (this.startingUtterance) this.pendingRelease = true
         return
       case 'cancel':
         await this.cancelUtterance()

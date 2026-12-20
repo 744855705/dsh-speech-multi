@@ -19,13 +19,101 @@ struct DSHHotKey {
         return modifiersHeld(in: event)
     }
 
-    func modifiersHeld(in event: NSEvent) -> Bool {
-        let flags = event.modifierFlags
+    /// Whether a CGEventTap event carries exactly this hotkey's modifiers.
+    func modifiersMatch(_ flags: CGEventFlags) -> Bool {
+        flags.contains(.maskControl) == ctrl
+            && flags.contains(.maskAlternate) == alt
+            && flags.contains(.maskShift) == shift
+            && flags.contains(.maskCommand) == meta
+    }
+
+    var hasModifier: Bool {
+        ctrl || alt || shift || meta
+    }
+
+    func modifiersHeld(in flags: NSEvent.ModifierFlags) -> Bool {
         return flags.contains(.control) == ctrl
             && flags.contains(.option) == alt
             && flags.contains(.shift) == shift
             && flags.contains(.command) == meta
     }
+
+    func modifiersHeld(in event: NSEvent) -> Bool {
+        modifiersHeld(in: event.modifierFlags)
+    }
+
+    /// Human-readable name for the configured chord on macOS.
+    var label: String {
+        var parts: [String] = []
+        if ctrl { parts.append("Control") }
+        if alt { parts.append("Option") }
+        if shift { parts.append("Shift") }
+        if meta { parts.append("Command") }
+        parts.append(Self.displayKeyNames[keyCode] ?? "键码\(keyCode)")
+        return parts.joined(separator: "+")
+    }
+
+    /// NSEvent modifier flags for the four modifiers this IME matches.
+    var modifierFlags: UInt64 {
+        (ctrl ? 0x0004_0000 : 0)
+            | (alt ? 0x0008_0000 : 0)
+            | (shift ? 0x0002_0000 : 0)
+            | (meta ? 0x0010_0000 : 0)
+    }
+
+    /// An enabled macOS symbolic shortcut (System Settings → Keyboard →
+    /// Keyboard Shortcuts) that consumes the same chord before the event tap
+    /// or the active IMK controller can see it.
+    func systemShortcutConflict() -> (id: Int, name: String)? {
+        guard let data = try? Data(contentsOf: Self.symbolicHotkeysURL),
+              let root = try? PropertyListSerialization.propertyList(from: data, options: [], format: nil) as? [String: Any],
+              let entries = root["AppleSymbolicHotKeys"] as? [String: Any] else { return nil }
+        let wantedKey = Int(keyCode)
+        let wantedFlags = modifierFlags & Self.systemModifierMask
+        for (rawID, rawEntry) in entries {
+            guard let id = Int(rawID), let entry = rawEntry as? [String: Any] else { continue }
+            let enabled = (entry["enabled"] as? NSNumber)?.boolValue ?? false
+            guard enabled,
+                  let value = entry["value"] as? [String: Any],
+                  let parameters = value["parameters"] as? [Any],
+                  parameters.count >= 3,
+                  let keyCode = (parameters[1] as? NSNumber)?.intValue,
+                  let flags = (parameters[2] as? NSNumber)?.uint64Value,
+                  keyCode == wantedKey,
+                  (flags & Self.systemModifierMask) == wantedFlags else { continue }
+            return (id, Self.systemShortcutName(id))
+        }
+        return nil
+    }
+
+    static let systemModifierMask: UInt64 = 0x0002_0000 | 0x0004_0000 | 0x0008_0000 | 0x0010_0000
+
+    private static var symbolicHotkeysURL: URL {
+        FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/Preferences/com.apple.symbolichotkeys.plist")
+    }
+
+    private static func systemShortcutName(_ id: Int) -> String {
+        switch id {
+        case 60: return "选择上一个输入源"
+        case 61: return "在输入菜单中切换到下一个输入源"
+        case 64, 65: return "显示聚焦搜索"
+        default: return "系统快捷键 #\(id)"
+        }
+    }
+
+    private static let displayKeyNames: [UInt16: String] = {
+        var names: [UInt16: String] = [
+            36: "Return", 48: "Tab", 49: "Space", 51: "Delete", 53: "Escape",
+            122: "F1", 120: "F2", 99: "F3", 118: "F4", 96: "F5", 97: "F6",
+            98: "F7", 100: "F8", 101: "F9", 109: "F10", 103: "F11", 111: "F12",
+            123: "←", 124: "→", 125: "↓", 126: "↑",
+        ]
+        for (name, code) in keyCodes where names[code] == nil {
+            names[code] = name.count == 1 ? name.uppercased() : name.capitalized
+        }
+        return names
+    }()
 
     static func parse(_ text: String) -> DSHHotKey? {
         let parts = text

@@ -16,7 +16,8 @@ export interface HelperMessage {
    * The two used to be the same event, which meant a remote going to sleep looked
    * like a broken helper and had the host kill a process that was working fine.
    */
-  readonly event: 'ready' | 'frame' | 'report' | 'access' | 'ended' | 'error' | 'log' | 'bound'
+  readonly event:
+    'ready' | 'frame' | 'report' | 'access' | 'ended' | 'error' | 'log' | 'bound' | 'identity'
   /** Hex payload of a frame or report. */
   readonly data?: string
   /**
@@ -28,6 +29,14 @@ export interface HelperMessage {
   readonly channel?: string
   /** Bluetooth address of the remote that actually produced a frame, when known. */
   readonly address?: string
+  /**
+   * CoreBluetooth peripheral UUID the transport is bound to, when known.
+   *
+   * macOS identifies a peripheral by a per-host UUID rather than its Bluetooth
+   * address. The helper reports the UUID it actually bound, and each frame or
+   * report carries it, so the host can reject data from any other remote.
+   */
+  readonly peripheral?: string
   /** HCI connection handle, when a helper binds its GATT link to a trace. */
   readonly handle?: number
   /** Why the helper failed, or why the link ended. */

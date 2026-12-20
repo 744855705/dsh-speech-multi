@@ -14,7 +14,7 @@
  */
 import { cp, mkdir, readFile, readdir, realpath, rm, writeFile } from 'node:fs/promises'
 import { existsSync } from 'node:fs'
-import { execFileSync } from 'node:child_process'
+import { execFileSync, spawnSync } from 'node:child_process'
 import { dirname, join, resolve, relative } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { normalizeTreeModes } from './scripts/package-modes.mjs'
@@ -137,11 +137,43 @@ run('xcrun', [
   '-framework', 'AVFoundation',
   '-framework', 'ApplicationServices',
   '-framework', 'CoreGraphics',
+  '-framework', 'CoreBluetooth',
 ], { env: { ...process.env, MACOSX_DEPLOYMENT_TARGET: '11.0' } })
 
 run(process.execPath, [join(repoRoot, 'ime', 'scripts', 'build-darwin-helper.mjs'), ...helperBuildArgs])
 
 await cp(join(repoRoot, 'ime', 'macos', 'Info.plist'), join(contents, 'Info.plist'))
+await cp(join(repoRoot, 'ime', 'macos', 'Resources'), join(contents, 'Resources'), {
+  recursive: true,
+  dereference: true,
+})
+for (const required of [
+  'Info.plist',
+  'Resources/DSH.tiff',
+  'Resources/zh-Hans.lproj/InfoPlist.strings',
+  'Resources/zh_CN.lproj/InfoPlist.strings',
+  'Resources/en.lproj/InfoPlist.strings',
+]) {
+  if (!existsSync(join(contents, required))) {
+    throw new Error(`incomplete macOS input method declaration: missing Contents/${required}`)
+  }
+}
+const iconInfo = execFileSync('tiffutil', ['-info', join(contents, 'Resources', 'DSH.tiff')], {
+  encoding: 'utf8',
+})
+for (const expected of [
+  'Image Width: 22 Image Length: 16',
+  'Resolution: 72, 72',
+  'Image Width: 44 Image Length: 32',
+  'Resolution: 144, 144',
+  'Bits/Sample: 8',
+  'Lempel-Ziv & Welch encoding',
+  'Alpha: Present',
+]) {
+  if (!iconInfo.includes(expected)) {
+    throw new Error(`macOS input source icon is not the expected 22x16 pt 8-bit alpha TIFF: missing ${expected}`)
+  }
+}
 await cp(join(repoRoot, 'ime', 'dist', 'imelib'), join(appDirectory, 'lib'), { recursive: true, dereference: true })
 await cp(
   join(repoRoot, 'ime', 'remote', 'host', 'platform', 'darwin', 'profiles'),
@@ -150,9 +182,34 @@ await cp(
 )
 await cp(join(repoRoot, 'ime', 'settings-web'), join(appDirectory, 'ime', 'settings-web'), { recursive: true, dereference: true })
 await cp(join(repoRoot, 'runtime'), join(appDirectory, 'runtime'), { recursive: true, dereference: true })
+// Compiled src/runtime/assets.js resolves ../../runtime/assets.json, which lands at
+// app/lib/runtime/assets.json in the installed layout (not app/runtime/assets.json).
+await mkdir(join(appDirectory, 'lib', 'runtime'), { recursive: true })
+await cp(join(repoRoot, 'runtime', 'assets.json'), join(appDirectory, 'lib', 'runtime', 'assets.json'))
 await cp(join(repoRoot, 'package.json'), join(appDirectory, 'package.json'))
 for (const doc of ['LICENSE', 'NOTICE', 'THIRD_PARTY_NOTICES.md', 'README.md']) {
   if (existsSync(join(repoRoot, doc))) await cp(join(repoRoot, doc), join(appDirectory, doc))
+}
+for (const required of [
+  'lib/src/engine/backend-entry.js',
+  'lib/src/engine/backend.js',
+  'lib/src/engine/provider-factory.js',
+  'lib/src/engine/standalone-subprocess.js',
+  'lib/src/gpu/provider.js',
+  'lib/src/gpu/server.js',
+  'lib/src/gpu/registry.js',
+  'lib/src/gpu/run.js',
+  'lib/src/mimo/provider.js',
+  'lib/src/mimo/server.js',
+  'lib/src/worker/entry.js',
+  'lib/ime/helper/entry.js',
+  'lib/ime/remote/host/platform/darwin/profiles/bluetooth-logging.mobileconfig',
+  'lib/runtime/assets.json',
+  'runtime/assets.json',
+]) {
+  if (!existsSync(join(appDirectory, required))) {
+    throw new Error(`incomplete macOS IME payload: missing app/${required}`)
+  }
 }
 
 let nodeRuntime
@@ -193,7 +250,28 @@ await normalizeTreeModes(appBundle)
 // be supplied when the app is meant to be distributed outside this machine.
 const configuredIdentity = process.env.DSH_SPEECH_MACOS_SIGN_IDENTITY?.trim()
 const signIdentity = configuredIdentity !== undefined && configuredIdentity.length > 0 ? configuredIdentity : '-'
-run('codesign', ['--force', '--deep', '--sign', signIdentity, appBundle])
+const bundleIdentifier = execFileSync('plutil', [
+  '-extract', 'CFBundleIdentifier', 'raw', '-o', '-', join(contents, 'Info.plist'),
+], { encoding: 'utf8' }).trim()
+const signArgs = ['--force', '--deep', '--sign', signIdentity]
+if (signIdentity === '-') {
+  // An ad-hoc signature otherwise gets a cdhash-only designated requirement,
+  // which changes on every rebuild and invalidates Accessibility (and other
+  // TCC) grants even though System Settings still shows them enabled. Pin the
+  // requirement to the bundle identifier so a grant survives local updates.
+  signArgs.push('--requirements', `=designated => identifier "${bundleIdentifier}"`)
+}
+signArgs.push(appBundle)
+run('codesign', signArgs)
+run('codesign', ['--verify', '--deep', '--strict', appBundle])
+if (signIdentity === '-') {
+  const expected = `designated => identifier "${bundleIdentifier}"`
+  const inspection = spawnSync('codesign', ['-d', '-r-', appBundle], { encoding: 'utf8' })
+  const output = `${inspection.stdout ?? ''}${inspection.stderr ?? ''}`
+  if (inspection.status !== 0 || !output.includes(expected)) {
+    throw new Error(`ad-hoc signature did not keep the stable TCC requirement: expected ${expected}`)
+  }
+}
 
 await writeFile(join(output, 'manifest.json'), `${JSON.stringify({
   builtAt: new Date().toISOString(),
@@ -210,6 +288,10 @@ await writeFile(join(output, 'manifest.json'), `${JSON.stringify({
   files: [
     'Contents/Info.plist',
     'Contents/MacOS/DSH Speech IME',
+    'Contents/Resources/DSH.tiff',
+    'Contents/Resources/zh-Hans.lproj/InfoPlist.strings',
+    'Contents/Resources/zh_CN.lproj/InfoPlist.strings',
+    'Contents/Resources/en.lproj/InfoPlist.strings',
     'Contents/Resources/app/node',
     'Contents/Resources/app/lib/ime/helper/entry.js',
     'Contents/Resources/app/ime/settings-web/index.html',

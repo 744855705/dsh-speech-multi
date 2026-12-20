@@ -1,35 +1,40 @@
-# macOS IME (InputMethodKit) — first version
+# macOS IME (InputMethodKit)
 
 `ime/macos/` is the macOS system input method for DSH Speech Multi. It is an
-InputMethodKit app bundle (`LSUIElement` accessory) that owns no speech engine
-of its own: it starts the same Node IME helper as the
-Linux fcitx5 addon and Windows tray helper, and talks to it over the helper's
-control socket. The shared speech engine remains under `src/engine/` and the
-voice/remote-control work remains in `ime/helper/` and `ime/remote/`.
+InputMethodKit app bundle (`LSUIElement` accessory) that owns no speech engine of
+its own: it connects to the same Node IME helper as the Linux fcitx5 addon and
+Windows tray helper, and the shared speech engine remains under `src/engine/`
+and the voice/remote-control work remains in `ime/helper/` and `ime/remote/`.
 
-This first version was written on Linux and **has not been compiled or run on
-macOS**. Expect to adjust Swift signatures, Info.plist keys and TCC permission
-behaviour on the target Mac. Intel x86_64 is the priority architecture; an
-Apple Silicon build is supported by the same script when a matching Node
-runtime is supplied.
+The input-method process also carries the native desktop surfaces: the menu-bar
+item, the floating microphone button, the caret-following HUD, the global hotkey
+tap and the helper supervisor. There is no companion agent process and no
+self-built instance lock. macOS owns the input-method process; the helper's
+single instance is decided by the operating system's socket ownership (binding
+the Unix domain socket), not by a lock file.
 
 ## Layout
 
 | Path | Responsibility |
 |---|---|
-| `Info.plist` | Bundle identity, InputMethodKit connection/controller keys, input mode list, microphone and input-monitoring usage strings. |
-| `Sources/main.swift` | Entry point: chooses the IMK server or one native mode (`--record`, `--inject-key`, `--inject-media`, `--access`). |
-| `Sources/DSHRuntime.swift` | Spawns/attaches to the Node helper, owns the control client, hotkey, state, preview, error and settings-menu actions. |
-| `Sources/DSHMacInputController.swift` | `IMKInputController` subclass: active-state mark/commit, configured hotkey handling, preview Enter/Esc, context menu. |
-| `Sources/DSHControlClient.swift` | Newline-delimited JSON client for the Node helper's Unix socket (`control.sock`). |
+| `Info.plist` | Bundle identity, InputMethodKit connection/controller keys, TIS input-source/mode declarations, icon and microphone/input-monitoring/Bluetooth usage strings. |
+| `Resources/DSH.tiff` and `Resources/*.lproj/InfoPlist.strings` | Template input-source icon (22×16 @72 dpi + 44×32 @144 dpi 8-bit LZW multi-page TIFF: opaque rounded keycap with transparent cut-out “语音”, matching the system ABC/Pinyin keycap proportions) and localized display names for the method and its single mode. |
+| `Sources/main.swift` | Entry point: chooses the IMK server or one native mode (`--record`, `--inject-key`, `--inject-media`, `--inject-text`, `--access`). |
+| `Sources/DSHRuntime.swift` | Owns the helper process, reader/writer control connections, helper watchdog (1 s, 2/4/8/15 s backoff, 15 s healthy reset), session state, settings application and menu actions. |
+| `Sources/DSHMacInputController.swift` | `IMKInputController` subclass: active-state mark/commit and the fallback hotkey/preview path while the global tap is unavailable; detects modifier release by polling and a second press as a stop fallback because IMK delivers only keyDown/mouse events. |
+| `Sources/DSHHotKeyTap.swift` | `CGEventTap` for the configured hotkey and preview Enter/Escape in every application. |
+| `Sources/DSHStatusBar.swift` | `NSStatusItem` state and the shared action menu. |
+| `Sources/DSHFloatingMic.swift` | Non-activating floating microphone button: drag, click, right-click menu, state icons and live size changes. |
+| `Sources/DSHHud.swift` | Click-through HUD anchored below the focused caret line: multi-strategy Accessibility caret lookup (enhanced app AX tree, zero-length/single-character bounds), the active IMK client's caret rectangle, then the focused element frame, with a pointer fallback; shows state, preview and the target application. |
+| `Sources/DSHControlClient.swift` | Newline-delimited JSON client for the helper's Unix socket; the runtime uses one reader connection and one write-only (`writer`) connection. |
 | `Sources/DSHRecorder.swift` | Local microphone recording via AVAudioEngine + AVAudioConverter to 16 kHz mono PCM16 WAV. |
-| `Sources/DSHInjector.swift` | CGEvent hotkey/media-key injection and Accessibility (`AXIsProcessTrusted`) probe. |
-| `Sources/DSHHotKey.swift` | Parses the IME hotkey string (`Ctrl+Alt+Space`) and matches it against IMK key events. |
+| `Sources/DSHInjector.swift` | CGEvent hotkey/media-key and Unicode text injection and the Accessibility (`AXIsProcessTrusted`) probe. |
+| `Sources/DSHHotKey.swift` | Hotkey expression used by the IMK fallback path plus CGEvent modifier matching. |
 
-`ime/remote/host/platform/darwin/helper/main.swift` (copied from the
-authorized `dsh-g9n9n-remote` sources) is a separate Swift helper for Bluetooth
-remote voice/key capture. It is compiled to `build/darwin/g9n9n-helper` and
-copied into the app bundle under `Contents/Resources/app/build/darwin/`.
+`ime/remote/host/platform/darwin/helper/main.swift` (copied from the authorized
+`dsh-g9n9n-remote` sources) is a separate Swift helper for Bluetooth remote
+voice/key capture. It is compiled to `build/darwin/g9n9n-helper` and copied into
+the app bundle under `Contents/Resources/app/build/darwin/`.
 
 ## Build (on macOS)
 
@@ -51,6 +56,11 @@ DSH_SPEECH_IME_NODE_ARM64=/path/to/arm64/node \
 node ime/build-macos-package.mjs --universal
 ```
 
+In a sandbox that denies the default compiler module cache, point the cache at a
+writable directory, for example
+`CLANG_MODULE_CACHE_PATH=.dsh/.tmp/clang-module-cache` and
+`SWIFT_MODULECACHE_PATH=.dsh/.tmp/swift-module-cache`.
+
 Universal mode also needs the optional native runtime packages for both
 architectures (for example `sherpa-onnx-darwin-x64` and
 `sherpa-onnx-darwin-arm64`) installed on the build host; `manifest.json`
@@ -64,6 +74,8 @@ ime/dist/macos/
 │   └── Contents/
 │       ├── Info.plist
 │       ├── MacOS/DSH Speech IME
+│       ├── Resources/DSH.tiff
+│       ├── Resources/*.lproj/InfoPlist.strings
 │       └── Resources/app/
 │           ├── node              (or node-x64 + node-arm64 in universal mode)
 │           ├── lib/ime/...       (tsc output: helper + remote + shared engine)
@@ -77,16 +89,19 @@ ime/dist/macos/
 It runs `pnpm build:ime`, compiles the Swift sources with
 `swiftc -swift-version 5`, builds `g9n9n-helper` via
 `ime/scripts/build-darwin-helper.mjs`, copies the settings page and runtime
-assets, and signs the app. `DSH_SPEECH_MACOS_SIGN_IDENTITY` selects a Developer
-ID identity when present; otherwise it applies an ad-hoc signature
-(`codesign --sign -`), which is enough for local use and gives the bundle a
-stable identity for TCC. Nothing is installed automatically.
+assets, verifies the packaged engine/helper/profile files, and signs the app.
+`DSH_SPEECH_MACOS_SIGN_IDENTITY` selects a Developer ID identity when present;
+otherwise it applies an ad-hoc signature (`codesign --sign -`), which is enough
+for local use and gives the bundle a stable identity for TCC. Nothing is
+installed automatically.
 
 ## Install (manual)
 
 ```bash
-mkdir -p ~/Library/Input\ Methods
-cp -R "ime/dist/macos/DSH Speech IME.app" ~/Library/Input\ Methods/
+mkdir -p "$HOME/Library/Input Methods"
+rm -rf "$HOME/Library/Input Methods/DSH Speech IME.app"
+ditto "ime/dist/macos/DSH Speech IME.app" "$HOME/Library/Input Methods/DSH Speech IME.app"
+codesign --verify --deep --strict "$HOME/Library/Input Methods/DSH Speech IME.app"
 # Log out and back in (or restart the login session) so macOS registers the input source.
 ```
 
@@ -94,83 +109,221 @@ Then add **DSH 语音输入法** in System Settings → Keyboard → Input Sourc
 Text Input → Edit), select it as the current input source, and grant the
 requested permissions under System Settings → Privacy & Security.
 
+The default ad-hoc signature embeds the stable designated requirement
+`designated => identifier "io.github.inputmethod.dshspeechime.macos"` instead
+of an ad-hoc cdhash. TCC records that requirement, so a permission granted to
+one build stays valid for later local rebuilds. Builds signed with
+`DSH_SPEECH_MACOS_SIGN_IDENTITY` keep their identity's normal certificate-based
+requirement. After replacing a pre-0.1.6 ad-hoc build, whose Accessibility
+grant was pinned to the old cdhash, remove the old **DSH 语音输入法** entry in
+System Settings → Privacy & Security → Accessibility and add it again once;
+subsequent updates no longer require re-granting.
+
 ## Runtime behaviour
 
 - The app creates an `IMKServer` with connection name
-  `DSHSpeechIME_1_Connection` and `DSHSpeechInputController` as its controller
+  `io.github.inputmethod.dshspeechime.macos_Connection` and `DSHSpeechInputController` as its controller
   class. The controller consumes the configured hotkey only while the input
-  method is active; all other keys pass through to the client application.
-- `activateServer` shows the current helper state (or a pending preview) with
-  marked text; `deactivateServer` clears it. Local/remote states are rendered
-  as `● 录音中… 松开结束`, `… 识别中`, `… 准备中`, and a preview is shown as
-  marked text. Enter confirms a preview, Esc cancels it. Committed text goes
-  through `insertText` with an `NSNotFound` replacement range.
+  method is active; with Accessibility granted, the global `CGEventTap` consumes
+  the chord in every application so the tray-like surfaces work without selecting
+  the DSH input source.
+- The default chord is **Control+Option+Space** on macOS (the shared config stores
+  it as `Ctrl+Alt+Space`; Alt is Option on macOS).
 - The helper is started (`node lib/ime/helper/entry.js serve`) with
   `DSH_SPEECH_IME_SOCKET` pointing at
   `~/Library/Application Support/dsh-speech-ime/control.sock` (override with
   `DSH_SPEECH_IME_SOCKET` or `DSH_SPEECH_IME_APP_SUPPORT`). If a helper is
-  already listening, the app attaches without starting another. Disconnects
-  are retried every 0.75 s. Helper stdout/stderr go to
+  already listening, the app attaches without starting another; a helper that
+  exits is restarted with a 1 s watchdog and 2/4/8/15 s backoff, reset after 15 s
+  of health. Helper stdout/stderr go to
   `~/Library/Application Support/dsh-speech-ime/helper.log`.
-- The input method context menu has items for opening the local settings page
-  (`node lib/ime/helper/entry.js settings-web`, same page as Linux/Windows),
-  prompting Accessibility, and opening Input Monitoring / Microphone system
-  settings.
-- IME settings live in
-  `~/Library/Application Support/dsh-speech-ime/config.json` (`providerId`,
-  `language`, `hotkey`, `triggerMode`, `autoCommit`, `hotwords`,
-  `hotwordsModels`, `vadAutoStop`, …). The local Web settings page reads and
-  writes this file and the remote config. `remote.json` sits beside it.
+- State, preview, commit and error events arrive on the reader connection;
+  triggers, `toggle-dictation` and settings commands go on a separate write-only
+  connection marked `{"type":"writer"}` so it never receives broadcasts.
+- A committed transcript goes through `insertText` while an IMK client is
+  active. When DSH is not the active input source it is typed with CGEvent Unicode
+  keyboard events, which needs Accessibility.
+- `autoCommit=false` previews are shown in the HUD (and in marked text only when
+  the global tap is unavailable). Enter confirms and Esc cancels; the floating
+  button's click confirms a preview instead of toggling dictation.
+- The floating microphone is shown at the lower-right of the primary screen
+  24 px inside the work area. It is borderless, non-activating, draggable,
+  state-coloured and hidden/shown from the status-bar menu. Its size is read
+  from `floatingMicSize` in the IME config and applied live.
+- The menu-bar item carries the state tooltip and the common menu: 取消录音 / 确认上屏 /
+  取消预览 when applicable, 设置…, 隐藏/显示麦克风悬浮窗, 打开配置目录 and 退出.
+  Switching input sources does not stop the app; 退出 ends it.
+- The settings page is the same local Web page served by the helper. The IMK
+  input-method menu opens it via `node lib/ime/helper/entry.js settings-web`
+  (`打开语音输入设置…`), and the status-bar menu has `设置…`.
+- The HUD follows the focused caret through `AXUIElement`/`AXBoundsForRange`,
+  enables Chromium/Electron accessibility when needed, falls back to the active
+  IMK client (lazily queried only when Accessibility fails) via
+  `attributesForCharacterIndex:0 lineHeightRectangle:` (current selection when
+  there is no inline session), `selectedRange()` + `firstRectForCharacterRange`,
+  or the focused element frame, and uses the pointer only when none is
+  available. Zero-height/zero-origin/off-screen rectangles such as Chromium's
+  contenteditable `AXBoundsForRange` result fall through to the next source
+  instead of being clamped to the screen corner. The HUD's left edge aligns
+  with the caret and its top edge sits on the line below (flips above when there
+  is no room); the element-frame fallback uses the whole field frame (below or
+  above the field). It shows the foreground application name, refreshes every
+  300 ms, and hides on idle or helper disconnect.
+- Without Input Monitoring the global `CGEventTap` is not installed and the
+  active IMK controller owns the hotkey. InputMethodKit only delivers keyDown
+  and mouse events, so the fallback polls the modifier flags while a modifier
+  chord is held and sends `release` when they are let go; pressing the hotkey
+  again while recording also stops it (and is the only release path for
+  modifier-less chords). The helper queues a `release` that arrives while
+  `startUtterance()` is still checking the engine/starting the recorder so a
+  very short press cannot leave a recording stuck.
+- The settings page's voice hotkey is recorded by clicking **录制快捷键** and
+  pressing the chord (Esc cancels, modifier-only keys are ignored). The page
+  shows the platform-friendly label (macOS `Control+Option+Space` while the
+  config stores `Ctrl+Alt+Space`), warns when the chord matches an enabled
+  macOS symbolic shortcut, and the helper validates saved chords with the shared
+  chord parser before applying them live.
+- No instance lock is created by the macOS frontend. The helper's control socket
+  is bound first; an already-listening socket is reused, and only a socket that
+  refuses a connection is treated as stale and removed. Linux/Windows branch
+  behaviour is unchanged.
 
-## Node helper platform modes used on macOS
+### Input-source registration
 
-The Node helper has no native audio/injection libraries. On macOS it uses the
-app executable itself:
+The bundle identifier must contain `.inputmethod.` as its third
+dot-separated component (`a.b.inputmethod.c`); otherwise macOS does not offer
+the bundle as an input source. This bundle uses
+`io.github.inputmethod.dshspeechime.macos`, declares that identifier as
+`TISInputSourceID`, names its one input mode after it, and gives the mode its
+own `TISInputSourceID`, `TISIntendedLanguage`, icon keys and localized
+`InfoPlist.strings` entries. The connection name follows the
+`<bundle-id>_Connection` convention.
 
-- **Recorder**: `DSH_SPEECH_IME_RECORDER` is set to the app executable and
-  `DSH_SPEECH_IME_RECORDER_KIND=macos`; `startRecording` spawns
-  `<app> --record <wav>`. The app records through AVAudioEngine (after
-  requesting/checking Microphone permission), converts to 16 kHz mono PCM16
-  and writes the WAV when Node sends `stop` on stdin.
-- **Actions** (`ime/remote/actions/darwin.ts`): `inject` spawns
-  `<app> --inject-key <keyCode> <flags>` or `--inject-media <name>`; `access`
-  spawns `<app> --access`, which prints an `AccessState` JSON object based on
-  `AXIsProcessTrusted()`.
-- Launcher uses `/usr/bin/open`. Remote device transports, the G9N9N
-  permissions panel and the macOS Bluetooth logging profile are the copied
-  platform layer under `ime/remote/host/platform/darwin/`.
+When a bundle is first introduced with a new identifier, macOS caches the input
+source list for the login session. Replace any older copy in
+`~/Library/Input Methods`, log out and back in, and then look under Chinese
+(Simplified) / Other in System Settings → Keyboard → Input Sources → Edit.
+Changing only files inside an already-registered bundle should not require
+another login.
+
+The input-source list and the menu-bar input-source icon use the same
+`DSH.tiff`; the mode carries `tsInputModeMenuIconFileKey` (no alternate icon
+key) and the top level carries `tsInputMethodIconFileKey`. The icon is a
+22×16-point multi-page TIFF (22×16 @72 dpi and 44×32 @144 dpi, 8-bit RGBA,
+LZW-compressed) with `TISIconIsTemplate=true`. Like Apple's
+`SCIM_Extension/Resources/pinyin.tiff`, its alpha channel is the icon: an
+opaque rounded keycap with a transparent cut-out of the two Chinese characters
+“语音”. macOS tints the opaque area (light grey in the dark menu) and lets the
+menu background show through the cut-out text, so it matches the rectangular
+22×16-point ABC/Pinyin rows instead of rendering as a blank white square. The
+floating button renders each SF Symbol into a square template centred by its
+actual ink bounds, so the microphone sits at the geometric centre of the
+coloured circle.
+
+## Remote control
+
+The remote control is the optional G9N9N device managed by
+`ime/remote/controller.ts`. On macOS the platform layer follows the current
+`dsh-g9n9n-remote` identity/isolation rules:
+
+- The settings file stores only the canonical Bluetooth address.
+- Every voice/key open resolves the selected address to a CoreBluetooth UUID
+  through the helper's `identity` mode (`DeviceAddress` ↔
+  `PhysicalDeviceUniqueID` from the IOHID device). Missing, ambiguous or offline
+  identities fail closed; no fallback to a name or to the only candidate.
+- The voice helper binds that exact peripheral UUID and reports `bound`/`ready`
+  and every frame with the address and peripheral; the host drops mismatches.
+- Native HID reports are filtered by the sender's `DeviceAddress` and the
+  peripheral UUID, and are checked again in the host. The Bluetooth-log recovery
+  path filters dispatches by the selected peripheral UUID.
+- A remembered address that is offline stays offline and is never replaced by
+  another online remote. Switching addresses never lets the old connection's
+  late frames or events enter the new session.
+- Two same-model remotes can be assigned separately to the DSH remote plugin and
+  this input method because each process binds only its selected UUID. If both
+  select the same remote the duplicate delivery is the user's responsibility;
+  the IME does not arbitrate or lock the device.
+- The settings page can download the shipped
+  `bluetooth-logging.mobileconfig` for firmware batches whose reports macOS drops.
 
 ## Permissions
 
 | Permission | Used for | Where to grant |
 |---|---|---|
 | Microphone | Local dictation recording (`--record`) | System Settings → Privacy & Security → Microphone |
-| Accessibility | CGEvent shortcut/media key injection (`--inject-*`) | System Settings → Privacy & Security → Accessibility |
-| Input Monitoring | Reading G9N9N remote key reports (copied Swift helper) | System Settings → Privacy & Security → Input Monitoring |
-| Bluetooth | Remote voice/key link | Automatic system prompt for the helper/app |
+| Accessibility | Global hotkey tap, CGEvent text/shortcut/media injection, caret HUD | System Settings → Privacy & Security → Accessibility |
+| Input Monitoring | Global hotkey tap (`CGEventTap`) and G9N9N remote key reports | System Settings → Privacy & Security → Input Monitoring |
+| Bluetooth | Remote voice/key link (not needed for local dictation) | System Settings → Privacy & Security → Bluetooth |
 
-Depending on how macOS attributes TCC to helper processes, you may need to add
-the app bundle (and/or the helper executable shown in the settings page's
-permission panel) to the corresponding list. The settings page shows each
-platform's reported access state; it never changes system privacy settings
-itself.
+Every launch checks the real grant state and asks for Microphone, Accessibility
+and Input Monitoring when they are still missing (the old “prompted” flags are
+no longer treated as grants). macOS only adds an app to a privacy list after it
+makes the request, so these prompts are what make “DSH 语音输入法” appear under
+System Settings → Privacy & Security → Microphone / Accessibility / Input
+Monitoring. Accessibility and Input Monitoring are the two permissions the
+global hotkey needs; once they are granted the watchdog installs the
+`CGEventTap` without another launch. Microphone access is also requested by the
+`--record` child when the first utterance starts. If a grant does not appear,
+open **权限与授权…** from the menu-bar, floating-button or input-method menu,
+which shows the live status and opens each pane. The Accessibility prompt is
+sent only when `AXIsProcessTrusted()` is false and at most once per launch
+(the menu's explicit **请求权限…** can ask again); with the stable signature a
+granted app no longer prompts on restart.
+
+macOS reserves system shortcuts before event taps see them. The default IME
+chord `Control+Option+Space` is also the macOS **Select the next source in the
+Input menu** shortcut, and `Control+Space` selects the previous source. The app
+detects any enabled `com.apple.symbolichotkeys` entry matching the configured
+chord, shows a warning in the status-bar menu, input-method menu and settings
+page, and offers an **打开键盘快捷键设置…** action. Disable the matching shortcut
+in System Settings → Keyboard → Keyboard Shortcuts → Input Sources to let the
+IME hotkey work. The app never edits system shortcuts automatically.
+
+Bluetooth is only used by the optional remote control, so it is requested from
+the status-bar / floating-button menu **权限与授权… → 请求蓝牙权限…** (or when a
+remote is actually opened); it is not part of the local-dictation path.
+Depending on how macOS attributes TCC to helper processes, grant the permission
+to `DSH 语音输入法` and, when it appears, `g9n9n-helper`. The same menu shows the
+live permission status and opens each Privacy & Security pane. The settings page
+shows each platform's reported access state; it never changes system privacy
+settings itself.
 
 ## Known limitations / to verify on the Mac
 
-- Swift code is not compiled in this environment (no `swiftc`/SDK); method
-  signatures, Info.plist keys (`ComponentInputModeDict`) and app bundle
-  registration may need adjustment on the target OS.
-- InputMethodKit only delivers key events while this input method is active.
-  A hotkey while another input source is selected is intentionally not globally
-  captured by this first version.
-- The input method menu is provided through IMK; the app does not add a
-  separate status-bar item.
-- `NSAlert` is used for error visibility; if the input method is not the
-  foreground app, the alert may appear behind or steal focus. This needs
-  device testing.
-- The macOS remote helper (`g9n9n-helper`) and the copied Bluetooth logging
-  profile have not been built or validated on a Mac. The settings page does
-  not yet serve the `.mobileconfig` as a download; the profile file is
-  shipped next to the compiled module in the payload.
-- Installation, permission grants, selecting the input source and real remote
-  capture were not performed in this environment.
+- Installing into `~/Library/Input Methods`, registering the input source after
+  login and granting the live TCC prompts are user steps. The staged app was
+  verified with workspace paths (menu-bar item, floating button, HUD, hotkey
+  tap, preview keys, settings reload, socket lifecycle and helper restart); see
+  the verification section of `ime/README.md`.
+- The first-run microphone / Accessibility / Input Monitoring prompts and the
+  permission menu compile and are wired to the TCC APIs, but a real grant and
+  live dictation with those grants remain a manual check on the target Mac.
+- The default `Control+Option+Space` chord collides with the enabled macOS
+  “Select the next source in the Input menu” symbolic shortcut; disable that
+  shortcut manually as described above. The app detects the conflict, but
+  cannot override macOS symbolic shortcuts.
+- Global hotkey and Unicode fallback injection depend on Accessibility. Without
+  it the hotkey/preview path falls back to the IMK controller only while the DSH
+  input source is active, and text cannot be injected outside an IMK client.
+  The IMK fallback sends `release` after the modifier chord is released or on a
+  second press; modifier-less hold chords rely on the second press unless
+  Input Monitoring enables the global event tap.
+- Secure input fields and some terminals/apps may ignore synthetic Unicode
+  keyboard events; the IMK `insertText` path remains the preferred path.
+- The caret HUD tries Accessibility (enhanced app tree, selected range bounds),
+  then the active IMK client's `attributesForCharacterIndex:0` line rectangle
+  and selection-aware `firstRect`, then the focused element frame; Chromium
+  contenteditable web fields return a zero `AXBoundsForRange` rectangle and rely
+  on the IMK fallback. Applications that expose none of these and are not the
+  active IMK client still fall back to the pointer position.
+- The app is ad-hoc signed by default and is not notarized with a Developer ID;
+  its default designated requirement is pinned to the bundle identifier so TCC
+  grants survive rebuilds once the pre-0.1.6 cdhash-pinned entry is replaced.
+  There is no login-item autostart and no DMG/PKG installer. TCC attribution
+  between the app, the Node helper and `g9n9n-helper` must be checked on the
+  target Mac.
+- Real remote microphone/key validation with a physical G9N9N and simultaneous
+  use by the DSH remote plugin are hardware-dependent and remain a manual check.
+- The remote's Bluetooth-log compatibility profile is offered as a download in
+  the settings page; the current macOS version's real log output and the
+  hardware batch still need live validation.

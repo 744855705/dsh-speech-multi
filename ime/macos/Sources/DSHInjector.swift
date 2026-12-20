@@ -59,6 +59,57 @@ enum DSHInjector {
         return 0
     }
 
+    /// Type text into the frontmost application as Unicode keyboard events.
+    ///
+    /// This is the macOS counterpart of SendInput on Windows: it is the fallback
+    /// when the DSH input method is not the active input source and therefore has
+    /// no IMK client to commit through.
+    static func injectText(_ text: String) -> Bool {
+        guard AXIsProcessTrusted() else {
+            fail("Accessibility permission is required to inject text")
+            return false
+        }
+        guard !text.isEmpty else { return true }
+        guard let source = CGEventSource(stateID: .combinedSessionState) else {
+            fail("could not create a keyboard event source")
+            return false
+        }
+        var chunk: [UniChar] = []
+        var succeeded = true
+
+        func flush() {
+            if chunk.isEmpty || !succeeded { return }
+            chunk.withUnsafeBufferPointer { buffer in
+                guard let base = buffer.baseAddress else { return }
+                guard let down = CGEvent(keyboardEventSource: source, virtualKey: 0, keyDown: true),
+                      let up = CGEvent(keyboardEventSource: source, virtualKey: 0, keyDown: false) else {
+                    succeeded = false
+                    return
+                }
+                down.flags = []
+                up.flags = []
+                down.keyboardSetUnicodeString(stringLength: buffer.count, unicodeString: base)
+                up.keyboardSetUnicodeString(stringLength: buffer.count, unicodeString: base)
+                down.post(tap: .cghidEventTap)
+                up.post(tap: .cghidEventTap)
+            }
+            chunk.removeAll(keepingCapacity: true)
+            if succeeded { usleep(1_000) }
+        }
+
+        for character in text {
+            let units = Array(String(character).utf16)
+            if !chunk.isEmpty && chunk.count + units.count > 20 { flush() }
+            chunk.append(contentsOf: units)
+        }
+        flush()
+        if !succeeded {
+            fail("could not create the Unicode text events")
+            return false
+        }
+        return true
+    }
+
     static func injectMedia(_ name: String) -> Int32 {
         guard AXIsProcessTrusted() else {
             fail("Accessibility permission is required to inject media keys")

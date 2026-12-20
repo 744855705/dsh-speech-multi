@@ -30,6 +30,14 @@ if let index = arguments.firstIndex(of: "--inject-key"), index + 2 < arguments.c
 if let index = arguments.firstIndex(of: "--inject-media"), index + 1 < arguments.count {
     exit(DSHInjector.injectMedia(arguments[index + 1]))
 }
+if let index = arguments.firstIndex(of: "--inject-text"), index + 1 < arguments.count {
+    let text = arguments[index + 1]
+    if DSHInjector.injectText(text) {
+        print("{\"done\":true}")
+        exit(0)
+    }
+    exit(1)
+}
 if arguments.contains("--access") {
     exit(DSHInjector.printAccess())
 }
@@ -39,7 +47,7 @@ guard let connectionName = Bundle.main.object(forInfoDictionaryKey: "InputMethod
     writeStandardError("DSH Speech IME: InputMethodConnectionName is missing from Info.plist")
     exit(2)
 }
-let bundleIdentifier = Bundle.main.bundleIdentifier ?? "io.github.dsh-speech-ime.macos"
+let bundleIdentifier = Bundle.main.bundleIdentifier ?? "io.github.inputmethod.dshspeechime.macos"
 let application = NSApplication.shared
 let delegate = DSHApplicationDelegate()
 application.delegate = delegate

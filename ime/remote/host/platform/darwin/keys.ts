@@ -22,7 +22,8 @@
  */
 import type { KeyTransport, RemoteFrameSource } from '../backend.ts'
 import { createEndSignal } from '../../core/link/end-signal.ts'
-import { startHelper } from './helper-process.ts'
+import { normalizeAddress } from '../../core/address.ts'
+import { resolveRemotePeripheral, startHelper } from './helper-process.ts'
 import { openLogKeys } from './log-keys.ts'
 import { isProfileInstalled } from './profile.ts'
 
@@ -43,6 +44,8 @@ export interface KeyDeps {
   readonly openLog?: typeof openLogKeys
   /** Whether the logging profile is installed. */
   readonly profileInstalled?: typeof isProfileInstalled
+  /** Resolve the selected address to its CoreBluetooth peripheral UUID. */
+  readonly peripheralOf?: (address: string) => Promise<string>
   /** How long to wait before re-checking the profile; tests shorten it. */
   readonly recheckMs?: number
 }
@@ -72,7 +75,22 @@ export async function openKeys(
   const startNative = deps.startNative ?? startHelper
   const openLog = deps.openLog ?? openLogKeys
   const profileInstalled = deps.profileInstalled ?? isProfileInstalled
+  const peripheralOf = deps.peripheralOf ?? resolveRemotePeripheral
   const recheckMs = deps.recheckMs ?? PROFILE_RECHECK_MS
+  const wantedAddress = normalizeAddress(address) ?? address.trim().toUpperCase()
+  let expectedPeripheral: string
+  try {
+    expectedPeripheral = (await peripheralOf(address)).trim().toUpperCase()
+  } catch (error) {
+    throw new Error(
+      `cannot resolve the selected remote's CoreBluetooth identity for ${address}: ${
+        error instanceof Error ? error.message : String(error)
+      }`,
+    )
+  }
+  if (expectedPeripheral === '') {
+    throw new Error(`cannot resolve the selected remote's CoreBluetooth identity for ${address}`)
+  }
 
   const signal = createEndSignal()
   let closed = false
@@ -114,7 +132,7 @@ export async function openKeys(
       return
     }
     try {
-      const transport = await openLog(address, {
+      const transport = await openLog(address, expectedPeripheral, {
         onReport: data => {
           deliver(data, 'log')
         },
@@ -140,7 +158,12 @@ export async function openKeys(
     'keys',
     [address],
     message => {
-      if (message.event === 'report' && typeof message.data === 'string') {
+      if (message.event !== 'report' || typeof message.data !== 'string') return
+      const reportedAddress = normalizeAddress(message.address)
+      if (reportedAddress === null || reportedAddress !== wantedAddress) return
+      if (typeof message.peripheral !== 'string') return
+      if (message.peripheral.trim().toUpperCase() !== expectedPeripheral) return
+      if (message.data !== '') {
         deliver(new Uint8Array(Buffer.from(message.data, 'hex')), 'hid')
       }
     },

@@ -5,11 +5,12 @@
 // process speaking one line at a time — is used here, with Swift underneath
 // instead of Python over D-Bus.
 //
-// Two modes, plus one question:
+// Modes:
 //
-//   g9n9n-helper voice <address> [name]   ATVV audio + control notifications
-//   g9n9n-helper keys <address>           raw HID input reports
-//   g9n9n-helper access                   whether Input Monitoring was granted
+//   g9n9n-helper voice <address> <peripheralId>  ATVV audio + control notifications
+//   g9n9n-helper keys <address>                  raw HID input reports
+//   g9n9n-helper identity <address>              Bluetooth address -> CoreBluetooth UUID
+//   g9n9n-helper access                          whether Input Monitoring was granted
 //
 // There used to be a `list` mode answering "what is connected". It was dead: the
 // host discovers remotes from system_profiler, which already prints the address
@@ -63,6 +64,51 @@ func hex(_ data: Data) -> String {
   return data.map { String(format: "%02x", $0) }.joined()
 }
 
+/// Normalise a Bluetooth address printed by IORegistry or the caller.
+///
+/// IORegistry spells the same address with dashes and lower case, while the
+/// profile and discovery use upper-case colon form. One normalised form keeps
+/// every comparison meaningful.
+func normalizeAddress(_ raw: String) -> String? {
+  let digits = raw.filter { $0.isHexDigit }.uppercased()
+  guard digits.count == 12 else { return nil }
+  var parts: [String] = []
+  var index = digits.startIndex
+  for _ in 0..<6 {
+    let next = digits.index(index, offsetBy: 2)
+    parts.append(String(digits[index..<next]))
+    index = next
+  }
+  return parts.joined(separator: ":")
+}
+
+/// Resolve one Bluetooth address to the CoreBluetooth peripheral UUID.
+///
+/// The IOHID device is the one place that carries both `DeviceAddress` and
+/// `PhysicalDeviceUniqueID`, and the latter is the UUID CoreBluetooth prints as
+/// `CBPeripheral.identifier`. One remote can expose several HID interfaces, but
+/// they all name the same unit; two different UUIDs for one address would be an
+/// ambiguity, and this returns nil rather than guessing between them.
+func remoteIdentity(for rawAddress: String) -> (address: String, peripheral: String)? {
+  guard let wanted = normalizeAddress(rawAddress) else { return nil }
+  let manager = IOHIDManagerCreate(kCFAllocatorDefault, IOOptionBits(kIOHIDOptionsTypeNone))
+  IOHIDManagerSetDeviceMatching(manager, [
+    kIOHIDVendorIDKey: VENDOR_ID,
+    kIOHIDProductIDKey: PRODUCT_ID,
+  ] as CFDictionary)
+  let devices = IOHIDManagerCopyDevices(manager) as? Set<IOHIDDevice> ?? []
+  var peripherals = Set<String>()
+  for device in devices {
+    guard let raw = IOHIDDeviceGetProperty(device, "DeviceAddress" as CFString) as? String,
+          let address = normalizeAddress(raw), address == wanted,
+          let peripheral = IOHIDDeviceGetProperty(device, "PhysicalDeviceUniqueID" as CFString) as? String,
+          !peripheral.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { continue }
+    peripherals.insert(peripheral.uppercased())
+  }
+  guard peripherals.count == 1, let peripheral = peripherals.first else { return nil }
+  return (wanted, peripheral)
+}
+
 // MARK: - Voice
 
 /// The ATVV conversation over CoreBluetooth.
@@ -72,7 +118,7 @@ func hex(_ data: Data) -> String {
 /// audio frame is then dropped before it can be decoded.
 final class VoiceLink: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
   private let address: String
-  private let name: String
+  private let peripheralId: String
   private var central: CBCentralManager!
   private var peripheral: CBPeripheral?
   private var transmit: CBCharacteristic?
@@ -102,9 +148,9 @@ final class VoiceLink: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate 
   private let requiredSubscriptions: Set<CBUUID> = [ATVV_AUDIO, ATVV_CONTROL]
 
 
-  init(address: String, name: String) {
+  init(address: String, peripheralId: String) {
     self.address = address
-    self.name = name
+    self.peripheralId = peripheralId.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
     super.init()
   }
 
@@ -165,26 +211,29 @@ final class VoiceLink: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate 
     // device the system already holds a connection to. Asking for the peripherals
     // connected to the vendor service is the only way to reach it.
     let candidates = central.retrieveConnectedPeripherals(withServices: [ATVV_SERVICE])
-    guard let chosen = VoiceLink.pick(candidates, name: name) else {
+    guard let chosen = VoiceLink.pick(candidates, peripheralId: peripheralId) else {
       emitError(candidates.isEmpty
         ? "the remote is not connected; pair it and wake it in System Settings"
-        : "several remotes are connected and none is named " + name)
+        : "the selected remote " + address + " (" + peripheralId + ") is not connected to CoreBluetooth")
       return
     }
     peripheral = chosen
     chosen.delegate = self
+    emit(["event": "bound", "address": address, "peripheral": chosen.identifier.uuidString])
     central.connect(chosen)
   }
 
-  /// Choose the peripheral this process was asked for.
+  /// Choose the peripheral this process was asked for by its per-host UUID.
   ///
-  /// CoreBluetooth identifies a peripheral by a per-host UUID, not by the
-  /// Bluetooth address the profile stores, so the name the system reports is the
-  /// only field the two views share. One candidate is unambiguous whatever it is
-  /// called; several have to be told apart by that name.
-  static func pick(_ candidates: [CBPeripheral], name: String) -> CBPeripheral? {
-    if candidates.count == 1 { return candidates[0] }
-    return candidates.first { $0.name == name }
+  /// CoreBluetooth gives a per-host UUID, not the Bluetooth address the profile
+  /// stores; the host resolves the two through the IOHID device before starting
+  /// this process. Matching the exact UUID is the only rule that can tell two
+  /// same-name remotes apart; no single-candidate shortcut is allowed, because
+  /// that candidate may belong to another consumer.
+  static func pick(_ candidates: [CBPeripheral], peripheralId: String) -> CBPeripheral? {
+    let wanted = peripheralId.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+    guard wanted != "" else { return nil }
+    return candidates.first { $0.identifier.uuidString.uppercased() == wanted }
   }
 
   static func describe(_ state: CBManagerState) -> String {
@@ -301,17 +350,28 @@ final class VoiceLink: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate 
     guard transmit != nil else { return }
     guard requiredSubscriptions.isSubset(of: subscribed) else { return }
     announced = true
-    emit(["event": "ready"])
+    emit([
+      "event": "ready",
+      "address": address,
+      "peripheral": peripheral?.identifier.uuidString ?? peripheralId,
+    ])
   }
 
   func peripheral(_ peripheral: CBPeripheral, didUpdateValueFor characteristic: CBCharacteristic, error: Error?) {
+    guard peripheral.identifier.uuidString.uppercased() == peripheralId else { return }
     guard let value = characteristic.value, !value.isEmpty else { return }
     // Audio and control are separate handles here, and both are forwarded: the
     // decoder tells them apart by frame length, which is the one rule that can
     // be tested without a remote attached. The handle travels with the frame so
     // the host can drop a notification the stack delivered twice — that rule is
     // per handle, and it belongs where it can be tested.
-    emit(["event": "frame", "data": hex(value), "channel": characteristic.uuid.uuidString])
+    emit([
+      "event": "frame",
+      "data": hex(value),
+      "channel": characteristic.uuid.uuidString,
+      "address": address,
+      "peripheral": peripheral.identifier.uuidString,
+    ])
   }
 
   /// Report a write the stack or the remote refused.
@@ -341,9 +401,11 @@ final class VoiceLink: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate 
 /// lives here.
 final class KeyLink {
   private let manager: IOHIDManager
+  private let address: String
   private var reports = 0
 
-  init() {
+  init(address: String) {
+    self.address = normalizeAddress(address) ?? address.uppercased()
     manager = IOHIDManagerCreate(kCFAllocatorDefault, IOOptionBits(kIOHIDOptionsTypeNone))
   }
 
@@ -365,10 +427,22 @@ final class KeyLink {
       kIOHIDProductIDKey: PRODUCT_ID,
     ] as CFDictionary)
 
-    IOHIDManagerRegisterInputReportCallback(manager, { context, _, _, _, _, report, length in
-      guard let context = context else { return }
+    let devices = IOHIDManagerCopyDevices(manager) as? Set<IOHIDDevice> ?? []
+    let present = devices.contains { device in
+      guard let raw = IOHIDDeviceGetProperty(device, "DeviceAddress" as CFString) as? String,
+            let candidate = normalizeAddress(raw) else { return false }
+      return candidate == address
+    }
+    guard present else {
+      emitError("the selected remote " + address + " is not connected; pair it and wake it in System Settings")
+      return
+    }
+
+    IOHIDManagerRegisterInputReportCallback(manager, { context, _, sender, _, _, report, length in
+      guard let context = context, let sender = sender else { return }
       let link = Unmanaged<KeyLink>.fromOpaque(context).takeUnretainedValue()
-      link.deliver(report, length: length)
+      let device = Unmanaged<IOHIDDevice>.fromOpaque(sender).takeUnretainedValue()
+      link.deliver(device, report, length: length)
     }, Unmanaged.passUnretained(self).toOpaque())
 
     let opened = IOHIDManagerOpen(manager, IOOptionBits(kIOHIDOptionsTypeNone))
@@ -387,11 +461,20 @@ final class KeyLink {
   /// The length is whatever the firmware sent. This batch sends three bytes, and
   /// if a macOS build ever filters those out the absence is visible in the host
   /// log rather than as a remote that silently does nothing.
-  func deliver(_ report: UnsafePointer<UInt8>, length: CFIndex) {
+  func deliver(_ device: IOHIDDevice, _ report: UnsafePointer<UInt8>, length: CFIndex) {
+    // Another same-model remote produces reports on this manager too; only the
+    // device whose address was selected may contribute a key.
+    guard let raw = IOHIDDeviceGetProperty(device, "DeviceAddress" as CFString) as? String,
+          let found = normalizeAddress(raw), found == address else { return }
     guard length > 0 else { return }
     let data = Data(bytes: report, count: length)
     reports += 1
-    emit(["event": "report", "data": hex(data)])
+    var fields: [String: Any] = ["event": "report", "data": hex(data), "address": found]
+    if let peripheral = IOHIDDeviceGetProperty(device, "PhysicalDeviceUniqueID" as CFString) as? String,
+       !peripheral.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+      fields["peripheral"] = peripheral.uppercased()
+    }
+    emit(fields)
   }
 
   func stop() {
@@ -404,7 +487,7 @@ final class KeyLink {
 
 let arguments = CommandLine.arguments
 guard arguments.count >= 2 else {
-  emitError("usage: g9n9n-helper <voice|keys|access> [address] [name]")
+  emitError("usage: g9n9n-helper <voice|keys|identity|access> [address] [peripheralId]")
   exit(2)
 }
 
@@ -412,6 +495,14 @@ let mode = arguments[1]
 let address = arguments.count >= 3 ? arguments[2] : ""
 
 switch mode {
+case "identity":
+  if let identity = remoteIdentity(for: address) {
+    emit(["event": "identity", "address": identity.address, "peripheral": identity.peripheral])
+    exit(0)
+  }
+  emitError("the selected remote " + address + " is not connected or its identity could not be resolved")
+  exit(2)
+
 case "access":
   // The real permission answer, measured rather than assumed: 0 granted,
   // 1 denied, 2 not decided yet. The keys cannot be read in any but the first.
@@ -429,8 +520,8 @@ case "access":
   exit(0)
 
 case "voice":
-  let name = arguments.count >= 4 ? arguments[3] : ""
-  let link = VoiceLink(address: address, name: name)
+  let peripheralId = arguments.count >= 4 ? arguments[3] : ""
+  let link = VoiceLink(address: address, peripheralId: peripheralId)
   link.start()
   // Commands arrive on stdin from the Node side, on their own thread so the
   // CoreBluetooth queue is never blocked by a blocking read.
@@ -446,7 +537,7 @@ case "voice":
   RunLoop.main.run()
 
 case "keys":
-  let link = KeyLink()
+  let link = KeyLink(address: address)
   link.start()
   DispatchQueue.global().async {
     while let line = readLine(strippingNewline: true) {

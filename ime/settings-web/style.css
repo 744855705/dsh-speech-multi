@@ -114,6 +114,29 @@ h2 {
   color: var(--danger);
 }
 
+.banner.warning {
+  background: var(--danger-soft);
+  color: var(--danger);
+  margin: 8px 0 0;
+  padding: 9px 12px;
+}
+
+.hotkey-row {
+  display: flex;
+  gap: 10px;
+  align-items: center;
+}
+
+.hotkey-row input {
+  flex: 1;
+  min-width: 0;
+}
+
+.hotkey-row button {
+  flex: 0 0 auto;
+  white-space: nowrap;
+}
+
 .switch-row {
   display: flex;
   gap: 14px;

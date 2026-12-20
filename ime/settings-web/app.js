@@ -105,6 +105,8 @@ let captureListener = null
 let imeView = null
 let imePending = null
 let imeDirty = false
+let imeHotkeyRecording = false
+let imeHotkeyListener = null
 
 function el(tag, props = {}, ...children) {
   const node = document.createElement(tag)
@@ -244,6 +246,14 @@ function renderAccessPanel(target, title, access) {
     }
     if (step.file) {
       block.append(el('p', { class: 'hint' }, `${step.file.name}：${step.file.hint}`))
+      if (typeof step.file.href === 'string' && step.file.href.startsWith('/')) {
+        block.append(el('div', { class: 'row' },
+          el('a', {
+            class: 'outline small',
+            href: step.file.href,
+            download: step.file.name,
+          }, '下载描述文件（.mobileconfig）')))
+      }
     }
     target.append(block)
   }
@@ -427,6 +437,89 @@ function startShortcutCapture(key, action) {
   }
   window.addEventListener('keydown', captureListener, true)
   render()
+}
+
+function isModifierKeyCode(code) {
+  return ['ShiftLeft', 'ShiftRight', 'ControlLeft', 'ControlRight', 'AltLeft', 'AltRight', 'MetaLeft', 'MetaRight'].includes(code)
+}
+
+function platformHotkeyText(expression) {
+  const text = String(expression ?? '').trim()
+  if (text === '') return ''
+  if ((imeView?.platform ?? '') !== 'darwin') return text
+  const modifiers = {
+    ctrl: 'Control',
+    control: 'Control',
+    alt: 'Option',
+    option: 'Option',
+    shift: 'Shift',
+    meta: 'Command',
+    cmd: 'Command',
+    command: 'Command',
+    super: 'Command',
+  }
+  const parts = text.split('+').map(part => part.trim()).filter(part => part.length > 0)
+  return parts.map((part, index) => (
+    index === parts.length - 1 ? part : (modifiers[part.toLowerCase()] ?? part)
+  )).join('+')
+}
+
+function updateImeHotkeyMeta() {
+  const display = qs('ime-hotkey-display')
+  const warning = qs('ime-hotkey-warning')
+  if (display === null || warning === null || imePending === null) return
+  const value = String(imePending.hotkey ?? '').trim()
+  display.textContent = value === '' ? '' : `当前按键：${platformHotkeyText(value)}`
+  const saved = String(imeView?.settings?.hotkey ?? '').trim()
+  const conflict = imeView?.hotkeyConflict ?? null
+  if (conflict !== null && value === saved) {
+    warning.hidden = false
+    warning.textContent = `快捷键冲突：macOS 当前把 ${platformHotkeyText(conflict.chord)} 用于「${conflict.name}」。请到 系统设置 → 键盘 → 键盘快捷键 → 输入源 取消该快捷键，保存后会自动生效。`
+  } else {
+    warning.hidden = true
+    warning.textContent = ''
+  }
+}
+
+function stopImeHotkeyRecording() {
+  if (imeHotkeyListener !== null) window.removeEventListener('keydown', imeHotkeyListener, true)
+  imeHotkeyListener = null
+  if (imeHotkeyRecording) {
+    imeHotkeyRecording = false
+    renderImeSettings()
+  }
+}
+
+function startImeHotkeyRecording() {
+  if (imeHotkeyRecording) return
+  imeHotkeyRecording = true
+  notice = ''
+  renderImeSettings()
+  imeHotkeyListener = event => {
+    if (isModifierKeyCode(event.code)) return
+    if (event.code === 'Escape' && !event.ctrlKey && !event.altKey && !event.shiftKey && !event.metaKey) {
+      event.preventDefault()
+      event.stopPropagation()
+      stopImeHotkeyRecording()
+      return
+    }
+    const hasModifier = event.ctrlKey || event.altKey || event.shiftKey || event.metaKey
+    const isFunctionKey = /^F([1-9]|1[0-9]|2[0-4])$/.test(event.code)
+    if (!hasModifier && !isFunctionKey) {
+      event.preventDefault()
+      event.stopPropagation()
+      return
+    }
+    const expression = expressionFromEvent(event)
+    if (expression === null) return
+    event.preventDefault()
+    event.stopPropagation()
+    if (imePending === null) return
+    imePending.hotkey = expression
+    stopImeHotkeyRecording()
+    markImeDirty()
+  }
+  window.addEventListener('keydown', imeHotkeyListener, true)
 }
 
 function defaultActionFor(key, kind) {
@@ -683,6 +776,7 @@ function validatePending() {
 
 async function save() {
   if (saving || (!dirty && !imeDirty)) return
+  if (imeHotkeyRecording) stopImeHotkeyRecording()
   const problem = dirty ? validatePending() : null
   if (problem !== null) {
     notice = problem
@@ -778,8 +872,18 @@ function renderImeSettings() {
   hotkey.value = imePending.hotkey
   hotkey.oninput = () => {
     imePending.hotkey = hotkey.value
+    updateImeHotkeyMeta()
     markImeDirty()
   }
+  const hotkeyRecord = qs('ime-hotkey-record')
+  if (hotkeyRecord !== null) {
+    hotkeyRecord.textContent = imeHotkeyRecording ? '等待按键…（Esc 取消）' : '录制快捷键'
+    hotkeyRecord.onclick = () => {
+      if (imeHotkeyRecording) stopImeHotkeyRecording()
+      else startImeHotkeyRecording()
+    }
+  }
+  updateImeHotkeyMeta()
   const triggerMode = qs('ime-trigger-mode')
   triggerMode.value = imePending.triggerMode
   triggerMode.onchange = () => {

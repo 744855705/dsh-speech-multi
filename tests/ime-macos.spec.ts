@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it } from 'vitest'
-import { chmod, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { imeConfigPath, readImeSettings, writeImeSettings, DEFAULT_IME_SETTINGS, type ImeSettings } from '../ime/helper/settings.ts'
@@ -55,6 +55,12 @@ describe('macOS IME settings paths and validation', () => {
     expect(() => normalizeImeSettingsUpdate({ triggerMode: 'hold-and-toggle' }, DEFAULT_IME_SETTINGS))
       .toThrow(/triggerMode/)
     expect(() => normalizeImeSettingsUpdate({ hotkey: '   ' }, DEFAULT_IME_SETTINGS))
+      .toThrow(/hotkey/)
+    expect(() => normalizeImeSettingsUpdate({ hotkey: 'NotAKey' }, DEFAULT_IME_SETTINGS))
+      .toThrow(/hotkey/)
+    expect(() => normalizeImeSettingsUpdate({ hotkey: 'Space' }, DEFAULT_IME_SETTINGS))
+      .toThrow(/hotkey/)
+    expect(() => normalizeImeSettingsUpdate({ hotkey: 'MediaPlayPause' }, DEFAULT_IME_SETTINGS, undefined, 'darwin'))
       .toThrow(/hotkey/)
     for (const invalidSize of [19, 65, 30.5, '30', null]) {
       expect(() => normalizeImeSettingsUpdate({ floatingMicSize: invalidSize }, DEFAULT_IME_SETTINGS))
@@ -150,6 +156,72 @@ describe('macOS basic settings endpoint', () => {
       })
     } finally {
       await session.dispose()
+    }
+  })
+
+  it.runIf(process.platform === 'darwin')('reports a conflicting macOS system shortcut and rejects invalid hotkeys', async () => {
+    const dir = await tempDir()
+    const preferences = join(dir, 'Library', 'Preferences')
+    await mkdir(preferences, { recursive: true })
+    await writeFile(join(preferences, 'com.apple.symbolichotkeys.plist'), `<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict><key>AppleSymbolicHotKeys</key><dict>
+<key>60</key><dict><key>enabled</key><true/><key>value</key><dict><key>parameters</key><array><integer>32</integer><integer>49</integer><integer>262144</integer></array><key>type</key><string>standard</string></dict></dict>
+<key>61</key><dict><key>enabled</key><true/><key>value</key><dict><key>parameters</key><array><integer>32</integer><integer>49</integer><integer>786432</integer></array><key>type</key><string>standard</string></dict></dict>
+</dict></dict></plist>
+`)
+    const env: NodeJS.ProcessEnv = {
+      ...process.env,
+      HOME: dir,
+      DSH_SPEECH_IME_CONFIG: join(dir, 'config.json'),
+      DSH_SPEECH_IME_SETTINGS_RUNTIME: join(dir, 'runtime.json'),
+    }
+    let current: ImeSettings = { ...DEFAULT_IME_SETTINGS }
+    const server = await startSettingsWebServer({
+      environment: env,
+      platform: 'darwin',
+      controller: fakeController,
+      imeSettings: {
+        path: join(dir, 'config.json'),
+        async read() { return current },
+        providers: () => [],
+        async save(next) { current = { ...next }; return current },
+      },
+    })
+    try {
+      const headers = { 'x-dsh-settings-token': server.token, 'content-type': 'application/json' }
+      const initial = await fetch(`http://127.0.0.1:${server.port}/api/ime-settings`, { headers })
+      expect(initial.status).toBe(200)
+      const initialBody = (await initial.json()) as {
+        platform: string
+        hotkeyConflict: { id: number; name: string; chord: string } | null
+      }
+      expect(initialBody.platform).toBe('darwin')
+      expect(initialBody.hotkeyConflict).toEqual({
+        id: 61,
+        name: '在输入菜单中切换到下一个输入源',
+        chord: 'Ctrl+Alt+Space',
+      })
+
+      const invalid = await fetch(`http://127.0.0.1:${server.port}/api/ime-settings`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({ settings: { hotkey: 'NotAKey' } }),
+      })
+      expect(invalid.status).toBe(400)
+      expect(current.hotkey).toBe('Ctrl+Alt+Space')
+
+      const free = await fetch(`http://127.0.0.1:${server.port}/api/ime-settings`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({ settings: { hotkey: 'Ctrl+Alt+D' } }),
+      })
+      expect(free.status).toBe(200)
+      const freeBody = (await free.json()) as { settings: ImeSettings; hotkeyConflict: unknown }
+      expect(freeBody.settings.hotkey).toBe('Ctrl+Alt+D')
+      expect(freeBody.hotkeyConflict).toBeNull()
+    } finally {
+      await server.close()
     }
   })
 })

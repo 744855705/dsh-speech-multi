@@ -46,23 +46,55 @@ const PREDICATE = 'subsystem == "com.apple.bluetooth"'
 const LOG_COMMAND = process.env.G9N9N_LOG_COMMAND ?? 'log'
 
 /**
+ * A program that runs the stand-in command, for tests.
+ *
+ * Same reason as `helper-process.ts`: the stand-in is a script, and a script cannot be
+ * executed by shebang on Windows, so without this the suite failed there before it
+ * reached any of the properties it checks. The shipped build never sets it.
+ */
+const LOG_PREFIX = process.env.G9N9N_LOG_PREFIX
+
+/**
+ * What to spawn for the log stream.
+ * @param args - the `log stream` arguments.
+ * @returns the command and its arguments, with the test prefix applied when one is set.
+ */
+function invocation(args: readonly string[]): { command: string; argv: string[] } {
+  if (LOG_PREFIX === undefined) return { command: LOG_COMMAND, argv: [...args] }
+  return { command: LOG_PREFIX, argv: [LOG_COMMAND, ...args] }
+}
+
+/**
  * Open the log-recovery key stream.
  *
  * The returned session reports its own end: the stream is a child process, so it
  * can stop for reasons that have nothing to do with the remote.
  * @param address - the Bluetooth address the profile chose, for the diagnostics.
+ * @param peripheralId - the CoreBluetooth UUID of the selected remote.
  * @param handlers - receives each recovered report.
  * @returns the open session.
  */
 export async function openLogKeys(
   address: string,
+  peripheralId: string,
   handlers: { onReport: (data: Uint8Array) => void },
 ): Promise<KeyTransport> {
-  const child: ChildProcess = spawn(
-    LOG_COMMAND,
-    ['stream', '--style', 'ndjson', '--level', 'debug', '--predicate', PREDICATE],
-    { stdio: ['ignore', 'pipe', 'pipe'] },
-  )
+  const wantedPeripheral = peripheralId.trim().toUpperCase()
+  if (wantedPeripheral === '') {
+    throw new Error(
+      `cannot read keys from the log for ${address}: no CoreBluetooth peripheral identity`,
+    )
+  }
+  const run = invocation([
+    'stream',
+    '--style',
+    'ndjson',
+    '--level',
+    'debug',
+    '--predicate',
+    PREDICATE,
+  ])
+  const child: ChildProcess = spawn(run.command, run.argv, { stdio: ['ignore', 'pipe', 'pipe'] })
 
   const attributor = new LogAttributor()
   const signal = createEndSignal()
@@ -92,8 +124,8 @@ export async function openLogKeys(
   // sight. The splitter bounds what it carries; the helper's stdout uses the same
   // rule, so a bug in it surfaces in whichever stream is tested first.
   const splitter = new LineSplitter()
-  child.stdout!.setEncoding('utf8')
-  child.stdout!.on('data', (chunk: string) => {
+  child.stdout?.setEncoding('utf8')
+  child.stdout?.on('data', (chunk: string) => {
     const lines = splitter.push(chunk)
     if (splitter.overflow && !overflowReported) {
       overflowReported = true
@@ -106,8 +138,15 @@ export async function openLogKeys(
       const parsed = parseLogLine(line)
       if (parsed === null) continue
       const attributed = attributor.accept(parsed)
-      // A report of another shape belongs to another device in the same window.
-      if (attributed === null || !isRemoteKeyReport(attributed.reportId, attributed.bytes)) continue
+      // Only the selected remote's notifications may become key reports: the
+      // log carries every connected remote's traffic, and a report attributed
+      // to another peripheral (or with no unambiguous owner) must be dropped.
+      if (
+        attributed === null ||
+        attributed.peripheral.toUpperCase() !== wantedPeripheral ||
+        !isRemoteKeyReport(attributed.reportId, attributed.bytes)
+      )
+        continue
       // The id is prepended so the bytes look like every other transport's: hidraw
       // hands over the raw report including its id, and the decoder relies on that to
       // tell the two encodings apart. A two-byte body alone is ambiguous — report 1

@@ -16,6 +16,10 @@ import { tmpdir } from 'node:os'
 import { fileURLToPath } from 'node:url'
 import { writeJsonState } from '../../src/engine/state-file.ts'
 import type { RemoteController } from '../remote/controller.ts'
+import { parseChord } from '../remote/actions/chord.ts'
+import { profilePath } from '../remote/host/platform/darwin/profile.ts'
+import { darwinSystemHotkeyConflict, readDarwinSymbolicHotkeys } from './darwin-hotkey-conflict.ts'
+import { darwinHotkeySpec } from './hotkey-spec.ts'
 import { FLOATING_MIC_SIZE_MAX, FLOATING_MIC_SIZE_MIN, imeConfigPath, type ImeSettings } from './settings.ts'
 
 export const SETTINGS_WEB_APP = 'dsh-speech-ime-settings'
@@ -56,6 +60,7 @@ export function normalizeImeSettingsUpdate(
   value: unknown,
   current: ImeSettings,
   providers?: readonly { readonly id: string }[],
+  platform: NodeJS.Platform = process.platform,
 ): ImeSettings {
   if (typeof value !== 'object' || value === null || Array.isArray(value)) {
     fieldError('settings', 'expected an object')
@@ -87,6 +92,10 @@ export function normalizeImeSettingsUpdate(
     if (typeof record.hotkey !== 'string') fieldError('hotkey', 'expected a string')
     const trimmed = record.hotkey.trim()
     if (trimmed.length === 0 || trimmed.length > 120) fieldError('hotkey', 'expected 1–120 characters')
+    if (parseChord(trimmed) === null) fieldError('hotkey', 'expected a shortcut such as Ctrl+Alt+Space')
+    if (platform === 'darwin' && darwinHotkeySpec(trimmed) === null) {
+      fieldError('hotkey', 'expected a macOS keyboard shortcut such as Ctrl+Alt+Space')
+    }
     hotkey = trimmed
   }
   let autoCommit = current.autoCommit
@@ -333,6 +342,22 @@ export async function startSettingsWebServer(options: SettingsWebServerOptions):
       res.end(asset.body)
       return
     }
+    if (url.pathname === '/g9n9n-remote/bluetooth-logging.mobileconfig'
+        && (req.method === 'GET' || req.method === 'HEAD')) {
+      try {
+        const body = await readFile(profilePath())
+        res.writeHead(200, {
+          'content-type': 'application/x-apple-aspen-config',
+          'content-disposition': 'attachment; filename="g9n9n-remote-bluetooth-logging.mobileconfig"',
+          'cache-control': 'no-store',
+        })
+        res.end(req.method === 'HEAD' ? undefined : body)
+      } catch {
+        res.writeHead(404, { 'content-type': 'text/plain; charset=utf-8' })
+        res.end('this build does not ship the configuration profile')
+      }
+      return
+    }
     if (url.pathname === '/api/state' && req.method === 'GET') {
       if (!authorized(req, url, token)) {
         json(res, 401, { error: 'missing settings token' })
@@ -371,11 +396,18 @@ export async function startSettingsWebServer(options: SettingsWebServerOptions):
         json(res, 401, { error: 'missing settings token' })
         return
       }
-      const view = async (): Promise<unknown> => ({
-        settings: await options.imeSettings?.read(),
-        providers: options.imeSettings?.providers() ?? [],
-        path: options.imeSettings?.path ?? imeConfigPath(environment, undefined, platform),
-      })
+      const view = async (): Promise<unknown> => {
+        const settings = await options.imeSettings?.read()
+        return {
+          settings,
+          providers: options.imeSettings?.providers() ?? [],
+          path: options.imeSettings?.path ?? imeConfigPath(environment, undefined, platform),
+          platform,
+          hotkeyConflict: platform === 'darwin' && settings !== undefined
+            ? darwinSystemHotkeyConflict(settings.hotkey, readDarwinSymbolicHotkeys(environment))
+            : null,
+        }
+      }
       if (req.method === 'GET') {
         json(res, 200, await view())
         return
@@ -388,7 +420,7 @@ export async function startSettingsWebServer(options: SettingsWebServerOptions):
             ? (parsed as { settings: unknown }).settings
             : parsed
           const current = await options.imeSettings.read()
-          const next = normalizeImeSettingsUpdate(value, current, options.imeSettings.providers())
+          const next = normalizeImeSettingsUpdate(value, current, options.imeSettings.providers(), platform)
           await options.imeSettings.save(next)
           json(res, 200, await view())
         } catch (error) {

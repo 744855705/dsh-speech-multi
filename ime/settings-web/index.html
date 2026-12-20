@@ -42,8 +42,13 @@
         </div>
         <div class="field">
           <label for="ime-hotkey">语音热键</label>
-          <input id="ime-hotkey" type="text" autocomplete="off" spellcheck="false" placeholder="Ctrl+Alt+Space" />
-          <p class="hint">macOS 输入法在此输入法处于活动状态时接收热键；Linux fcitx5 使用同一个配置项；Windows 的托盘全局钩子使用它，保存后即时生效。</p>
+          <div class="hotkey-row">
+            <input id="ime-hotkey" type="text" autocomplete="off" spellcheck="false" placeholder="Ctrl+Alt+Space" />
+            <button id="ime-hotkey-record" type="button" class="outline">录制快捷键</button>
+          </div>
+          <p class="hint" id="ime-hotkey-display"></p>
+          <div id="ime-hotkey-warning" class="banner warning" hidden></div>
+          <p class="hint">点击“录制快捷键”后直接按下组合键即可绑定；录制时 Esc 取消，单独的修饰键会被忽略。macOS 默认热键是 Control+Option+Space（配置里写作 Ctrl+Alt+Space，Alt 即 Option），使用系统辅助功能下的全局热键，保存后即时生效；Linux fcitx5 与 Windows 托盘全局钩子使用同一个配置项。</p>
         </div>
         <div class="field">
           <label for="ime-trigger-mode">触发方式</label>
@@ -53,7 +58,7 @@
           </select>
         </div>
         <div class="field">
-          <label for="ime-floating-mic-size">悬浮球大小（Windows / Linux）</label>
+          <label for="ime-floating-mic-size">悬浮球大小（Windows / Linux / macOS）</label>
           <div class="range-row">
             <input id="ime-floating-mic-size" type="range" min="20" max="64" step="1" value="30" />
             <output id="ime-floating-mic-size-value" for="ime-floating-mic-size">30 px</output>
