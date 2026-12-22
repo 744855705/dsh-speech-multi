@@ -105,6 +105,7 @@ describe.runIf(process.platform === 'darwin')('macOS input source declaration', 
     expect(plist.InputMethodConnectionName).toBe(`${bundleId}_Connection`)
     expect(plist.tsInputMethodIconFileKey).toBe('DSH.tiff')
     expect(plist.TISIconIsTemplate).toBe(true)
+    expect(plist.TISIconLabels).toBeUndefined()
     expect(plist.NSMicrophoneUsageDescription).toBeTruthy()
     expect(plist.NSInputMonitoringUsageDescription).toBeTruthy()
     expect(plist.NSBluetoothAlwaysUsageDescription).toBeTruthy()
@@ -112,6 +113,7 @@ describe.runIf(process.platform === 'darwin')('macOS input source declaration', 
     const mode = plist.ComponentInputModeDict.tsInputModeListKey[modeId] as Record<string, any>
     expect(mode.TISInputSourceID).toBe(modeId)
     expect(mode.TISIntendedLanguage).toBeTruthy()
+    expect(mode.TISIconLabels).toBeUndefined()
     expect(mode.tsInputModeMenuIconFileKey).toBe('DSH.tiff')
     expect(mode.tsInputModeAlternateMenuIconFileKey).toBeUndefined()
     const resources = join(fileURLToPath(new URL('../ime/macos/Resources', import.meta.url)))

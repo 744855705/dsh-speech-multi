@@ -18,7 +18,7 @@ the Unix domain socket), not by a lock file.
 | Path | Responsibility |
 |---|---|
 | `Info.plist` | Bundle identity, InputMethodKit connection/controller keys, TIS input-source/mode declarations, icon and microphone/input-monitoring/Bluetooth usage strings. |
-| `Resources/DSH.tiff` and `Resources/*.lproj/InfoPlist.strings` | Template input-source icon (22×16 @72 dpi + 44×32 @144 dpi 8-bit LZW multi-page TIFF: opaque rounded keycap with transparent cut-out “语音”, matching the system ABC/Pinyin keycap proportions) and localized display names for the method and its single mode. |
+| `Resources/DSH.tiff` and `Resources/*.lproj/InfoPlist.strings` | Template input-source icon (22×16 @72 dpi + 44×32 @144 dpi 8-bit LZW multi-page TIFF: transparent background with opaque “语音” glyphs, 22×16 pt) and localized display names for the method and its single mode. |
 | `Sources/main.swift` | Entry point: chooses the IMK server or one native mode (`--record`, `--inject-key`, `--inject-media`, `--inject-text`, `--access`). |
 | `Sources/DSHRuntime.swift` | Owns the helper process, reader/writer control connections, helper watchdog (1 s, 2/4/8/15 s backoff, 15 s healthy reset), session state, settings application and menu actions. |
 | `Sources/DSHMacInputController.swift` | `IMKInputController` subclass: active-state mark/commit and the fallback hotkey/preview path while the global tap is unavailable; detects modifier release by polling and a second press as a stop fallback because IMK delivers only keyDown/mouse events. |
@@ -210,13 +210,21 @@ The input-source list and the menu-bar input-source icon use the same
 `DSH.tiff`; the mode carries `tsInputModeMenuIconFileKey` (no alternate icon
 key) and the top level carries `tsInputMethodIconFileKey`. The icon is a
 22×16-point multi-page TIFF (22×16 @72 dpi and 44×32 @144 dpi, 8-bit RGBA,
-LZW-compressed) with `TISIconIsTemplate=true`. Like Apple's
-`SCIM_Extension/Resources/pinyin.tiff`, its alpha channel is the icon: an
-opaque rounded keycap with a transparent cut-out of the two Chinese characters
-“语音”. macOS tints the opaque area (light grey in the dark menu) and lets the
-menu background show through the cut-out text, so it matches the rectangular
-22×16-point ABC/Pinyin rows instead of rendering as a blank white square. The
-floating button renders each SF Symbol into a square template centred by its
+LZW-compressed) with `TISIconIsTemplate=true`. Its alpha channel is the icon:
+opaque “语音” glyphs on a transparent background (the RGB is black; macOS tints
+the glyphs). It has no backing tile, and its 22×16-point canvas matches the
+compact ABC/Pinyin rows.
+
+macOS draws Apple's own input methods in the switch HUD with built-in
+single-glyph assets. Third-party input methods have no such entry in
+`KLInputSourceIconManager` (and `TISIconLabels` only feeds the separate
+`InputSource.primaryIconLabel` / `floatingIndicatorIcon` API), so the HUD falls
+back to the mode's `DSH.tiff`. Keeping that template as opaque “语音” glyphs on
+a transparent background makes the HUD tint the two characters white inside its
+accent-coloured capsule, with no backing tile; the same template is used by the
+menu bar and input-source list.
+
+The floating button renders each SF Symbol into a square template centred by its
 actual ink bounds, so the microphone sits at the geometric centre of the
 coloured circle.
 
