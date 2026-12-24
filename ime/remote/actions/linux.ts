@@ -95,9 +95,26 @@ export const LINUX_KEY_CODES: Readonly<Record<string, number>> = {
   F10: 68,
   NumLock: 69,
   ScrollLock: 70,
+  Numpad7: 71,
+  Numpad8: 72,
+  Numpad9: 73,
+  NumpadSubtract: 74,
+  Numpad4: 75,
+  Numpad5: 76,
+  Numpad6: 77,
+  NumpadAdd: 78,
+  Numpad1: 79,
+  Numpad2: 80,
+  Numpad3: 81,
+  Numpad0: 82,
+  NumpadDecimal: 83,
   F11: 87,
   F12: 88,
+  NumpadEnter: 96,
+  ControlRight: 97,
+  NumpadDivide: 98,
   PrintScreen: 99,
+  AltRight: 100,
   Home: 102,
   ArrowUp: 103,
   PageUp: 104,
@@ -115,12 +132,22 @@ export const LINUX_KEY_CODES: Readonly<Record<string, number>> = {
   MetaLeft: 125,
   MetaRight: 126,
   ContextMenu: 127,
-  MediaPlayPause: 164,
   MediaTrackNext: 163,
+  MediaPlayPause: 164,
   MediaTrackPrevious: 165,
   MediaStop: 166,
-  AltRight: 100,
-  ControlRight: 97,
+  F13: 183,
+  F14: 184,
+  F15: 185,
+  F16: 186,
+  F17: 187,
+  F18: 188,
+  F19: 189,
+  F20: 190,
+  F21: 191,
+  F22: 192,
+  F23: 193,
+  F24: 194,
 }
 
 const MODIFIER_CODES = {
@@ -176,6 +203,8 @@ def main():
         for line in sys.stdin:
             try:
                 command = json.loads(line)
+                if command.get('shutdown'):
+                    break
                 codes = [int(code) for code in command.get('codes', [])]
                 hold = max(0.0, min(2.0, float(command.get('holdMs', 25)) / 1000.0))
                 for code in codes:

@@ -9,9 +9,10 @@ import { createHash } from 'node:crypto'
 import { cp, mkdir, readFile, realpath, rm, writeFile } from 'node:fs/promises'
 import { existsSync } from 'node:fs'
 import { execFileSync } from 'node:child_process'
-import { dirname, join, relative, resolve } from 'node:path'
+import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { normalizeTreeModes } from './scripts/package-modes.mjs'
+import { cleanImelib, copyPackageClosure, stageCommonImePayload } from './scripts/package-common.mjs'
 
 if (process.platform !== 'win32') {
   throw new Error('build-windows-package.mjs must run on Windows (native executables and platform packages are resolved from the host)')
@@ -41,44 +42,11 @@ const run = (command, argv, cwd) => {
   }
 }
 if (!skipBuild) {
-  // Always rebuild the IME library payload from scratch: tsc does not remove files
-  // for deleted/renamed modules, and a stale partial copy was how the shipped helper
-  // lost engine/backend-entry.js and the provider implementations.
-  await rm(join(repoRoot, 'ime', 'dist', 'imelib'), { recursive: true, force: true })
+  await cleanImelib(repoRoot)
   run('pnpm', ['build:ime'], repoRoot)
   await mkdir(nativeBuild, { recursive: true })
   run('cmake', ['-S', join(repoRoot, 'ime', 'windows'), '-B', nativeBuild, '-A', 'x64'], repoRoot)
   run('cmake', ['--build', nativeBuild, '--config', 'Release'], repoRoot)
-}
-
-async function resolvePackageDirectory(name, fromDirectory) {
-  let directory = fromDirectory
-  for (;;) {
-    const candidate = join(directory, 'node_modules', name)
-    if (existsSync(candidate)) return await realpath(candidate)
-    const parent = dirname(directory)
-    if (parent === directory) throw new Error(`cannot resolve runtime package ${name} from ${fromDirectory}`)
-    directory = parent
-  }
-}
-async function copyPackageClosure(names) {
-  const target = join(app, 'node_modules')
-  const seen = new Set()
-  const visit = async (name, fromDirectory, optional) => {
-    if (seen.has(name)) return
-    let source
-    try { source = await resolvePackageDirectory(name, fromDirectory) }
-    catch (error) { if (optional) return; throw error }
-    seen.add(name)
-    const destination = join(target, ...name.split('/'))
-    await mkdir(dirname(destination), { recursive: true })
-    await cp(source, destination, { recursive: true, dereference: true, filter: (path) => !relative(source, path).split(/[\\/]/).includes('node_modules') })
-    const manifest = JSON.parse(await readFile(join(source, 'package.json'), 'utf8'))
-    for (const dependency of Object.keys(manifest.dependencies ?? {})) await visit(dependency, source, false)
-    for (const dependency of Object.keys(manifest.optionalDependencies ?? {})) await visit(dependency, source, true)
-  }
-  for (const name of names) await visit(name, repoRoot, false)
-  return [...seen].sort()
 }
 
 const tsfSource = join(nativeBuild, 'tsf', 'Release', 'dsh-speech-ime-tsf.dll')
@@ -92,40 +60,10 @@ const tsfDllName = `dsh-speech-ime-tsf-${tsfHash.slice(0, 16)}.dll`
 await rm(root, { recursive: true, force: true })
 await rm(join(output, 'bin'), { recursive: true, force: true })
 await mkdir(join(output, 'bin'), { recursive: true })
-await mkdir(app, { recursive: true })
-await cp(join(repoRoot, 'ime', 'dist', 'imelib'), join(app, 'lib'), { recursive: true, dereference: true })
-// Compiled src/runtime/assets.js resolves ../../runtime/assets.json, which lands at
-// app/lib/runtime/assets.json in the installed layout (not app/runtime/assets.json).
-await mkdir(join(app, 'lib', 'runtime'), { recursive: true })
-await cp(join(repoRoot, 'runtime', 'assets.json'), join(app, 'lib', 'runtime', 'assets.json'))
-for (const required of [
-  'src/engine/backend-entry.js',
-  'src/engine/backend.js',
-  'src/engine/provider-factory.js',
-  'src/engine/standalone-subprocess.js',
-  'src/gpu/provider.js',
-  'src/gpu/server.js',
-  'src/gpu/registry.js',
-  'src/gpu/run.js',
-  'src/mimo/provider.js',
-  'src/mimo/server.js',
-  'src/worker/entry.js',
-  'runtime/assets.json',
-]) {
-  if (!existsSync(join(app, 'lib', required))) throw new Error(`incomplete IME payload: missing app/lib/${required}`)
-}
-await cp(
-  join(repoRoot, 'ime', 'remote', 'host', 'platform', 'darwin', 'profiles'),
-  join(app, 'lib', 'ime', 'remote', 'host', 'platform', 'darwin', 'profiles'),
-  { recursive: true, dereference: true },
-)
-await cp(join(repoRoot, 'ime', 'settings-web'), join(app, 'ime', 'settings-web'), { recursive: true, dereference: true })
-await cp(join(repoRoot, 'runtime'), join(app, 'runtime'), { recursive: true, dereference: true })
-await cp(join(repoRoot, 'package.json'), join(app, 'package.json'))
-await cp(join(repoRoot, 'ime', 'windows', 'settings.ps1'), join(app, 'settings.ps1'))
+await stageCommonImePayload(app, repoRoot, { includeDarwinProfiles: false })
 await cp(join(repoRoot, 'ime', 'windows', 'resources', 'dsh-speech-ime.ico'), join(root, 'dsh-speech-ime.ico'))
 await cp(await realpath(process.execPath), join(root, 'node.exe'))
-const packages = await copyPackageClosure(['@deepseek-ai/schemastery', 'zod', 'onnxruntime-web', 'sherpa-onnx-node', 'tokenizers'])
+const { packages } = await copyPackageClosure(app, repoRoot)
 const nativeFiles = []
 for (const [source, name] of [
   [join(nativeBuild, 'Release', 'wasapi-recorder.exe'), 'wasapi-recorder.exe'],

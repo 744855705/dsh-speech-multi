@@ -81,7 +81,9 @@ export async function extractTarZst(archivePath: string, destination: string): P
         if (data.length - offset < BLOCK) break
         const header = data.subarray(offset, offset + BLOCK)
         if (isZero(header)) return
-        const name = field(header, 0, 100)
+        const rawName = field(header, 0, 100)
+        const ustarPrefix = field(header, 345, 155)
+        const name = ustarPrefix.length > 0 ? `${ustarPrefix}/${rawName}` : rawName
         const size = octal(header, 124, 12)
         const type = header[156] ?? TYPE_OLD_FILE
         const padded = Math.ceil(size / BLOCK) * BLOCK

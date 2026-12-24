@@ -20,6 +20,7 @@ export declare class EngineSpeechProvider implements SpeechPreparation {
     private readonly listeners;
     private state;
     private availabilityError;
+    private recheckHandler;
     private live;
     private disposed;
     private lastLivePhase;
@@ -41,12 +42,16 @@ export declare class EngineSpeechProvider implements SpeechPreparation {
      * @param message - failure text, or undefined to clear.
      */
     setUnavailable(message: string | undefined): void;
+    /** Register a callback invoked to re-check GPU VRAM availability before failing. */
+    setRecheckHandler(handler: (() => Promise<void>) | undefined): void;
     private publish;
     prepare(options?: SpeechPreparationOptions): void;
     cancel(): Promise<void>;
     transcribe(input: SpeechInput, signal: AbortSignal): Promise<Transcript>;
     /** Ask the already-running backend to unload its model; never starts one. */
     unloadExisting(): Promise<void>;
+    /** Drop the active socket without disposing the adapter so idle backends can exit. */
+    disconnect(): void;
     /** Disconnect from the backend without stopping it. */
     dispose(): Promise<void>;
 }

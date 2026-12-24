@@ -16,6 +16,7 @@ import type {
   Transcript,
 } from '@deepseek-ai/dsh-experimental-speech-to-text/types'
 import type { Config } from '../config.ts'
+import { withDeadline } from '../deadline.ts'
 import { decodeWave } from '../runtime/wav.ts'
 import { checkTranscript, sanitize, trimShortTrailingMarks } from '../health.ts'
 import { mergeHotwords } from '../hotwords.ts'
@@ -24,14 +25,14 @@ import { LLAMA_SOURCE_ARCHIVE, ensureLlamaBinary, findRuntimeSync, resolveRuntim
 import { installedGpuFiles, resolveGpuFiles, type GpuFilePaths } from './files.ts'
 import { transcribeWithLlama } from './run.ts'
 import { LlamaServer } from './server.ts'
-import { persistResidentServers, releaseAll, reserveGpu, touchGpu } from './registry.ts'
+import { activeGpu, persistResidentServers, releaseAll, reserveGpu, touchGpu } from './registry.ts'
 import { hostProfile } from './host.ts'
 import { detectGpu, type GpuDevice } from './backend.ts'
 import { totalmem } from 'node:os'
 import { recordFailure } from './failures.ts'
 import { unsupportedReason, type GpuModelSpec } from './spec.ts'
 import type { AssetManifest } from '../runtime/assets.ts'
-import { InsufficientVramError, reserveVram } from '../engine/gpu-ledger.ts'
+import { InsufficientVramError, releaseVram, reserveVram, vramReservationOf } from '../engine/gpu-ledger.ts'
 
 /**
  * Turn the two concurrent jobs into one preparation state.
@@ -107,6 +108,10 @@ export class GpuProvider implements SpeechPreparation {
   /** When the current build phase started, for the spinning indicator. */
   private buildStartedAt = Date.now()
   private running: { abort: AbortController; task: Promise<void> } | undefined
+  private tail: Promise<void> = Promise.resolve()
+  private pending = 0
+  private readonly lifetime = new AbortController()
+  private readonly maxRecordingSeconds: number
 
   constructor(
     private readonly ctx: Context,
@@ -114,9 +119,11 @@ export class GpuProvider implements SpeechPreparation {
     readonly spec: GpuModelSpec,
     device: GpuDevice,
     private readonly manifest: AssetManifest,
+    maxRecordingSeconds?: number | undefined,
   ) {
     this.device = device
     this.devicePending = device.vramBytes <= 0
+    this.maxRecordingSeconds = maxRecordingSeconds ?? config.maxRecordingSeconds ?? LONGEST_RECORDING_SECONDS
     this.state = { phase: 'unprepared', steps: STEP_KINDS.map((kind) => ({ kind, status: 'pending' })) }
   }
 
@@ -191,8 +198,24 @@ export class GpuProvider implements SpeechPreparation {
     if (binary === undefined || files === undefined) {
       throw new Error(`speech-multi provider ${this.spec.id} is not prepared`)
     }
+    const combined = AbortSignal.any([signal, this.lifetime.signal])
+    combined.throwIfAborted()
+    if (this.pending >= this.config.maxPending) throw new Error(`speech-multi queue for ${this.spec.id} is full`)
+    this.pending += 1
+    const job = this.tail.then(async () => {
+      combined.throwIfAborted()
+      return await this.execute(files, input, combined, options)
+    })
+    this.tail = job.then(() => undefined, () => undefined).finally(() => {
+      this.pending -= 1
+    })
+    return await job
+  }
+
+  private async execute(files: GpuFilePaths, input: SpeechInput, signal: AbortSignal,
+    options?: { readonly hotwords?: readonly string[] | undefined }): Promise<Transcript> {
     const wave = decodeWave(input.audio)
-    const ceiling = this.config.maxRecordingSeconds ?? LONGEST_RECORDING_SECONDS
+    const ceiling = this.config.maxRecordingSeconds ?? this.maxRecordingSeconds
     if (wave.seconds > ceiling) {
       throw new Error(`speech-multi accepts at most ${ceiling}s; got ${wave.seconds.toFixed(1)}s`)
     }
@@ -201,14 +224,18 @@ export class GpuProvider implements SpeechPreparation {
     const requestedHotwords = options?.hotwords ?? (this.config.hotwordsEnabled
       ? mergeHotwords(this.config.hotwords)
       : [])
-    const result = await this.run(built, files, input, wave.seconds, signal, requestedHotwords)
+    const call = withDeadline(signal, this.config.inferenceTimeoutMs)
+    const result = await this.run(built, files, input, wave.seconds, call, requestedHotwords)
     const verdict = checkTranscript({
       text: result.text,
       audioSeconds: wave.seconds,
       speechSeconds: wave.seconds,
     })
     if (!verdict.ok) {
-      this.ctx.logger.warn(`speech-multi gpu ${this.spec.id} rejected a transcript: ${verdict.detail}`)
+      this.ctx.logger.warn(`speech-multi gpu ${this.spec.id} rejected a transcript (${verdict.check}): ${verdict.detail}`)
+      if (verdict.check === 'marker' || verdict.check === 'repetition') {
+        throw new Error(`speech-multi rejected the ${this.spec.id} transcript (${verdict.check}): ${verdict.detail}`)
+      }
     }
     // The same short-utterance rule the CPU providers apply: a fragment of a few characters reads
     // better without the sentence mark the model appended.
@@ -238,11 +265,18 @@ export class GpuProvider implements SpeechPreparation {
       const profile = hostProfile(this.config)
       const environment = profile.libraryEnvironment(binary)
       const limitedHotwords = profile.hotwordLimit(hotwords)
-      const reservation = await reserveVram(this.config.dataRoot, {
-        providerId: this.spec.id,
-        bytes: this.spec.requiredBytes,
-        capacityBytes: this.device.vramBytes,
-      })
+      if (this.devicePending && this.device.vramBytes <= 0) {
+        await this.resolveDevice(binary)
+      }
+      const existingReservation = await vramReservationOf(this.config.dataRoot, this.spec.id)
+      const alreadyReserved = activeGpu(this.config.dataRoot) === this.spec.id && existingReservation?.pid === process.pid
+      const reservation = alreadyReserved
+        ? undefined
+        : await reserveVram(this.config.dataRoot, {
+          providerId: this.spec.id,
+          bytes: this.spec.requiredBytes,
+          capacityBytes: this.device.vramBytes,
+        })
       const lease = await reserveGpu(this.config.dataRoot, this.spec.id, () => new LlamaServer({
           binary,
           files,
@@ -251,11 +285,11 @@ export class GpuProvider implements SpeechPreparation {
           tuning: profile.serverTuning(),
           hotwords: limitedHotwords,
           onStopped: async () => {
-            await reservation.release()
+            await releaseVram(this.config.dataRoot, this.spec.id)
           },
           onLog: (line) => this.ctx.logger.debug?.(`speech-multi ${this.spec.id}: ${line}`),
         }), this.config.idleTimeoutMs, this.config.keepAliveSeconds).catch(async (error: unknown) => {
-        await reservation.release()
+        await reservation?.release()
         throw error
       })
       try {
@@ -282,6 +316,7 @@ export class GpuProvider implements SpeechPreparation {
       if (batch === undefined) {
         throw new Error(`speech-multi has no batch runtime for ${this.device.backend}; set gpuBinary or gpuRuntimeDir`)
       }
+      const batchProfile = hostProfile(this.config)
       try {
         return await transcribeWithLlama({
           binary: batch,
@@ -289,6 +324,7 @@ export class GpuProvider implements SpeechPreparation {
           audio: input.audio,
           audioSeconds,
           threads: this.config.threads,
+          environment: batchProfile.libraryEnvironment(batch),
           cpu: true,
           signal,
         })
@@ -338,6 +374,15 @@ export class GpuProvider implements SpeechPreparation {
         signal,
         onStep: (step) => {
           if (step === 'download') this.download = { resource: LLAMA_SOURCE_ARCHIVE, completedBytes: 0 }
+          else if (step === 'extract' || step === 'compile' || step === 'done') this.download = undefined
+          this.report()
+        },
+        onDownload: (progress) => {
+          this.download = {
+            resource: LLAMA_SOURCE_ARCHIVE,
+            completedBytes: progress.completedBytes,
+            ...progress.totalBytes === undefined ? {} : { totalBytes: progress.totalBytes },
+          }
           this.report()
         },
         onNotice: (message) => this.ctx.logger.warn(message),
@@ -433,5 +478,23 @@ export class GpuProvider implements SpeechPreparation {
     })
     this.state = { ...state, ...steps === undefined ? {} : { steps } }
     for (const listener of this.listeners) listener()
+  }
+
+  /** Stop the resident GPU server and clear its VRAM reservation. */
+  async unload(): Promise<void> {
+    await releaseAll(this.config.dataRoot)
+    await releaseVram(this.config.dataRoot, this.spec.id)
+    this.inspect()
+  }
+
+  /** Abort in-flight preparation/transcriptions and release resident GPU resources. */
+  async dispose(): Promise<void> {
+    this.listeners.clear()
+    this.lifetime.abort(new Error('speech-multi provider disposed'))
+    this.running?.abort.abort()
+    await this.running?.task.catch(() => undefined)
+    await this.tail
+    await releaseAll(this.config.dataRoot).catch(() => undefined)
+    await releaseVram(this.config.dataRoot, this.spec.id).catch(() => undefined)
   }
 }

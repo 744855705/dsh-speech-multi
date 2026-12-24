@@ -64,12 +64,48 @@ enum DSHInjector {
     /// This is the macOS counterpart of SendInput on Windows: it is the fallback
     /// when the DSH input method is not the active input source and therefore has
     /// no IMK client to commit through.
-    static func injectText(_ text: String) -> Bool {
+    static func injectText(_ text: String, completion: ((Bool) -> Void)? = nil) -> Bool {
         guard AXIsProcessTrusted() else {
             fail("Accessibility permission is required to inject text")
             return false
         }
         guard !text.isEmpty else { return true }
+        // A CGEventTap callback and every IMK path run on the main thread;
+        // the pacing `usleep` between chunks must never block them.
+        if Thread.isMainThread {
+            injectionQueue.async {
+                let succeeded = performInjection(text)
+                if !succeeded {
+                    fail("could not create the Unicode text events")
+                }
+                if let completion = completion {
+                    DispatchQueue.main.async { completion(succeeded) }
+                }
+            }
+            return true
+        }
+        let succeeded = performInjection(text)
+        completion?(succeeded)
+        return succeeded
+    }
+
+    /// Synchronous variant for the `--inject-text` CLI, where the process exits
+    /// right after the call and an enqueued injection would be lost.
+    static func injectTextSynchronously(_ text: String) -> Bool {
+        guard AXIsProcessTrusted() else {
+            fail("Accessibility permission is required to inject text")
+            return false
+        }
+        guard !text.isEmpty else { return true }
+        return performInjection(text)
+    }
+
+    private static let injectionQueue = DispatchQueue(
+        label: "io.github.inputmethod.dshspeechime.inject-text",
+        qos: .userInitiated
+    )
+
+    private static func performInjection(_ text: String) -> Bool {
         guard let source = CGEventSource(stateID: .combinedSessionState) else {
             fail("could not create a keyboard event source")
             return false
@@ -97,7 +133,37 @@ enum DSHInjector {
             if succeeded { usleep(1_000) }
         }
 
-        for character in text {
+        // A newline is keyboard Return (virtual key 36), not a Unicode control
+        // character: terminals and text views ignore the latter.
+        func typeReturn() {
+            guard let down = CGEvent(keyboardEventSource: source, virtualKey: 36, keyDown: true),
+                  let up = CGEvent(keyboardEventSource: source, virtualKey: 36, keyDown: false) else {
+                succeeded = false
+                return
+            }
+            down.flags = []
+            up.flags = []
+            down.post(tap: .cghidEventTap)
+            up.post(tap: .cghidEventTap)
+            if succeeded { usleep(1_000) }
+        }
+
+        let characters = Array(text)
+        var index = 0
+        while index < characters.count {
+            let character = characters[index]
+            index += 1
+            if character == "\r" {
+                if index < characters.count, characters[index] == "\n" { index += 1 }
+                flush()
+                typeReturn()
+                continue
+            }
+            if character == "\n" {
+                flush()
+                typeReturn()
+                continue
+            }
             let units = Array(String(character).utf16)
             if !chunk.isEmpty && chunk.count + units.count > 20 { flush() }
             chunk.append(contentsOf: units)
@@ -123,6 +189,9 @@ enum DSHInjector {
         case "MediaPlayPause": keyType = 16
         case "MediaTrackNext": keyType = 17
         case "MediaTrackPrevious": keyType = 18
+        // ev_keymap.h has no NX_KEYTYPE_STOP; keyType 16 is the shared
+        // play/pause system key that macOS also routes to "stop" for media.
+        case "MediaStop": keyType = 16
         default:
             fail("unsupported macOS media key: \(name)")
             return 1

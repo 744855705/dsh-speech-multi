@@ -28,8 +28,11 @@ ArchitecturesInstallIn64BitMode=x64compatible
 
 [Files]
 ; Keep the dontcopy helper first for solid compression. It is extracted to {tmp}
-; by PrepareToInstall and is not installed into {app}.
+; by PrepareToInstall, before the files below are installed.
 Source: "..\dist\windows\bin\dsh-speech-ime-install-cleanup.exe"; Flags: dontcopy noencryption
+; The same helper is also installed into {app} so the uninstall section can launch it to stop
+; only this input method’s own processes (never by image name) before unregistering the TSF DLL.
+Source: "..\dist\windows\bin\dsh-speech-ime-install-cleanup.exe"; DestDir: "{app}"; Flags: ignoreversion
 ; The TSF DLL is deliberately outside the root wildcard copy area. It is content-hashed
 ; per build and never replaces an existing file: a same-named copy is identical and may
 ; still be mapped by other running apps. onlyifdoesntexist avoids DeleteFile/access errors.
@@ -42,21 +45,30 @@ Source: "..\dist\windows\root\*"; DestDir: "{app}"; Flags: recursesubdirs ignore
 Type: files; Name: "{userstartup}\{#AppName}.lnk"
 
 [Icons]
-Name: "{group}\{#AppName}"; Filename: "{app}\dsh-speech-ime-windows.exe"
-Name: "{group}\DSH 语音输入设置"; Filename: "{app}\node.exe"; Parameters: """{app}\app\lib\ime\helper\entry.js"" settings-web"; WorkingDir: "{app}"; IconFilename: "{app}\dsh-speech-ime.ico"
+Name: "{group}\{#AppName}"; Filename: "{app}\dsh-speech-ime-windows.exe"; IconFilename: "{app}\dsh-speech-ime.ico"
+; The settings shortcut must open the tray’s --open-settings branch. Launching node.exe with
+; a console subsystem used to flash a black console window before the page appeared.
+Name: "{group}\DSH 语音输入设置"; Filename: "{app}\dsh-speech-ime-windows.exe"; Parameters: "--open-settings"; WorkingDir: "{app}"; IconFilename: "{app}\dsh-speech-ime.ico"
 
 [Run]
 ; The content-hashed TSF DLL filename means a new build never overwrites a DLL that other
 ; running apps may have loaded. Existing apps keep their old in-memory copy until restart.
 Filename: "regsvr32.exe"; Parameters: "/s ""{app}\{#TsfDllName}"""; StatusMsg: "Registering DSH voice input text service..."; Flags: runhidden waituntilterminated
-Filename: "{app}\dsh-speech-ime-windows.exe"; Description: "Start {#AppName}"; Flags: nowait postinstall skipifsilent unchecked
+; runasoriginaluser keeps the tray in the interactive user’s session with that user’s
+; integrity level: an elevated tray cannot talk to the per-user TSF mutex or the user’s
+; APPDATA settings, so the post-install launch must never inherit the installer’s token.
+Filename: "{app}\dsh-speech-ime-windows.exe"; Description: "Start {#AppName}"; Flags: nowait postinstall skipifsilent unchecked runasoriginaluser
 
 [UninstallRun]
-Filename: "{cmd}"; Parameters: "/c taskkill /IM dsh-speech-ime-windows.exe /T /F"; Flags: runhidden; RunOnceId: "StopTray"
+; Stop only processes whose executable lives under {app}. Killing by image name raced with a
+; freshly spawned helper (and killed unrelated tools that happen to share the image name).
+Filename: "{app}\dsh-speech-ime-install-cleanup.exe"; Parameters: """{app}"""; Flags: runhidden waituntilterminated; RunOnceId: "StopTray"
 Filename: "regsvr32.exe"; Parameters: "/u /s ""{app}\{#TsfDllName}"""; Flags: runhidden waituntilterminated; RunOnceId: "UnregisterTsf"
 
 [UninstallDelete]
 Type: filesandordirs; Name: "{app}\app"
+; Each build ships a new content-hashed TSF DLL, so upgrades leave old ones behind.
+Type: files; Name: "{app}\dsh-speech-ime-tsf-*.dll"
 
 [Code]
 function PrepareToInstall(var NeedsRestart: Boolean): String;

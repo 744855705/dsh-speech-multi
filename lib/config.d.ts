@@ -40,13 +40,13 @@ export interface Config {
     deviceTier: DeviceTierChoice;
     /** CPU intra-operation threads handed to every worker. */
     threads: number;
-    /** Silero speech probability threshold. */
     /** Extra hotwords appended to the built-in list. */
     hotwords: string[];
     /** Turns the hotword list off without losing it. */
     hotwordsEnabled: boolean;
     /** Families that receive the hotword list. */
     hotwordsModels: string[];
+    /** Speech probability threshold for voice-activity detection. */
     vadThreshold: number;
     /** Silence that separates two speech regions. */
     minSilenceSeconds: number;

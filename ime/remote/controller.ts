@@ -11,7 +11,7 @@ import type { Backend, Remote, AccessState } from './host/platform/backend.ts'
 import { accessFor, loadBackend } from './host/platform/index.ts'
 import { watchKeys, type KeySession } from './host/core/keys/key-session.ts'
 import { VoiceSession } from './host/core/voice-session.ts'
-import { profileForFirmware } from './host/core/voice-firmware.ts'
+import { profileForFirmware, resolveFirmwareProfile } from './host/core/voice-firmware.ts'
 import type { RoutedEvent } from './host/core/key-source.ts'
 import { KEYS, type RemoteKey } from './host/devices/g9n9n.ts'
 import { loadPlatformActions, type PlatformActions } from './actions/platform.ts'
@@ -150,14 +150,14 @@ export class RemoteController {
   }
 
   /** Read everything the settings page renders. */
-  async describe(): Promise<RemoteControllerState> {
+  async describe(options: { readonly fresh?: boolean } = {}): Promise<RemoteControllerState> {
     const backend = await this.ensureBackend().catch(() => null)
     let devices: readonly Remote[] = []
     let access: AccessState
     try {
       if (backend !== null) {
-        devices = await backend.list()
-        access = await backend.access(this.settings.address)
+        devices = await backend.list(options)
+        access = await backend.access(this.settings.address, options)
       } else {
         access = accessFor(this.platform)
       }
@@ -250,7 +250,15 @@ export class RemoteController {
       ? await backend.firmware(address).catch(() => null)
       : null
     if (this.generation !== generation || this.disposed) return
-    const profile = profileForFirmware(reportedFirmware)
+    const profileOverride = this.environment.G9N9N_VOICE_PROFILE?.trim()
+    let profile = profileForFirmware(reportedFirmware)
+    if (profileOverride !== undefined && profileOverride.length > 0) {
+      const resolved = resolveFirmwareProfile(profileOverride)
+      profile = resolved.profile
+      if (resolved.problems.length > 0) {
+        this.setStatus({ lastError: resolved.problems.join('; ') })
+      }
+    }
     const voice = new VoiceSession(
       handlers => backend.openVoice(address, handlers),
       {

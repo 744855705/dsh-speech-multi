@@ -52,7 +52,7 @@ export declare class XasrProvider implements SpeechPreparation {
     private runGpu;
     private armIdle;
     private stopCpuServer;
-    /** Settle queued work and stop the CPU server this provider owns. */
+    /** Settle queued work and stop the server this provider owns. */
     unload(): Promise<void>;
     /** Settle queued work and stop the CPU server this provider owns. */
     dispose(): Promise<void>;

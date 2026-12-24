@@ -9,11 +9,18 @@
  * drive AVAudioEngine itself, and the executable already owns the app bundle whose
  * Info.plist carries the microphone usage description.
  */
-import { spawn, type ChildProcess } from 'node:child_process'
+import { execFile, spawn, type ChildProcess } from 'node:child_process'
 import { existsSync } from 'node:fs'
 import { mkdtemp, readFile, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { basename, delimiter, dirname, join } from 'node:path'
+
+/** One selectable audio input device returned to the settings UI. */
+export interface AudioInputDevice {
+  readonly id: string
+  readonly label: string
+  readonly isDefault?: boolean | undefined
+}
 
 /** Live recording handle. */
 export interface Recording {
@@ -118,10 +125,103 @@ export function recorderArguments(kind: RecorderKind, file: string, device: stri
         file,
       ]
     case 'wasapi':
-      return ['--output', file]
+      return [
+        ...device === undefined ? [] : ['--device', device],
+        '--output', file,
+      ]
     case 'macos':
-      return ['--record', file]
+      return [
+        ...device === undefined ? [] : ['--device', device],
+        '--record', file,
+      ]
   }
+}
+
+function runCommandOutput(command: string, args: readonly string[], environment: NodeJS.ProcessEnv, timeoutMs = 3_000): Promise<string | undefined> {
+  return new Promise((resolve) => {
+    execFile(command, [...args], { env: environment, encoding: 'utf8', timeout: timeoutMs }, (error, stdout) => {
+      if (error !== null) resolve(undefined)
+      else resolve(stdout)
+    })
+  })
+}
+
+function parseDeviceJson(stdout: string | undefined): AudioInputDevice[] {
+  if (stdout === undefined) return []
+  try {
+    const parsed = JSON.parse(stdout) as unknown
+    if (!Array.isArray(parsed)) return []
+    const devices: AudioInputDevice[] = []
+    for (const item of parsed) {
+      if (typeof item !== 'object' || item === null) continue
+      const record = item as Record<string, unknown>
+      const id = typeof record.id === 'string' ? record.id.trim() : ''
+      if (id.length === 0) continue
+      const label = typeof record.label === 'string' && record.label.trim().length > 0 ? record.label.trim() : id
+      devices.push({ id, label, ...(record.isDefault === true ? { isDefault: true } : {}) })
+    }
+    return devices
+  } catch {
+    return []
+  }
+}
+
+/**
+ * Enumerate available microphone input devices on the current host.
+ * Fails softly to an empty list when the host recorder does not support enumeration yet.
+ */
+export async function listAudioInputDevices(
+  environment: NodeJS.ProcessEnv = process.env,
+  platform: NodeJS.Platform = process.platform,
+): Promise<AudioInputDevice[]> {
+  if (platform === 'win32') {
+    const explicit = environment.DSH_SPEECH_IME_RECORDER?.trim()
+    const bundled = join(dirname(process.execPath), 'wasapi-recorder.exe')
+    const tool = explicit !== undefined && explicit.length > 0
+      ? (explicit.includes('/') || explicit.includes('\\') ? explicit : findOnPath(explicit, environment) ?? explicit)
+      : (executableExists(bundled) ? bundled : findOnPath('wasapi-recorder.exe', environment))
+    if (tool === undefined || !executableExists(tool)) return []
+    return parseDeviceJson(await runCommandOutput(tool, ['--list-devices'], environment))
+  }
+  if (platform === 'darwin') {
+    const tool = environment.DSH_SPEECH_IME_RECORDER?.trim() || environment.DSH_SPEECH_IME_MACOS_HELPER?.trim()
+    if (tool === undefined || tool.length === 0 || !executableExists(tool)) return []
+    return parseDeviceJson(await runCommandOutput(tool, ['--list-devices'], environment))
+  }
+  const pactl = findOnPath('pactl', environment)
+  if (pactl !== undefined) {
+    const [sourcesOut, defaultOut] = await Promise.all([
+      runCommandOutput(pactl, ['list', 'short', 'sources'], environment),
+      runCommandOutput(pactl, ['get-default-source'], environment),
+    ])
+    const defaultId = defaultOut?.trim()
+    if (sourcesOut !== undefined) {
+      const devices: AudioInputDevice[] = []
+      for (const line of sourcesOut.split('\n')) {
+        const columns = line.trim().split('\t')
+        const id = columns[1]?.trim()
+        if (id === undefined || id.length === 0 || id.endsWith('.monitor')) continue
+        devices.push({ id, label: id, ...(id === defaultId ? { isDefault: true } : {}) })
+      }
+      if (devices.length > 0) return devices
+    }
+  }
+  const arecord = findOnPath('arecord', environment)
+  if (arecord !== undefined) {
+    const out = await runCommandOutput(arecord, ['-l'], environment)
+    if (out !== undefined) {
+      const devices: AudioInputDevice[] = []
+      const pattern = /^card\s+(\d+):\s*[^[]*\[([^\]]+)\],\s*device\s+(\d+):\s*[^[]*\[([^\]]+)\]/u
+      for (const line of out.split('\n')) {
+        const match = pattern.exec(line.trim())
+        if (match === null) continue
+        const id = `plughw:${match[1]},${match[3]}`
+        devices.push({ id, label: `${match[2]} — ${match[4]} (${id})` })
+      }
+      return devices
+    }
+  }
+  return []
 }
 
 function sleep(ms: number): Promise<void> {
@@ -163,7 +263,7 @@ export async function startRecording(options: RecorderOptions = {}): Promise<Rec
   const platform = process.platform
   const bundledWindowsRecorder = join(dirname(process.execPath), 'wasapi-recorder.exe')
   const tool = explicit !== undefined && explicit.length > 0
-    ? (explicit.includes('/') ? explicit : findOnPath(explicit, environment) ?? explicit)
+    ? (explicit.includes('/') || explicit.includes('\\') ? explicit : findOnPath(explicit, environment) ?? explicit)
     : platform === 'win32'
       ? (executableExists(bundledWindowsRecorder) ? bundledWindowsRecorder : findOnPath('wasapi-recorder.exe', environment))
       : findOnPath('pw-record', environment) ?? findOnPath('parecord', environment) ?? findOnPath('arecord', environment)
@@ -179,7 +279,7 @@ export async function startRecording(options: RecorderOptions = {}): Promise<Rec
   const file = join(directory, 'recording.wav')
   const argv = recorderArguments(kind, file, options.device)
   const interactive = kind === 'wasapi' || kind === 'macos'
-  const child = spawn(tool, argv, { stdio: [interactive ? 'pipe' : 'ignore', 'ignore', 'pipe'], windowsHide: true })
+  const child = spawn(tool, argv, { env: environment, stdio: [interactive ? 'pipe' : 'ignore', 'ignore', 'pipe'], windowsHide: true })
   let stderr = ''
   child.stderr?.on('data', (chunk: Buffer) => {
     stderr = `${stderr}${chunk.toString('utf8')}`.slice(-4_000)

@@ -69,6 +69,7 @@ export class EngineSpeechProvider implements SpeechPreparation {
   private readonly listeners = new Set<() => void>()
   private state: SpeechPreparationState
   private availabilityError: string | undefined
+  private recheckHandler: (() => Promise<void>) | undefined
   private live = false
   private disposed = false
   private lastLivePhase: string | undefined
@@ -147,6 +148,11 @@ export class EngineSpeechProvider implements SpeechPreparation {
     this.publish()
   }
 
+  /** Register a callback invoked to re-check GPU VRAM availability before failing. */
+  setRecheckHandler(handler: (() => Promise<void>) | undefined): void {
+    this.recheckHandler = handler
+  }
+
   private publish(): void {
     for (const listener of this.listeners) listener()
   }
@@ -154,6 +160,11 @@ export class EngineSpeechProvider implements SpeechPreparation {
   prepare(options: SpeechPreparationOptions = {}): void {
     if (options.downloadSource !== undefined) throw new Error('speech-multi download source is unavailable')
     if (this.availabilityError !== undefined) {
+      if (this.recheckHandler !== undefined) {
+        void this.recheckHandler().then(() => {
+          if (!this.disposed && this.availabilityError === undefined) this.prepare(options)
+        }).catch(() => undefined)
+      }
       this.publish()
       return
     }
@@ -191,6 +202,7 @@ export class EngineSpeechProvider implements SpeechPreparation {
   }
 
   async transcribe(input: SpeechInput, signal: AbortSignal): Promise<Transcript> {
+    if (this.availabilityError !== undefined) await this.recheckHandler?.()
     if (this.availabilityError !== undefined) throw new Error(this.availabilityError)
     const hotwords = hotwordsFor(this.descriptor, this.config)
     const result = await this.client.transcribe({
@@ -208,6 +220,11 @@ export class EngineSpeechProvider implements SpeechPreparation {
   /** Ask the already-running backend to unload its model; never starts one. */
   async unloadExisting(): Promise<void> {
     await this.client.unloadExisting().catch(() => false)
+  }
+
+  /** Drop the active socket without disposing the adapter so idle backends can exit. */
+  disconnect(): void {
+    this.client.disconnect()
   }
 
   /** Disconnect from the backend without stopping it. */

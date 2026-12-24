@@ -1,5 +1,17 @@
 #include "resource.h"
 
+/* Windows resource ids for the embedded application manifest. The RC compiler owns its own
+ * preprocessor, so define the two constants locally instead of relying on winuser.h being
+ * included through some header order. */
+#ifndef CREATEPROCESS_MANIFEST_RESOURCE_ID
+#define CREATEPROCESS_MANIFEST_RESOURCE_ID 1
+#endif
+#ifndef RT_MANIFEST
+#define RT_MANIFEST 24
+#endif
+
+CREATEPROCESS_MANIFEST_RESOURCE_ID RT_MANIFEST "app.manifest"
+
 IDI_APP_ICON ICON "resources/dsh-speech-ime.ico"
 
 IDI_APP_ICON_RECORDING ICON "resources/dsh-speech-ime-recording.ico"

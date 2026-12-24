@@ -16,24 +16,62 @@ import { EngineClient } from '../../src/engine/client.ts'
 import { inspectProviderLocal } from '../../src/engine/local-inspect.ts'
 import { readSharedConfig, sharedToConfig } from '../../src/engine/shared-config.ts'
 import { releaseClientSelection, switchSelection } from '../../src/engine/selection.ts'
+import { withSuppliedRuntime } from '../../src/gpu/host.ts'
 import { mergeHotwords } from '../../src/hotwords.ts'
 import { startRecording, type Recording } from './recorder.ts'
 import { SilenceAutoStop } from './auto-stop.ts'
-import type { ImeSettings } from './settings.ts'
-import { readImeSettings } from './settings.ts'
-import { writeImeSettings } from './settings.ts'
+import type { FloatingMicPosition, ImeSettings } from './settings.ts'
+import { readImeSettings, writeImeSettings } from './settings.ts'
 import type { TriggerEvent, TriggerHub } from './triggers.ts'
-import type { DarwinHotkeySpec, WindowsHotkeySpec } from './hotkey-spec.ts'
+import type { DarwinHotkeySpec, LinuxHotkeySpec, WindowsHotkeySpec } from './hotkey-spec.ts'
+
+/** How the current recording was initiated so HUDs and notifications show accurate stop hints. */
+export type TriggerSourceKind = 'hold-key' | 'toggle-key' | 'floating-mic' | 'remote'
+
+/** Detailed provider status returned to the unified settings center. */
+export interface ImeProviderStatus {
+  readonly id: string
+  readonly name: string
+  readonly device: 'cpu' | 'gpu'
+  readonly runtime: string
+  readonly expectedMemoryBytes: number
+  readonly requiredBytes?: number | undefined
+  readonly recommendedDiskBytes?: number | undefined
+  readonly preparation: unknown
+}
 
 /** Events the session sends to its UI (addon or CLI). */
 export type ImeSessionEvent =
-  | { readonly type: 'state'; readonly state: 'idle' | 'recording' | 'transcribing' | 'preview' | 'loading' | 'preparing'; readonly message?: string }
+  | {
+    readonly type: 'state'
+    readonly state: 'idle' | 'recording' | 'transcribing' | 'preview' | 'loading' | 'preparing'
+    readonly message?: string
+    readonly triggerSource?: TriggerSourceKind
+    readonly previewText?: string
+    readonly preserveError?: boolean
+    readonly providerName?: string
+    readonly preparationPhase?: string
+  }
   | { readonly type: 'commit'; readonly text: string }
   | { readonly type: 'preview'; readonly text: string }
-  | { readonly type: 'error'; readonly message: string; readonly code?: string }
+  | { readonly type: 'error'; readonly message: string; readonly code?: string; readonly expiresMs?: number }
   | { readonly type: 'providers'; readonly selected: string; readonly providers: readonly { readonly id: string; readonly name: string; readonly device: string }[] }
   | { readonly type: 'prepare'; readonly providerId: string; readonly preparation: unknown }
-  | { readonly type: 'settings'; readonly settings: { readonly hotkey: string; readonly triggerMode: 'hold' | 'toggle'; readonly autoCommit: boolean; readonly language: string; readonly floatingMicSize: number; readonly hotkeySpec?: WindowsHotkeySpec | null; readonly darwinHotkeySpec?: DarwinHotkeySpec | null } }
+  | {
+    readonly type: 'settings'
+    readonly settings: {
+      readonly hotkey: string
+      readonly triggerMode: 'hold' | 'toggle'
+      readonly autoCommit: boolean
+      readonly language: string
+      readonly floatingMicSize: number
+      readonly hudEnabled?: boolean
+      readonly floatingMicPosition?: FloatingMicPosition | null
+      readonly hotkeySpec?: WindowsHotkeySpec | null
+      readonly darwinHotkeySpec?: DarwinHotkeySpec | null
+      readonly linuxHotkeySpec?: LinuxHotkeySpec | null
+    }
+  }
 
 /** Options for creating a session. */
 export interface ImeSessionOptions {
@@ -70,6 +108,7 @@ export class ImeSession {
   private availabilityError: string | undefined
   private startingUtterance = false
   private pendingRelease = false
+  private readonly livePreparations = new Map<string, unknown>()
 
   constructor(options: ImeSessionOptions) {
     this.environment = options.environment ?? process.env
@@ -123,7 +162,7 @@ export class ImeSession {
     const override = this.environment.DSH_SPEECH_IME_DATA_ROOT?.trim()
     this.dataRoot = this.optionsDataRoot ?? (override === undefined || override.length === 0 ? defaultDataRoot(this.environment) : override)
     const shared = await readSharedConfig(this.dataRoot)
-    const config: Config = sharedToConfig(shared)
+    const config: Config = withSuppliedRuntime(sharedToConfig(shared), this.environment)
     this.visible = resolveVisibleProviders(config, { platform: process.platform, logger: { info: () => {}, warn: () => {} } })
     const defaultId = this.visible.defaultImeProviderId
     const wanted = this.settings.providerId !== null && this.visible.byId.has(this.settings.providerId)
@@ -157,13 +196,33 @@ export class ImeSession {
         clientId: `${this.clientId}:${providerId}`,
       })
       client.onEvent((event) => {
-        if (event.event !== 'state' || providerId !== this.descriptor.id) return
+        if (event.event !== 'state') return
+        this.livePreparations.set(providerId, event.data)
+        if (providerId !== this.descriptor.id) return
         this.emit({ type: 'prepare', providerId, preparation: event.data })
         const state = event.data
         if (typeof state === 'object' && state !== null) {
           const phase = (state as { phase?: unknown }).phase
-          if (this.state === 'idle' && (phase === 'loading' || phase === 'downloading' || phase === 'checking')) {
-            this.emit({ type: 'state', state: 'preparing' })
+          if (this.state === 'idle' && (phase === 'loading' || phase === 'downloading' || phase === 'checking' || phase === 'waking')) {
+            this.emit({
+              type: 'state',
+              state: 'preparing',
+              providerName: this.descriptor.displayName,
+              preparationPhase: String(phase),
+            })
+          } else if (this.state === 'idle' && (phase === 'ready' || phase === 'standby' || phase === 'unprepared')) {
+            this.emit({
+              type: 'state',
+              state: 'idle',
+              providerName: this.descriptor.displayName,
+              preparationPhase: String(phase),
+            })
+          } else if (this.state === 'idle' && phase === 'failed') {
+            const msg = typeof (state as { message?: unknown }).message === 'string'
+              ? (state as { message: string }).message
+              : '模型准备失败'
+            this.emit({ type: 'error', code: 'prepare-failed', message: msg, expiresMs: 5_000 })
+            this.emit({ type: 'state', state: 'idle', preserveError: true })
           }
         }
       })
@@ -189,6 +248,7 @@ export class ImeSession {
   async select(providerId: string, persist = true): Promise<void> {
     const target = this.visible.byId.get(providerId)
     if (target === undefined) throw new Error(`speech-multi IME provider is not visible on this host: ${providerId}`)
+    const previousId = this.descriptor?.id
     const gpu = target.descriptor.device === 'gpu' && target.descriptor.requiredBytes !== undefined
       && target.device?.vramBytes !== undefined && target.device.vramBytes > 0
       ? { requiredBytes: target.descriptor.requiredBytes, capacityBytes: target.device.vramBytes }
@@ -203,6 +263,14 @@ export class ImeSession {
         await this.unloadProvider(id)
       },
     })
+    if (previousId !== undefined && previousId !== providerId) {
+      const oldClient = this.clients.get(previousId)
+      if (oldClient !== undefined) {
+        oldClient.close()
+        this.clients.delete(previousId)
+      }
+      this.livePreparations.delete(previousId)
+    }
     this.descriptor = target.descriptor
     this.resolved = target
     this.available = result.ok
@@ -221,7 +289,29 @@ export class ImeSession {
         device: provider.descriptor.device,
       })),
     })
-    if (!result.ok) this.emit({ type: 'error', code: 'insufficient-vram', message: result.error })
+    if (!result.ok) this.emit({ type: 'error', code: 'insufficient-vram', message: result.error, expiresMs: 5_000 })
+  }
+
+  /** Re-check GPU VRAM availability for the currently selected provider (e.g. after another client frees VRAM). */
+  async recheckAvailability(): Promise<boolean> {
+    const target = this.resolved
+    const gpu = target.descriptor.device === 'gpu' && target.descriptor.requiredBytes !== undefined
+      && target.device?.vramBytes !== undefined && target.device.vramBytes > 0
+      ? { requiredBytes: target.descriptor.requiredBytes, capacityBytes: target.device.vramBytes }
+      : undefined
+    const result = await switchSelection({
+      dataRoot: this.dataRoot,
+      clientId: this.clientId,
+      role: 'ime',
+      providerId: target.descriptor.id,
+      ...gpu === undefined ? {} : { gpu },
+      unload: async (id) => {
+        await this.unloadProvider(id)
+      },
+    })
+    this.available = result.ok
+    this.availabilityError = result.ok ? undefined : result.error
+    return this.available
   }
 
   /** Write current settings to the IME-owned file. */
@@ -257,8 +347,13 @@ export class ImeSession {
           if (this.startingUtterance) return
           this.startingUtterance = true
           this.pendingRelease = false
+          const source: TriggerSourceKind = event.source === 'floating-mic'
+            ? 'floating-mic'
+            : this.settings.triggerMode === 'hold'
+              ? 'hold-key'
+              : 'toggle-key'
           try {
-            await this.startUtterance()
+            await this.startUtterance(source)
           } finally {
             this.startingUtterance = false
             const finish = this.pendingRelease
@@ -302,7 +397,7 @@ export class ImeSession {
     if (this.state !== 'idle') return false
     this.remoteEpisodeId = id
     this.state = 'recording'
-    this.emit({ type: 'state', state: 'recording' })
+    this.emit({ type: 'state', state: 'recording', triggerSource: 'remote' })
     return true
   }
 
@@ -339,10 +434,20 @@ export class ImeSession {
     }
   }
 
-  /** Toggle the local, system-microphone dictation path (used by a remote function key). */
-  async toggleLocalDictation(): Promise<void> {
-    if (this.state === 'idle') await this.startUtterance()
-    else if (this.state === 'recording' && this.recording !== undefined) await this.finishUtterance()
+  /** Toggle the local, system-microphone dictation path (used by floating mic or remote function key). */
+  async toggleLocalDictation(source: TriggerSourceKind = 'floating-mic'): Promise<void> {
+    if (this.stopped) return
+    if (this.state === 'idle') {
+      if (this.startingUtterance) return
+      this.startingUtterance = true
+      try {
+        await this.startUtterance(source)
+      } finally {
+        this.startingUtterance = false
+      }
+    } else if (this.state === 'recording' && this.recording !== undefined) {
+      await this.finishUtterance()
+    }
   }
 
   /** Cancel the current local or remote utterance. */
@@ -357,19 +462,27 @@ export class ImeSession {
 
   /** Surface a remote-action failure through the same channel as dictation errors. */
   reportError(message: string, code?: string): void {
-    this.emit({ type: 'error', message, ...(code === undefined ? {} : { code }) })
+    this.emit({ type: 'error', message, expiresMs: 5_000, ...(code === undefined ? {} : { code }) })
   }
 
-  private async startUtterance(): Promise<void> {
+  private async startUtterance(triggerSource: TriggerSourceKind = 'hold-key'): Promise<void> {
     if (!this.available) {
-      this.emit({ type: 'error', code: 'insufficient-vram', message: this.availabilityError ?? 'speech-multi selected provider is unavailable' })
+      await this.recheckAvailability().catch(() => false)
+    }
+    if (!this.available) {
+      this.emit({
+        type: 'error',
+        code: 'insufficient-vram',
+        message: this.availabilityError ?? 'speech-multi selected provider is unavailable',
+        expiresMs: 5_000,
+      })
       return
     }
     let status: Awaited<ReturnType<EngineClient['status']>>
     try {
       status = await this.client.status()
     } catch (error) {
-      this.emit({ type: 'error', message: error instanceof Error ? error.message : String(error) })
+      this.emit({ type: 'error', message: error instanceof Error ? error.message : String(error), expiresMs: 5_000 })
       return
     }
     const phase = typeof status.preparation === 'object' && status.preparation !== null
@@ -380,6 +493,7 @@ export class ImeSession {
         type: 'error',
         code: 'not-prepared',
         message: `speech-multi provider ${this.descriptor.id} is not prepared (${String(phase ?? 'unknown')}); prepare it first`,
+        expiresMs: 5_000,
       })
       return
     }
@@ -390,11 +504,11 @@ export class ImeSession {
         environment: this.environment,
       })
     } catch (error) {
-      this.emit({ type: 'error', message: error instanceof Error ? error.message : String(error) })
+      this.emit({ type: 'error', message: error instanceof Error ? error.message : String(error), expiresMs: 5_000 })
       return
     }
     this.state = 'recording'
-    this.emit({ type: 'state', state: 'recording' })
+    this.emit({ type: 'state', state: 'recording', triggerSource })
     if (this.settings.vadAutoStop) this.startSilenceWatcher(this.recording.path)
     const limit = this.settings.maxRecordingSeconds ?? this.visible.maxRecordingSeconds
     if (limit > 0) {
@@ -425,8 +539,8 @@ export class ImeSession {
       audio = await recording.stop()
     } catch (error) {
       this.state = 'idle'
-      this.emit({ type: 'error', message: error instanceof Error ? error.message : String(error) })
-      this.emit({ type: 'state', state: 'idle' })
+      this.emit({ type: 'error', message: error instanceof Error ? error.message : String(error), expiresMs: 5_000 })
+      this.emit({ type: 'state', state: 'idle', preserveError: true })
       return
     }
     if (this.stopped) return
@@ -444,6 +558,12 @@ export class ImeSession {
       }, this.transcribeAbort.signal)
       this.transcribeAbort = undefined
       if (this.stopped) return
+      if (result.text.trim().length === 0) {
+        this.state = 'idle'
+        this.emit({ type: 'error', code: 'empty-transcript', message: '未识别到有效语音', expiresMs: 5_000 })
+        this.emit({ type: 'state', state: 'idle', preserveError: true })
+        return
+      }
       if (this.settings.autoCommit) {
         this.state = 'idle'
         this.emit({ type: 'commit', text: result.text })
@@ -451,15 +571,15 @@ export class ImeSession {
       } else {
         this.pendingText = result.text
         this.state = 'preview'
+        this.emit({ type: 'state', state: 'preview', previewText: result.text })
         this.emit({ type: 'preview', text: result.text })
-        this.emit({ type: 'state', state: 'preview' })
       }
     } catch (error) {
       this.transcribeAbort = undefined
       if (this.stopped) return
       this.state = 'idle'
-      this.emit({ type: 'error', message: error instanceof Error ? error.message : String(error) })
-      this.emit({ type: 'state', state: 'idle' })
+      this.emit({ type: 'error', message: error instanceof Error ? error.message : String(error), expiresMs: 5_000 })
+      this.emit({ type: 'state', state: 'idle', preserveError: true })
     }
   }
 
@@ -524,12 +644,65 @@ export class ImeSession {
    */
   async prepare(providerId?: string): Promise<void> {
     if (providerId !== undefined && providerId !== this.descriptor.id) await this.select(providerId)
-    this.emit({ type: 'state', state: 'preparing' })
+    if (!this.available) {
+      await this.recheckAvailability().catch(() => false)
+    }
+    this.emit({ type: 'state', state: 'preparing', providerName: this.descriptor.displayName })
     try {
       await this.client.prepare()
     } catch (error) {
-      this.emit({ type: 'error', message: error instanceof Error ? error.message : String(error) })
+      this.emit({ type: 'error', message: error instanceof Error ? error.message : String(error), expiresMs: 5_000 })
+      this.emit({ type: 'state', state: 'idle', preserveError: true })
     }
+  }
+
+  /** Cancel an active model preparation on the selected provider backend. */
+  async cancelPrepare(): Promise<void> {
+    try {
+      await this.client.cancel()
+    } catch (error) {
+      this.emit({ type: 'error', message: error instanceof Error ? error.message : String(error), expiresMs: 5_000 })
+      return
+    }
+    if (this.state === 'idle') this.emit({ type: 'state', state: 'idle' })
+  }
+
+  /** Persist a new floating microphone position (or null to restore the default bottom-right anchor). */
+  async setFloatingMicPosition(position: FloatingMicPosition | null): Promise<void> {
+    this.settings = { ...this.settings, floatingMicPosition: position }
+    await this.writeSettings()
+    this.emit({
+      type: 'settings',
+      settings: {
+        hotkey: this.settings.hotkey,
+        triggerMode: this.settings.triggerMode,
+        autoCommit: this.settings.autoCommit,
+        language: this.settings.language,
+        floatingMicSize: this.settings.floatingMicSize,
+        hudEnabled: this.settings.hudEnabled,
+        floatingMicPosition: this.settings.floatingMicPosition,
+      },
+    })
+  }
+
+  /** Inspect preparation status across all visible providers for the unified settings page. */
+  async providerStatuses(): Promise<readonly ImeProviderStatus[]> {
+    const shared = await readSharedConfig(this.dataRoot)
+    const config = withSuppliedRuntime(sharedToConfig(shared), this.environment)
+    return await Promise.all(this.visible.all.map(async (resolved): Promise<ImeProviderStatus> => {
+      const live = this.livePreparations.get(resolved.descriptor.id)
+      const preparation = live ?? await inspectProviderLocal(resolved.descriptor, config, resolved)
+      return {
+        id: resolved.descriptor.id,
+        name: resolved.descriptor.displayName,
+        device: resolved.descriptor.device,
+        runtime: resolved.descriptor.runtime,
+        expectedMemoryBytes: resolved.descriptor.expectedMemoryBytes,
+        requiredBytes: resolved.descriptor.requiredBytes,
+        recommendedDiskBytes: resolved.descriptor.recommendedDiskBytes,
+        preparation,
+      }
+    }))
   }
 
   /**
@@ -543,12 +716,12 @@ export class ImeSession {
       ? incoming.providerId
       : this.visible.defaultImeProviderId
     if (wanted === undefined) {
-      this.emit({ type: 'error', message: 'speech-multi IME found no visible CPU provider to select' })
+      this.emit({ type: 'error', message: 'speech-multi IME found no visible CPU provider to select', expiresMs: 5_000 })
     } else if (wanted !== this.descriptor.id) {
       try {
         await this.select(wanted, false)
       } catch (error) {
-        this.emit({ type: 'error', message: error instanceof Error ? error.message : String(error) })
+        this.emit({ type: 'error', message: error instanceof Error ? error.message : String(error), expiresMs: 5_000 })
       }
     }
     this.emit({
@@ -559,6 +732,8 @@ export class ImeSession {
         autoCommit: incoming.autoCommit,
         language: incoming.language,
         floatingMicSize: incoming.floatingMicSize,
+        hudEnabled: incoming.hudEnabled,
+        floatingMicPosition: incoming.floatingMicPosition,
       },
     })
   }

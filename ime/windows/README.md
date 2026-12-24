@@ -8,7 +8,7 @@ shared Node IME helper over the named pipe `\\.\pipe\dsh-speech-ime-control`:
    unified status/preview HUD for every input-method mode. It reads the parsed `hotkeySpec` from the
    helper's `hello` / `settings` events, so a configured hotkey takes effect without a
    restart. One instance per session; its microphone icon comes from `app.rc`, and its
-   **设置...** menu opens the shared Web settings page in the browser.
+   **打开设置…** menu opens the unified local Web settings center in the browser.
    Single-instance is enforced by the Windows named mutex `Local\DshSpeechImeTray`. The tray
    monitors its own helper process handle and restarts it with 2/4/8/15 s backoff when it
    exits or fails to start, so one failed launch cannot permanently disable the floating
@@ -25,8 +25,10 @@ shared Node IME helper over the named pipe `\\.\pipe\dsh-speech-ime-control`:
    `\.pipedsh-speech-ime-control` is the single-instance mechanism (the OS rejects a
    second listener and releases the pipe on process exit or reboot). Any legacy
    `%TEMP%\dsh-speech-ime-control.lock` is ignored and left untouched.
-3. `wasapi-recorder.exe` records the default capture endpoint to 16 kHz mono PCM16 WAV.
-   The Node helper starts it and stops it by writing `stop` on stdin so the WAV is
+3. `wasapi-recorder.exe` records a capture endpoint to 16 kHz mono PCM16 WAV. `--list-devices`
+   prints the enumerated capture endpoints as JSON for the settings center's microphone picker,
+   and `--device <id>` records that endpoint instead of the default. The Node helper starts it,
+   flushes the file as audio arrives, and stops it by writing `stop` on stdin so the WAV is
    finalized before exit.
 4. `app/native/g9n9n-helper.exe` is the Windows remote backend, ported from
    `dsh-g9n9n-remote` commit `dbae54a` (0.3.0-rc.4.0.1): WinRT BLE GATT ATVV voice,
@@ -34,19 +36,25 @@ shared Node IME helper over the named pipe `\\.\pipe\dsh-speech-ime-control`:
    selected remote's voice connection; other batches via its own HID node), per-device
    address attribution, and an IME-only `inject <vk>...` mode for shortcut/media actions.
    It lives under `app/native/` in the packaged payload.
-5. The tray menu’s **设置...** starts `node.exe app/lib/ime/helper/entry.js settings-web`
-   with `CREATE_NO_WINDOW`; the helper reuses its local Web settings server and opens the
-   browser, so there is no PowerShell dialog or console flash. The same page is behind the
-   Start Menu shortcut **DSH 语音输入设置** the installer adds. The page edits the IME
-   settings and the optional G9N9N remote; saving applies to a live helper immediately.
-   The page has one footer **保存设置** button that saves both the remote settings and the
-   basic voice-input settings. Validation and partial-save errors appear in the footer;
-   a section that failed to save stays dirty for retry without discarding a successful section.
-   `settings.ps1` remains a legacy manual fallback only (UTF-8 with BOM); the tray no longer
-   calls it.
+5. The tray menu’s **打开设置…** starts `node.exe app/lib/ime/helper/entry.js settings-web`
+   with `CREATE_NO_WINDOW`; the tray’s `--open-settings` branch does the same without a console
+   flash, and the installer points the Start Menu shortcut **DSH 语音输入设置** at
+   `dsh-speech-ime-windows.exe --open-settings`, so it launches neither a PowerShell dialog nor a
+   second tray instance. The helper reuses its local Web settings server and opens the browser.
+   This is the unified settings center shared with Linux and macOS: model preparation and
+   preparation-lock management, the microphone picker, hotkey recording, HUD/floating-microphone
+   appearance, position reset, a standalone permission/diagnostics card and the optional G9N9N
+   remote. Saving applies to a live helper immediately; one footer **保存设置** button saves both
+   the remote and the voice-input settings, and validation/partial-save errors keep the failed
+   section dirty for retry without discarding a successful one.
 6. `ime/windows/resources/dsh-speech-ime.ico` is the microphone icon (multiple sizes). It is
    embedded in the tray exe through `app.rc`, passed as the TSF language-profile icon
    (installed as `dsh-speech-ime.ico`), and used by the installer and Start Menu shortcuts.
+   The `.ico` files are the only build source: `rc.exe`, Inno Setup and the TSF profile icon
+   all reject PNG. Every frame inside them is already a full PNG stream, so each state icon
+   also ships a `.png` copy carrying its 256px frame byte-for-byte, purely so tools that
+   cannot read `.ico` still get the artwork. `node ime/windows/resources/sync-icon-pngs.mjs`
+   regenerates those copies (`--check` reports drift); never hand-edit them.
 7. `ime/build-windows-package.mjs` (run on Windows after `pnpm install`) runs
    `pnpm build:ime`, CMake (MSVC x64: tray, TSF DLL, WASAPI recorder, remote helper,
    installer-only process cleanup helper), stages the TSF DLL in `bin/` under a
@@ -67,8 +75,10 @@ hotwords/VAD and the selection hold. No engine or model logic is Windows-specifi
   becomes `tsfOwner` and receives text-bearing events directly with `tsfOwner:true`; the
   tray receives the same events with `owner:"tsf"` and does not SendInput them. If that
   connection closes, or the service reports focus false, events are plain broadcasts again.
- - In every input-method mode the topmost click-through no-activate HUD shows the same
-   `● 录音中…` (with the trigger-mode ending hint and Esc), `… 识别中` or `… 准备中`, plus
+ - In every input-method mode the topmost click-through no-activate HUD paints the same
+   semi-transparent dark card with GDI+ (`#1C1C20` at 92%, 10 px rounded corners, a 1 px white
+   14% border) and shows the same `● 录音中…` (with the trigger-mode ending hint and Esc),
+   `… 识别中` or `… 准备中`, plus
   `输入到：<foreground window title>` so the insertion target is visible. It anchors to the
   foreground caret through the classic Win32 caret (`GetGUIThreadInfo`), and for Chromium/
   Electron-style windows without a Win32 caret through UI Automation's focused TextPattern
@@ -109,8 +119,12 @@ hotwords/VAD and the selection hold. No engine or model logic is Windows-specifi
 ## Floating microphone button
 
 The tray helper also owns a small topmost no-activate microphone button (30 px logical by
-default at 96 DPI, scaled with the system DPI; no taskbar entry). It is shown by default at
-the lower-right of the work area and can be dragged. The size is configurable from the Web
+default at 96 DPI, scaled with the system DPI; no taskbar entry). It is a GDI+ vector rounded
+square (corner radius 28% of the side, white microphone glyph, white circular state badge)
+painted into a 32-bit premultiplied ARGB layered window and presented with
+`UpdateLayeredWindow`; the executable declares Per-Monitor DPI v2 awareness in `app.manifest`
+and scales its geometry on `WM_DPICHANGED`, so the button stays crisp on mixed-DPI desktops.
+It is shown by default at the lower-right of the work area and can be dragged. The size is configurable from the Web
 settings page's **语音输入设置** card as **悬浮球大小（Windows / Linux）** (slider 20–64 px, default 30):
 the value is stored as `floatingMicSize` in the IME's own `config.json`, published in the
 `hello`/`settings` events, and applied live by the tray (center-anchored, rounded region
@@ -119,7 +133,7 @@ rebuilt, current icon repainted). Left click sends
 and transcribes. This uses `ImeSession.toggleLocalDictation()` and is independent of the
 hotkey’s hold/toggle setting. While a preview is pending, left click confirms it. Right click
 opens a popup menu with state-sensitive items at the top (取消录音 while recording; 确认上屏 /
-取消预览 while previewing), followed by 设置..., 隐藏/显示麦克风悬浮窗, 打开配置目录 and 退出. The
+取消预览 while previewing), followed by 打开设置…, 隐藏/显示麦克风悬浮窗, 打开配置目录 and 退出. The
 menu does not call `SetForegroundWindow` for the floating button, so it never takes focus and the
 previously focused app (and the TSF owner decision) stays intact. Click commands are queued to
 a dedicated writer thread and a separate write-only helper connection: the tray never performs
@@ -127,10 +141,12 @@ synchronous `WriteFile` on the handle that its reader thread has blocked in `Rea
 serializes non-overlapped named-pipe I/O per handle, which previously froze the tray on click).
 The writer connection is marked `{"type":"writer"}` so the helper does not broadcast events to it.
 
-State is shown by the button icon: blue microphone = idle, red with a stop badge = recording,
-grey = preparing/transcribing, green with a check = preview. The tray menu has a
-**显示/隐藏麦克风悬浮窗** item (the visibility resets to shown on the next tray start). The icon
-variants live in `ime/windows/resources/` and are embedded through `app.rc`.
+State is shown by the six-state palette and badge from `ime/shared/ui-spec.json`: `#1F6FEB` =
+idle, `#CF222E` with a stop badge = recording, `#6E7781` with an ellipsis = preparing/transcribing,
+`#1A7F37` with a check = preview, `#D97706` with `!` = the 5 s error state, and `#57606A` with a
+slash = helper disconnected. The tray menu has a **显示/隐藏麦克风悬浮窗** item (the visibility
+resets to shown on the next tray start). The tray icon variants live in `ime/windows/resources/`
+and are embedded through `app.rc`.
 
 ## Startup and lifecycle
 

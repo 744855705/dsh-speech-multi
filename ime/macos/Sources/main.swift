@@ -17,8 +17,27 @@ final class DSHApplicationDelegate: NSObject, NSApplicationDelegate {
 
 let arguments = CommandLine.arguments
 
+/// Value of `--flag <value>` regardless of where the flag appears, so both
+/// `--device <uid> --record <wav>` and `--record <wav> --device <uid>` work.
+func argumentValue(after flag: String) -> String? {
+    guard let index = arguments.firstIndex(of: flag), index + 1 < arguments.count else {
+        return nil
+    }
+    let value = arguments[index + 1]
+    guard !value.hasPrefix("--") else { return nil }
+    return value
+}
+
+if arguments.contains("--list-devices") {
+    exit(DSHRecorder.listDevices())
+}
 if let index = arguments.firstIndex(of: "--record"), index + 1 < arguments.count {
-    exit(DSHRecorder.run(outputPath: arguments[index + 1]))
+    let outputPath = arguments[index + 1]
+    guard !outputPath.hasPrefix("--") else {
+        writeStandardError("--record requires an output path")
+        exit(1)
+    }
+    exit(DSHRecorder.run(outputPath: outputPath, deviceUID: argumentValue(after: "--device")))
 }
 if let index = arguments.firstIndex(of: "--inject-key"), index + 2 < arguments.count {
     guard let keyCode = UInt16(arguments[index + 1]), let flags = UInt64(arguments[index + 2]) else {
@@ -32,7 +51,8 @@ if let index = arguments.firstIndex(of: "--inject-media"), index + 1 < arguments
 }
 if let index = arguments.firstIndex(of: "--inject-text"), index + 1 < arguments.count {
     let text = arguments[index + 1]
-    if DSHInjector.injectText(text) {
+    // The CLI exits right after this call, so it must not enqueue the injection.
+    if DSHInjector.injectTextSynchronously(text) {
         print("{\"done\":true}")
         exit(0)
     }

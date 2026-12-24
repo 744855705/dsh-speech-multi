@@ -13,7 +13,7 @@ import { decodeMessages, encodeMessage } from '../../src/engine/protocol.ts'
 import { listPrepareLocks } from '../../src/engine/prepare-lock.ts'
 import type { ImeSession, ImeSessionEvent } from './session.ts'
 import type { TriggerAction } from './triggers.ts'
-import { darwinHotkeySpec, windowsHotkeySpec } from './hotkey-spec.ts'
+import { darwinHotkeySpec, linuxHotkeySpec, windowsHotkeySpec } from './hotkey-spec.ts'
 
 /** Whether something is already accepting connections on a socket path. */
 async function socketAccepts(path: string): Promise<boolean> {
@@ -52,6 +52,7 @@ export interface ImeServerOptions {
   readonly session: ImeSession
   readonly socketPath?: string | undefined
   readonly onTrigger: (action: TriggerAction) => void
+  readonly onShutdown?: (() => void | Promise<void>) | undefined
   readonly environment?: NodeJS.ProcessEnv | undefined
 }
 
@@ -204,12 +205,18 @@ export class ImeServer {
    */
   private withHotkeySpec(event: ImeSessionEvent): ImeSessionEvent {
     if (event.type !== 'settings') return event
+    const current = this.options.session.currentSettings
     return {
       ...event,
       settings: {
         ...event.settings,
+        hudEnabled: event.settings.hudEnabled ?? current.hudEnabled ?? true,
+        floatingMicPosition: event.settings.floatingMicPosition !== undefined
+          ? event.settings.floatingMicPosition
+          : (current.floatingMicPosition ?? null),
         hotkeySpec: windowsHotkeySpec(event.settings.hotkey),
         darwinHotkeySpec: darwinHotkeySpec(event.settings.hotkey),
+        linuxHotkeySpec: linuxHotkeySpec(event.settings.hotkey),
       },
     }
   }
@@ -227,14 +234,18 @@ export class ImeServer {
         type: 'hello',
         protocol: 1,
         providerId: this.options.session.provider.id,
+        providerName: this.options.session.provider.displayName ?? this.options.session.provider.id,
         settings: {
           hotkey: settings.hotkey,
           triggerMode: settings.triggerMode,
           autoCommit: settings.autoCommit,
           language: settings.language,
           floatingMicSize: settings.floatingMicSize,
+          hudEnabled: settings.hudEnabled ?? true,
+          floatingMicPosition: settings.floatingMicPosition ?? null,
           hotkeySpec: windowsHotkeySpec(settings.hotkey),
           darwinHotkeySpec: darwinHotkeySpec(settings.hotkey),
+          linuxHotkeySpec: linuxHotkeySpec(settings.hotkey),
         },
         providers: this.options.session.providerOptions,
         state: this.options.session.currentState,
@@ -252,9 +263,9 @@ export class ImeServer {
     if (message.type === 'toggle-dictation') {
       try {
         if (this.options.session.currentState === 'preview') await this.options.session.confirm()
-        else await this.options.session.toggleLocalDictation()
+        else await this.options.session.toggleLocalDictation(message.source === 'remote' ? 'remote' : 'floating-mic')
       } catch (error) {
-        this.send(socket, { type: 'error', message: error instanceof Error ? error.message : String(error) })
+        this.send(socket, { type: 'error', message: error instanceof Error ? error.message : String(error), expiresMs: 5_000 })
       }
       return
     }
@@ -266,15 +277,46 @@ export class ImeServer {
     if (message.type === 'prepare') {
       const providerId = typeof message.providerId === 'string' ? message.providerId : undefined
       void this.options.session.prepare(providerId).catch((error: unknown) => {
-        this.send(socket, { type: 'error', message: error instanceof Error ? error.message : String(error) })
+        this.send(socket, { type: 'error', message: error instanceof Error ? error.message : String(error), expiresMs: 5_000 })
       })
+      return
+    }
+    if (message.type === 'cancel-prepare') {
+      void this.options.session.cancelPrepare?.().catch((error: unknown) => {
+        this.send(socket, { type: 'error', message: error instanceof Error ? error.message : String(error), expiresMs: 5_000 })
+      })
+      return
+    }
+    if (message.type === 'set-mic-position') {
+      const x = message.x
+      const y = message.y
+      if (typeof x === 'number' && Number.isFinite(x) && typeof y === 'number' && Number.isFinite(y)) {
+        try {
+          await this.options.session.setFloatingMicPosition?.({ x: Math.round(x), y: Math.round(y) })
+        } catch (error) {
+          this.send(socket, { type: 'error', message: error instanceof Error ? error.message : String(error), expiresMs: 5_000 })
+        }
+      }
+      return
+    }
+    if (message.type === 'reset-mic-position') {
+      try {
+        await this.options.session.setFloatingMicPosition?.(null)
+      } catch (error) {
+        this.send(socket, { type: 'error', message: error instanceof Error ? error.message : String(error), expiresMs: 5_000 })
+      }
+      return
+    }
+    if (message.type === 'shutdown') {
+      this.send(socket, { type: 'shutdown', ok: true })
+      void Promise.resolve(this.options.onShutdown?.()).catch(() => undefined)
       return
     }
     if (message.type === 'reload') {
       try {
         await this.options.session.reloadSettings()
       } catch (error) {
-        this.send(socket, { type: 'error', message: error instanceof Error ? error.message : String(error) })
+        this.send(socket, { type: 'error', message: error instanceof Error ? error.message : String(error), expiresMs: 5_000 })
       }
       return
     }

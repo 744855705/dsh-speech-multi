@@ -7,7 +7,8 @@
  * missing instead of pretending the remote is disconnected.
  */
 import { execFileSync } from 'node:child_process'
-import { existsSync, mkdirSync, statSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, rmSync, statSync } from 'node:fs'
+import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
@@ -39,21 +40,45 @@ if (!existsSync(source)) {
   process.exit(1)
 }
 mkdirSync(outputDirectory, { recursive: true })
-const common = ['-O']
-if (arch === 'universal') {
-  common.push('-arch', 'x86_64', '-arch', 'arm64')
-} else if (arch === 'x64') {
-  common.push('-target', 'x86_64-apple-macos11.0')
-} else if (arch === 'arm64') {
-  common.push('-target', 'arm64-apple-macos11.0')
-} else if (process.platform === 'darwin') {
-  common.push('-target', `${process.arch === 'arm64' ? 'arm64' : 'x86_64'}-apple-macos11.0`)
-}
-try {
-  execFileSync('xcrun', ['swiftc', ...common, '-o', output, source], {
+const environment = { ...process.env, MACOSX_DEPLOYMENT_TARGET: process.env.MACOSX_DEPLOYMENT_TARGET ?? '11.0' }
+
+function compile(target, binary) {
+  execFileSync('xcrun', ['swiftc', '-O', '-target', target, '-o', binary, source], {
     stdio: 'inherit',
-    env: { ...process.env, MACOSX_DEPLOYMENT_TARGET: process.env.MACOSX_DEPLOYMENT_TARGET ?? '11.0' },
+    env: environment,
   })
+}
+
+const slices = {
+  x64: 'x86_64-apple-macos11.0',
+  arm64: 'arm64-apple-macos11.0',
+}
+
+try {
+  if (arch === 'universal') {
+    // swiftc cannot emit a fat binary from a single invocation: compile both
+    // slices with explicit -target flags and merge them with lipo.
+    const scratch = mkdtempSync(join(tmpdir(), 'dsh-darwin-helper-'))
+    try {
+      const x64 = join(scratch, 'g9n9n-helper-x86_64')
+      const arm64 = join(scratch, 'g9n9n-helper-arm64')
+      compile(slices.x64, x64)
+      compile(slices.arm64, arm64)
+      execFileSync('xcrun', ['lipo', '-create', '-output', output, x64, arm64], {
+        stdio: 'inherit',
+        env: environment,
+      })
+    } finally {
+      rmSync(scratch, { recursive: true, force: true })
+    }
+  } else {
+    const target = arch === 'x64'
+      ? slices.x64
+      : arch === 'arm64'
+        ? slices.arm64
+        : process.arch === 'arm64' ? slices.arm64 : slices.x64
+    compile(target, output)
+  }
   console.log(`build-darwin-helper: ok (${statSync(output).size} bytes -> build/darwin/g9n9n-helper)`)
 } catch {
   console.error('build-darwin-helper: swiftc failed; install the Xcode command line tools (xcode-select --install)')

@@ -80,6 +80,34 @@ export const WINDOWS_VK_CODES: Readonly<Record<string, number>> = {
   F10: 0x79,
   F11: 0x7a,
   F12: 0x7b,
+  F13: 0x7c,
+  F14: 0x7d,
+  F15: 0x7e,
+  F16: 0x7f,
+  F17: 0x80,
+  F18: 0x81,
+  F19: 0x82,
+  F20: 0x83,
+  F21: 0x84,
+  F22: 0x85,
+  F23: 0x86,
+  F24: 0x87,
+  Numpad0: 0x60,
+  Numpad1: 0x61,
+  Numpad2: 0x62,
+  Numpad3: 0x63,
+  Numpad4: 0x64,
+  Numpad5: 0x65,
+  Numpad6: 0x66,
+  Numpad7: 0x67,
+  Numpad8: 0x68,
+  Numpad9: 0x69,
+  NumpadMultiply: 0x6a,
+  NumpadAdd: 0x6b,
+  NumpadSubtract: 0x6d,
+  NumpadDecimal: 0x6e,
+  NumpadDivide: 0x6f,
+  NumpadEnter: 0x0d,
   Home: 0x24,
   ArrowUp: 0x26,
   PageUp: 0x21,
@@ -100,6 +128,7 @@ export const WINDOWS_VK_CODES: Readonly<Record<string, number>> = {
   Pause: 0x13,
   PrintScreen: 0x2c,
   MetaLeft: 0x5b,
+  MetaRight: 0x5c,
   ContextMenu: 0x5d,
   AltRight: 0xa5,
   ControlRight: 0xa3,
@@ -174,8 +203,13 @@ class WindowsKeyInjector implements KeyboardPlatform {
 
 class WindowsLauncher implements Launcher {
   async open(target: string): Promise<void> {
+    // Pass the target through PowerShell Start-Process via UTF-16LE -EncodedCommand so
+    // cmd.exe metacharacters (& | ^ > < %) in URLs or paths can never execute shell commands.
+    const literal = target.replace(/'/gu, "''")
+    const script = `Start-Process -FilePath '${literal}'`
+    const encoded = Buffer.from(script, 'utf16le').toString('base64')
     await new Promise<void>((resolve, reject) => {
-      const child = spawn('cmd.exe', ['/c', 'start', '', target], {
+      const child = spawn('powershell.exe', ['-NoProfile', '-NonInteractive', '-WindowStyle', 'Hidden', '-EncodedCommand', encoded], {
         detached: true,
         stdio: 'ignore',
         windowsHide: true,

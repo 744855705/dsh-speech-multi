@@ -64,6 +64,12 @@ export declare class EngineClient {
      * Never starts a backend: an absent one has nothing to unload.
      */
     unloadExisting(): Promise<boolean>;
+    /**
+     * Drop the active socket without permanently closing this client.
+     * Allows an unused provider backend to observe zero connected clients and idle-exit, while
+     * keeping this client able to reconnect automatically if the user selects it again later.
+     */
+    disconnect(): void;
     /** Ask the backend to shut down; used by tests and maintenance, not by normal client unload. */
     shutdown(): Promise<void>;
     /** Close the local connection only; the backend keeps serving other clients. */

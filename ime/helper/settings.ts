@@ -13,10 +13,16 @@ import { writeJsonState } from '../../src/engine/state-file.ts'
 /** How a trigger source starts and stops one recording. */
 export type TriggerMode = 'hold' | 'toggle'
 
-/** Allowed bounds for the Windows floating microphone button size, in logical pixels. */
+/** Allowed bounds for the cross-platform floating microphone button size, in logical pixels. */
 export const FLOATING_MIC_SIZE_MIN = 20
 export const FLOATING_MIC_SIZE_MAX = 64
 export const FLOATING_MIC_SIZE_DEFAULT = 30
+
+/** Saved floating microphone coordinates in logical screen pixels. */
+export interface FloatingMicPosition {
+  readonly x: number
+  readonly y: number
+}
 
 /** Settings owned by the system input method. */
 export interface ImeSettings {
@@ -24,22 +30,26 @@ export interface ImeSettings {
   readonly providerId: string | null
   readonly language: string
   readonly triggerMode: TriggerMode
-  /** Key combination shown to the user; the Linux addon currently understands Ctrl+Alt+Space. */
+  /** Key combination shown to the user; translated into platform keycodes by the helper. */
   readonly hotkey: string
   /** Automatically commit the transcript; false shows a preview and waits for confirmation. */
   readonly autoCommit: boolean
-  /** Side length of the Windows floating microphone button, in logical pixels. */
+  /** Side length of the floating microphone button, in logical pixels. */
   readonly floatingMicSize: number
+  /** Show the floating status HUD alongside the floating microphone on recording/recognition/error. */
+  readonly hudEnabled: boolean
+  /** Last user-dragged position of the floating microphone, or null to use the default bottom-right anchor. */
+  readonly floatingMicPosition: FloatingMicPosition | null
   readonly hotwordsEnabled: boolean
   /** Extra terms appended to the built-in vocabulary; independent from the plugin list. */
   readonly hotwords: readonly string[]
   /** Families that receive the hotword list; matches the plugin's default. */
   readonly hotwordsModels: readonly string[]
-  /** PulseAudio/PipeWire source name, or null for the system default. */
+  /** Audio input device id (PulseAudio/PipeWire source, WASAPI id, or CoreAudio UID), or null for default. */
   readonly microphone: string | null
   /** Longer recordings use the shared machine ceiling. */
   readonly maxRecordingSeconds: number | null
-  /** Phase-4 enhancement: stop after trailing silence. */
+  /** Stop automatically after trailing silence. */
   readonly vadAutoStop: boolean
 }
 
@@ -51,6 +61,8 @@ export const DEFAULT_IME_SETTINGS: ImeSettings = {
   hotkey: 'Ctrl+Alt+Space',
   autoCommit: true,
   floatingMicSize: FLOATING_MIC_SIZE_DEFAULT,
+  hudEnabled: true,
+  floatingMicPosition: null,
   hotwordsEnabled: true,
   hotwords: [],
   hotwordsModels: ['funasr'],
@@ -71,6 +83,8 @@ export function imeConfigDirectory(
     return join(home, 'AppData', 'Roaming', 'dsh-speech-ime')
   }
   if (platform === 'darwin') {
+    const appSupport = environment.DSH_SPEECH_IME_APP_SUPPORT?.trim()
+    if (appSupport !== undefined && appSupport.length > 0) return join(appSupport, 'dsh-speech-ime')
     const base = environment.XDG_CONFIG_HOME?.trim()
     return join(base === undefined || base.length === 0 ? join(home, 'Library', 'Application Support') : base, 'dsh-speech-ime')
   }
@@ -92,6 +106,14 @@ export function imeConfigPath(
 
 function boolean(value: unknown, fallback: boolean): boolean {
   return typeof value === 'boolean' ? value : fallback
+}
+
+function floatingMicPosition(value: unknown): FloatingMicPosition | null {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return null
+  const record = value as Record<string, unknown>
+  if (typeof record.x !== 'number' || !Number.isFinite(record.x)) return null
+  if (typeof record.y !== 'number' || !Number.isFinite(record.y)) return null
+  return { x: Math.round(record.x), y: Math.round(record.y) }
 }
 
 /**
@@ -132,6 +154,8 @@ export async function readImeSettings(environment: NodeJS.ProcessEnv = process.e
     floatingMicSize: typeof record.floatingMicSize === 'number' && Number.isFinite(record.floatingMicSize)
       ? Math.min(FLOATING_MIC_SIZE_MAX, Math.max(FLOATING_MIC_SIZE_MIN, Math.round(record.floatingMicSize)))
       : DEFAULT_IME_SETTINGS.floatingMicSize,
+    hudEnabled: boolean(record.hudEnabled, DEFAULT_IME_SETTINGS.hudEnabled),
+    floatingMicPosition: floatingMicPosition(record.floatingMicPosition),
     hotwordsEnabled: boolean(record.hotwordsEnabled, DEFAULT_IME_SETTINGS.hotwordsEnabled),
     hotwords,
     hotwordsModels,

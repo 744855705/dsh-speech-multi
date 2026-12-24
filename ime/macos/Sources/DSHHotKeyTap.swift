@@ -90,8 +90,19 @@ final class DSHHotKeyTap {
             return Unmanaged.passUnretained(event)
         }
 
-        if runtime.state == "preview" && (keyCode == 36 || keyCode == 76 || keyCode == 53) {
-            if type == .keyDown && !repeatEvent {
+        // Esc cancels a running hold/toggle recording. The HUD promises this
+        // chord, so it must be consumed before the hotkey logic below.
+        if type == .keyDown, !repeatEvent, runtime.state == "recording",
+           !Self.hasModifier(flags), keyCode == 53 {
+            _ = runtime.sendTrigger("cancel")
+            return nil
+        }
+
+        // Only an unmodified Return/KP_Enter/Esc confirms or cancels a preview;
+        // chords such as Cmd+Return must keep flowing to the focused app.
+        if runtime.state == "preview", !Self.hasModifier(flags),
+           keyCode == 36 || keyCode == 76 || keyCode == 53 {
+            if type == .keyDown, !repeatEvent {
                 _ = runtime.sendTrigger(keyCode == 53 ? "cancel" : "confirm")
             }
             return nil
@@ -119,5 +130,13 @@ final class DSHHotKeyTap {
             return nil
         }
         return Unmanaged.passUnretained(event)
+    }
+
+    /// Whether a tap event carries any of the four modifiers this IME matches.
+    private static func hasModifier(_ flags: CGEventFlags) -> Bool {
+        flags.contains(.maskControl)
+            || flags.contains(.maskAlternate)
+            || flags.contains(.maskShift)
+            || flags.contains(.maskCommand)
     }
 }

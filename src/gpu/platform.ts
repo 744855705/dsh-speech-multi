@@ -10,7 +10,7 @@
 import { execFileSync } from 'node:child_process'
 import { existsSync, readdirSync, readFileSync } from 'node:fs'
 import { open } from 'node:fs/promises'
-import { delimiter, dirname, join } from 'node:path'
+import { dirname, join } from 'node:path'
 import { kernelVramBytes, type GpuBackend } from './backend.ts'
 
 /** One running process whose command line names a runtime this plugin starts. */
@@ -48,6 +48,15 @@ export interface ServerTuning {
    * while loading it onto the device is what makes the distinction matter.
    */
   readonly mmprojOffload?: boolean | undefined
+  /**
+   * Parallel slots in the server's KV pool.
+   *
+   * Absent leaves llama.cpp's own default in place, which is four: that default is sized for a
+   * shared endpoint with several concurrent clients, and it also switches the KV cache to its
+   * unified mode. This plugin serves one dictation at a time, so each platform names the count it
+   * actually wants instead of inheriting a server default.
+   */
+  readonly parallel?: number | undefined
 }
 
 /** A compiler that targets a different runtime than the one running the build. */
@@ -231,7 +240,10 @@ export function which(command: string,
   const extensions = platform === 'win32'
     ? (environment.PATHEXT ?? '.EXE;.CMD;.BAT;.COM').split(';').filter((extension) => extension.length > 0)
     : ['']
-  for (const directory of (environment.PATH ?? '').split(delimiter)) {
+  const pathKey = Object.keys(environment).find((key) => key.toLowerCase() === 'path')
+  const pathValue = pathKey === undefined ? '' : (environment[pathKey] ?? '')
+  const pathSeparator = platform === 'win32' ? ';' : ':'
+  for (const directory of pathValue.split(pathSeparator)) {
     if (directory.length === 0) continue
     for (const extension of extensions) {
       const candidate = join(directory, command + extension)
@@ -447,7 +459,9 @@ export function conventionalFor(platform: NodeJS.Platform = process.platform): C
  */
 export function listProcesses(name: string): readonly ProcessEntry[] {
   if (process.platform === 'win32') {
-    const query = `Get-CimInstance Win32_Process | Where-Object { $_.Name -eq '${name}.exe' } | `
+    const exeName = name.toLowerCase().endsWith('.exe') ? name : `${name}.exe`
+    const escaped = exeName.replaceAll("'", "''")
+    const query = `Get-CimInstance Win32_Process | Where-Object { $_.Name -eq '${escaped}' } | `
       + 'Select-Object ProcessId,CommandLine | ConvertTo-Json -Compress'
     const stdout = probe('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', query])
     if (stdout === undefined) return []
@@ -478,6 +492,31 @@ export function listProcesses(name: string): readonly ProcessEntry[] {
 }
 
 /**
+ * Read the command line of any live process by PID, regardless of executable name.
+ * @param pid - process id.
+ * @param platform - host platform.
+ * @returns the command line, or undefined when the process is gone or unreadable.
+ */
+export function processCommandLine(pid: number, platform: NodeJS.Platform = process.platform): string | undefined {
+  if (!Number.isInteger(pid) || pid <= 0) return undefined
+  if (platform === 'linux' && process.platform === 'linux') {
+    try {
+      return readFileSync(`/proc/${pid}/cmdline`, 'utf8').replaceAll('\0', ' ').trim() || undefined
+    } catch {
+      return undefined
+    }
+  }
+  if (platform === 'win32' && process.platform === 'win32') {
+    const query = `Get-CimInstance Win32_Process -Filter "ProcessId = ${pid}" | Select-Object -ExpandProperty CommandLine`
+    const stdout = probe('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', query])?.trim()
+    return stdout === undefined || stdout.length === 0 ? undefined : stdout
+  }
+  if (process.platform === 'win32') return undefined
+  const stdout = probe('ps', ['-p', String(pid), '-o', 'command='])?.trim()
+  return stdout === undefined || stdout.length === 0 ? undefined : stdout
+}
+
+/**
  * Stop a process, politely first and forcefully if it will not go.
  * @param pid - process id.
  * @param graceMs - how long to wait before forcing.
@@ -485,14 +524,12 @@ export function listProcesses(name: string): readonly ProcessEntry[] {
  */
 export async function terminateTree(pid: number, graceMs = 5_000): Promise<boolean> {
   const alive = (): boolean => {
-    if (process.platform === 'win32') {
-      return listProcesses('llama-server').some((entry) => entry.pid === pid)
-    }
+    if (!Number.isInteger(pid) || pid <= 0) return false
     try {
       process.kill(pid, 0)
       return true
-    } catch {
-      return false
+    } catch (error) {
+      return (error as NodeJS.ErrnoException).code === 'EPERM'
     }
   }
   if (!alive()) return true
@@ -729,7 +766,7 @@ export const LINUX: PlatformProfile = {
   toolchain: async () => undefined,
   runtimeSource: 'build',
   probeEnvironment: () => ({}),
-  serverTuning: () => ({}),
+  serverTuning: () => ({ parallel: 2 }),
   hotwordLimit: (terms) => terms,
   vulkanMemory: () => kernelVramBytes() || vulkanHeapBytes(),
   executableSuffix: '',
@@ -742,17 +779,7 @@ export const LINUX: PlatformProfile = {
   libraryEnvironment: (binary) => libraryPath('LD_LIBRARY_PATH', ':', binary),
   configureArguments: () => [],
   buildArguments: () => [],
-  commandLine: (pid) => {
-    if (process.platform === 'linux') {
-      try {
-        // Cheap and exact: the kernel keeps the arguments NUL-separated.
-        return readFileSync(`/proc/${pid}/cmdline`, 'utf8').replaceAll('\0', ' ').trim()
-      } catch {
-        return undefined
-      }
-    }
-    return listProcesses('llama-server').find((entry) => entry.pid === pid)?.commandLine
-  },
+  commandLine: (pid) => processCommandLine(pid, 'linux'),
   processes: (executable) => listProcesses(executable),
   terminateTree: async (pid, graceMs) => await terminateTree(pid, graceMs),
 }
@@ -765,7 +792,8 @@ const DARWIN: PlatformProfile = {
   toolchain: async () => undefined,
   runtimeSource: 'build',
   probeEnvironment: () => ({}),
-  serverTuning: () => ({}),
+  // One speaker, one dictation at a time: a fourth slot only reserves a cache nobody uses.
+  serverTuning: () => ({ parallel: 1 }),
   hotwordLimit: (terms) => terms,
   vulkanMemory: () => vulkanHeapBytes(),
   executableSuffix: '',
@@ -778,7 +806,7 @@ const DARWIN: PlatformProfile = {
   libraryEnvironment: (binary) => libraryPath('DYLD_LIBRARY_PATH', ':', binary),
   configureArguments: () => [],
   buildArguments: () => [],
-  commandLine: (pid) => listProcesses('llama-server').find((entry) => entry.pid === pid)?.commandLine,
+  commandLine: (pid) => processCommandLine(pid, 'darwin'),
   processes: (executable) => listProcesses(executable),
   terminateTree: async (pid, graceMs) => await terminateTree(pid, graceMs),
 }
@@ -791,7 +819,7 @@ const WINDOWS: PlatformProfile = {
   toolchain: async () => undefined,
   runtimeSource: 'build',
   probeEnvironment: () => ({}),
-  serverTuning: () => ({}),
+  serverTuning: () => ({ parallel: 2 }),
   hotwordLimit: (terms) => terms,
   vulkanMemory: () => vulkanHeapBytes(),
   executableSuffix: '.exe',
@@ -837,7 +865,7 @@ const WINDOWS: PlatformProfile = {
   ],
   // Visual Studio generators ignore CMAKE_BUILD_TYPE and want the configuration at build time.
   buildArguments: () => ['--config', 'Release'],
-  commandLine: (pid) => listProcesses('llama-server').find((entry) => entry.pid === pid)?.commandLine,
+  commandLine: (pid) => processCommandLine(pid, 'win32'),
   processes: (executable) => listProcesses(executable),
   terminateTree: async (pid, graceMs) => await terminateTree(pid, graceMs),
 }

@@ -386,14 +386,34 @@ export class EngineClient {
    */
   async unloadExisting(): Promise<boolean> {
     if (this.closed) return false
+    const hadConnection = this.connection !== undefined && !this.connection.closed
     let connection = this.connection
-    if (connection === undefined || connection.closed) {
+    if (!hadConnection) {
       if (!(await this.connectExisting())) return false
       connection = this.connection
     }
     if (connection === undefined || connection.closed) return false
-    await this.requestOn(connection, { type: 'unload' })
-    return true
+    try {
+      await this.requestOn(connection, { type: 'unload' })
+      return true
+    } finally {
+      if (!hadConnection) this.disconnect()
+    }
+  }
+
+  /**
+   * Drop the active socket without permanently closing this client.
+   * Allows an unused provider backend to observe zero connected clients and idle-exit, while
+   * keeping this client able to reconnect automatically if the user selects it again later.
+   */
+  disconnect(): void {
+    const connection = this.connection
+    if (connection === undefined) return
+    this.connection = undefined
+    connection.closed = true
+    for (const pending of connection.pending.values()) pending.reject(new EngineClientError('speech-multi client disconnected'))
+    connection.pending.clear()
+    connection.socket.destroy()
   }
 
   /** Ask the backend to shut down; used by tests and maintenance, not by normal client unload. */

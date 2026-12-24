@@ -6,7 +6,7 @@
  * one helper process and replaced/closed as the session moves between states.
  */
 import { spawn } from 'node:child_process'
-import type { ImeSessionEvent } from './session.ts'
+import type { ImeSessionEvent, TriggerSourceKind } from './session.ts'
 
 /** Options for the status notifier. */
 export interface ImeStatusNotifierOptions {
@@ -29,6 +29,7 @@ export class ImeStatusNotifier {
   private readonly closeCommand: string
   private readonly enabled: boolean
   private notificationId: string | undefined
+  private errorVisibleUntil = 0
   private queue: Promise<void> = Promise.resolve()
 
   constructor(options: ImeStatusNotifierOptions = {}) {
@@ -46,18 +47,23 @@ export class ImeStatusNotifier {
     if (!this.enabled) return
     if (event.type === 'state') {
       if (event.state === 'idle') {
+        if (event.preserveError === true || Date.now() < this.errorVisibleUntil) return
+        this.errorVisibleUntil = 0
         this.enqueue(() => this.close())
         return
       }
-      const presentation = this.presentationFor(event.state)
+      this.errorVisibleUntil = 0
+      const presentation = this.presentationFor(event.state, event.triggerSource)
       if (presentation !== undefined) this.enqueue(() => this.show(presentation))
       return
     }
     if (event.type === 'error') {
+      const timeout = event.expiresMs ?? 5000
+      this.errorVisibleUntil = Date.now() + timeout
       this.enqueue(() => this.show({
         body: `语音输入失败：${event.message}`,
         urgency: 'normal',
-        timeout: 5000,
+        timeout,
       }))
     }
   }
@@ -65,14 +71,21 @@ export class ImeStatusNotifier {
   /** Close any outstanding notification when the helper exits. */
   dispose(): Promise<void> {
     if (!this.enabled) return Promise.resolve()
+    this.errorVisibleUntil = 0
     this.enqueue(() => this.close())
     return this.queue
   }
 
-  private presentationFor(state: string): StatusPresentation | undefined {
+  private presentationFor(state: string, triggerSource?: TriggerSourceKind): StatusPresentation | undefined {
     switch (state) {
       case 'recording':
-        return { body: '● 录音中… 松开结束', urgency: 'normal', timeout: 0 }
+        return {
+          body: triggerSource === undefined || triggerSource === 'hold-key'
+            ? '● 录音中… 松开结束'
+            : '● 录音中… 再次点击或按键结束',
+          urgency: 'normal',
+          timeout: 0,
+        }
       case 'transcribing':
         return { body: '… 识别中', urgency: 'low', timeout: 0 }
       case 'preparing':

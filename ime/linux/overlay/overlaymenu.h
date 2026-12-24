@@ -19,18 +19,29 @@ struct OverlayMenuActions {
 struct OverlayMenuItem {
     QString text;
     bool separator = false;
+    bool disabled = false;
     std::function<void()> action;
 };
 
+/** Session facts the unified menu renders as header rows. */
+struct OverlayMenuContext {
+    QString state;
+    QString stateLabel;
+    QString providerName;
+    QString lastError;
+    bool ballVisible = true;
+    bool trayAvailable = false;
+    bool includeStateActions = false;
+};
+
 /**
- * Build the Windows-aligned menu rows. The floating button menu has state-sensitive
- * items first (recording: 取消录音; preview: 确认上屏, 取消预览) followed by 设置...,
- * 隐藏/显示麦克风悬浮窗 (when a tray exists), 打开配置目录 and 退出. The tray menu omits
- * the state-sensitive items, matching the Windows tray helper.
+ * Build the Windows/macOS-aligned menu rows:
+ *   状态：<label> (disabled), 引擎：<provider> (disabled), 最近错误：<40 chars>
+ *   (disabled), separator, state actions (取消录音 / 确认上屏 取消预览), 打开设置…,
+ *   隐藏/显示麦克风悬浮窗, 打开配置目录, separator, 退出.
  */
-std::vector<OverlayMenuItem> buildOverlayMenuItems(const QString &state, bool ballVisible, bool trayAvailable,
-                                                   bool includeStateActions, const OverlayMenuActions &actions);
+std::vector<OverlayMenuItem> buildOverlayMenuItems(const OverlayMenuContext &context,
+                                                   const OverlayMenuActions &actions);
 
 /** Populate a QMenu (tray menu, X11 floating menu) from the shared menu model. */
-void populateOverlayMenu(QMenu *menu, const QString &state, bool ballVisible, bool trayAvailable,
-                         bool includeStateActions, const OverlayMenuActions &actions);
+void populateOverlayMenu(QMenu *menu, const OverlayMenuContext &context, const OverlayMenuActions &actions);

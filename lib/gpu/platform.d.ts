@@ -32,6 +32,15 @@ export interface ServerTuning {
      * while loading it onto the device is what makes the distinction matter.
      */
     readonly mmprojOffload?: boolean | undefined;
+    /**
+     * Parallel slots in the server's KV pool.
+     *
+     * Absent leaves llama.cpp's own default in place, which is four: that default is sized for a
+     * shared endpoint with several concurrent clients, and it also switches the KV cache to its
+     * unified mode. This plugin serves one dictation at a time, so each platform names the count it
+     * actually wants instead of inheriting a server default.
+     */
+    readonly parallel?: number | undefined;
 }
 /** A compiler that targets a different runtime than the one running the build. */
 export interface CrossToolchain {
@@ -291,6 +300,13 @@ export declare function conventionalFor(platform?: NodeJS.Platform): Conventiona
  * @returns matching processes.
  */
 export declare function listProcesses(name: string): readonly ProcessEntry[];
+/**
+ * Read the command line of any live process by PID, regardless of executable name.
+ * @param pid - process id.
+ * @param platform - host platform.
+ * @returns the command line, or undefined when the process is gone or unreadable.
+ */
+export declare function processCommandLine(pid: number, platform?: NodeJS.Platform): string | undefined;
 /**
  * Stop a process, politely first and forcefully if it will not go.
  * @param pid - process id.

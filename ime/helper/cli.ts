@@ -1,25 +1,34 @@
 /**
  * Command-line entry for the IME helper.
  *
- * The addon starts `serve`; the other subcommands are the settings/diagnostics side that the
- * future tray UI can call as well. In particular, preparation locks are never cleared by the
- * engine itself: `locks clear` asks twice before removing one, and only the IME exposes it.
+ * The native shells start `serve`; the other subcommands provide diagnostics, CLI configuration,
+ * lock inspection, and the unified local Web settings center (`settings-web` / `settings-serve`).
  */
 import { existsSync } from 'node:fs'
 import { spawn } from 'node:child_process'
+import { connect } from 'node:net'
 import { createInterface } from 'node:readline/promises'
 import { defaultDataRoot } from '../../src/config.ts'
 import { resolveVisibleProviders } from '../../src/engine/catalog.ts'
+import { inspectProviderLocal } from '../../src/engine/local-inspect.ts'
 import { readSharedConfig, sharedToConfig, sharedConfigPath } from '../../src/engine/shared-config.ts'
 import { clearPrepareLock, listPrepareLocks } from '../../src/engine/prepare-lock.ts'
-import { findOnPath } from './recorder.ts'
-import { imeConfigPath, readImeSettings, writeImeSettings, type ImeSettings } from './settings.ts'
-import { ImeServer } from './server.ts'
-import { ImeSession, type ImeSessionEvent } from './session.ts'
+import { withSuppliedRuntime } from '../../src/gpu/host.ts'
+import { findOnPath, listAudioInputDevices } from './recorder.ts'
+import {
+  FLOATING_MIC_SIZE_MAX,
+  FLOATING_MIC_SIZE_MIN,
+  imeConfigPath,
+  readImeSettings,
+  writeImeSettings,
+  type ImeSettings,
+} from './settings.ts'
+import { ImeServer, imeServerSocketPath } from './server.ts'
+import { ImeSession, type ImeProviderStatus, type ImeSessionEvent } from './session.ts'
 import { ImeStatusNotifier } from './status-notifier.ts'
 import { IpcTriggerSource, TriggerHub } from './triggers.ts'
-import { runSettingsUi } from './settings-ui.ts'
 import {
+  launchUrlForRuntime,
   openInBrowser,
   pingSettingsWeb,
   readSettingsWebRuntime,
@@ -66,24 +75,70 @@ function readRecorderAvailability(environment: NodeJS.ProcessEnv): Record<string
   }
 }
 
-async function readImeProviderOptions(environment: NodeJS.ProcessEnv): Promise<readonly { readonly id: string; readonly name: string }[]> {
+async function readImeProviderStatuses(environment: NodeJS.ProcessEnv): Promise<{
+  readonly options: readonly { readonly id: string; readonly name: string }[]
+  readonly details: readonly ImeProviderStatus[]
+  readonly defaultProviderId: string | undefined
+}> {
   const dataRoot = dataRootFor(environment)
   const shared = await readSharedConfig(dataRoot)
-  const visible = resolveVisibleProviders(sharedToConfig(shared), {
+  const config = withSuppliedRuntime(sharedToConfig(shared), environment)
+  const visible = resolveVisibleProviders(config, {
     platform: process.platform,
     logger: { info: () => {}, warn: () => {} },
   })
-  return visible.all.map(provider => ({
-    id: provider.descriptor.id,
-    name: provider.descriptor.displayName,
-  }))
+  const details = await Promise.all(visible.all.map(async (resolved): Promise<ImeProviderStatus> => ({
+    id: resolved.descriptor.id,
+    name: resolved.descriptor.displayName,
+    device: resolved.descriptor.device,
+    runtime: resolved.descriptor.runtime,
+    expectedMemoryBytes: resolved.descriptor.expectedMemoryBytes,
+    requiredBytes: resolved.descriptor.requiredBytes,
+    recommendedDiskBytes: resolved.descriptor.recommendedDiskBytes,
+    preparation: await inspectProviderLocal(resolved.descriptor, config, resolved),
+  })))
+  return {
+    options: visible.all.map(provider => ({
+      id: provider.descriptor.id,
+      name: provider.descriptor.displayName,
+    })),
+    details,
+    defaultProviderId: visible.defaultImeProviderId,
+  }
+}
+
+/**
+ * Best-effort control message sent to a running `serve` helper when a standalone
+ * `settings-serve` or CLI process edits the IME config or requests preparation.
+ */
+async function sendControlMessage(environment: NodeJS.ProcessEnv, payload: Record<string, unknown>): Promise<boolean> {
+  const socketPath = imeServerSocketPath(environment)
+  return await new Promise<boolean>((resolve) => {
+    let settled = false
+    const finish = (ok: boolean): void => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      socket.destroy()
+      resolve(ok)
+    }
+    const socket = connect(socketPath)
+    const timer = setTimeout(() => finish(false), 600)
+    timer.unref?.()
+    socket.once('error', () => finish(false))
+    socket.once('connect', () => {
+      socket.write(`{"type":"writer"}\n${JSON.stringify(payload)}\n`, () => {
+        setTimeout(() => finish(true), 40).unref?.()
+      })
+    })
+  })
 }
 
 async function commandProviders(environment: NodeJS.ProcessEnv): Promise<void> {
   const dataRoot = dataRootFor(environment)
   const settings = await readImeSettings(environment)
   const shared = await readSharedConfig(dataRoot)
-  const config = sharedToConfig(shared)
+  const config = withSuppliedRuntime(sharedToConfig(shared), environment)
   const visible = resolveVisibleProviders(config, { platform: process.platform, logger: { info: () => {}, warn: () => {} } })
   const selected = settings.providerId !== null && visible.byId.has(settings.providerId)
     ? settings.providerId
@@ -120,6 +175,13 @@ async function commandConfig(environment: NodeJS.ProcessEnv, args: string[]): Pr
       settings = { ...current, triggerMode: raw as ImeSettings['triggerMode'] }
     } else if (key === 'hotkey') settings = { ...current, hotkey: raw }
     else if (key === 'autoCommit') settings = { ...current, autoCommit: raw === 'true' || raw === '1' }
+    else if (key === 'floatingMicSize') {
+      const value = Math.round(Number(raw))
+      if (!Number.isFinite(value) || value < FLOATING_MIC_SIZE_MIN || value > FLOATING_MIC_SIZE_MAX) {
+        throw new Error(`floatingMicSize must be between ${FLOATING_MIC_SIZE_MIN} and ${FLOATING_MIC_SIZE_MAX}`)
+      }
+      settings = { ...current, floatingMicSize: value }
+    } else if (key === 'hudEnabled') settings = { ...current, hudEnabled: raw === 'true' || raw === '1' }
     else if (key === 'hotwordsEnabled') settings = { ...current, hotwordsEnabled: raw === 'true' || raw === '1' }
     else if (key === 'vadAutoStop') settings = { ...current, vadAutoStop: raw === 'true' || raw === '1' }
     else if (key === 'hotwords') settings = { ...current, hotwords: raw.split(',').map((term) => term.trim()).filter((term) => term.length > 0) }
@@ -128,6 +190,7 @@ async function commandConfig(environment: NodeJS.ProcessEnv, args: string[]): Pr
     else if (key === 'maxRecordingSeconds') settings = { ...current, maxRecordingSeconds: raw.length === 0 ? null : Number(raw) }
     else throw new Error(`unknown IME setting: ${key}`)
     await writeImeSettings(settings, environment)
+    await sendControlMessage(environment, { type: 'reload' })
     return
   }
   const settings = await readImeSettings(environment)
@@ -179,7 +242,7 @@ async function commandServe(environment: NodeJS.ProcessEnv, args: string[]): Pro
   let server: ImeServer | undefined
   let remote: RemoteController | undefined
   let settingsWeb: SettingsWebServer | undefined
-  let settingsWebUrl: string | undefined
+  let shuttingDown = false
   const notifier = new ImeStatusNotifier({ environment })
   const session = new ImeSession({
     environment,
@@ -193,18 +256,36 @@ async function commandServe(environment: NodeJS.ProcessEnv, args: string[]): Pro
   const keyboard = new IpcTriggerSource('keyboard')
   hub.add(keyboard)
   const detach = session.attach(hub)
-  server = new ImeServer({ session, onTrigger: (action) => keyboard.feed(action), ...socketPath === undefined ? {} : { socketPath }, environment })
+  const shutdown = async (): Promise<void> => {
+    if (shuttingDown) return
+    shuttingDown = true
+    detach()
+    hub.dispose()
+    await remote?.dispose().catch(() => undefined)
+    await settingsWeb?.close().catch(() => undefined)
+    await notifier.dispose().catch(() => undefined)
+    await server?.close().catch(() => undefined)
+    await session.dispose().catch(() => undefined)
+    process.exit(0)
+  }
+  server = new ImeServer({
+    session,
+    onTrigger: (action) => keyboard.feed(action),
+    onShutdown: shutdown,
+    ...socketPath === undefined ? {} : { socketPath },
+    environment,
+  })
   await server.listen()
   remote = new RemoteController({
     environment,
     live: true,
     ime: {
-      toggleDictation: async () => { await session.toggleLocalDictation() },
+      toggleDictation: async () => { await session.toggleLocalDictation('remote') },
       cancelDictation: async () => { await session.cancel() },
       confirmDictation: async () => { await session.confirm() },
       prepareProvider: async () => { await session.prepare() },
       openSettings: async () => {
-        if (settingsWebUrl !== undefined) await openInBrowser(settingsWebUrl, environment)
+        if (settingsWeb !== undefined) await openInBrowser(settingsWeb.createLaunchUrl(), environment)
         else await commandSettingsWeb(environment)
       },
     },
@@ -227,8 +308,27 @@ async function commandServe(environment: NodeJS.ProcessEnv, args: string[]): Pro
       controller: remote,
       imeSettings: {
         path: imeConfigPath(environment),
+        dataRoot: session.root,
         read: () => readImeSettings(environment),
         providers: () => session.providerOptions,
+        providerStatuses: () => session.providerStatuses(),
+        selectedProviderId: () => session.provider.id,
+        unavailableError: () => session.unavailableError,
+        prepare: (providerId) => session.prepare(providerId),
+        cancelPrepare: () => session.cancelPrepare(),
+        resetMicPosition: async () => {
+          await session.setFloatingMicPosition(null)
+          return session.currentSettings
+        },
+        microphones: () => listAudioInputDevices(environment),
+        diagnostics: async () => ({
+          platform: process.platform,
+          dataRoot: session.root,
+          sharedConfig: sharedConfigPath(session.root),
+          sharedConfigExists: existsSync(sharedConfigPath(session.root)),
+          recorders: readRecorderAvailability(environment),
+          helperConnected: true,
+        }),
         save: async (next) => {
           await writeImeSettings(next, environment)
           await session.reloadSettings()
@@ -236,28 +336,23 @@ async function commandServe(environment: NodeJS.ProcessEnv, args: string[]): Pro
         },
       },
     })
-    settingsWebUrl = settingsWeb.url
   } catch (error) {
     process.stderr.write(`remote settings page unavailable: ${error instanceof Error ? error.message : String(error)}\n`)
   }
-  process.stdout.write(`${JSON.stringify({ ready: true, socket: server.socketPath, providerId: session.provider.id, ...(settingsWebUrl === undefined ? {} : { settingsWeb: settingsWebUrl }) })}\n`)
-  const shutdown = async (): Promise<void> => {
-    detach()
-    hub.dispose()
-    await remote?.dispose().catch(() => undefined)
-    await settingsWeb?.close().catch(() => undefined)
-    await notifier.dispose().catch(() => undefined)
-    await server?.close().catch(() => undefined)
-    await session.dispose().catch(() => undefined)
-    process.exit(0)
-  }
+  process.stdout.write(`${JSON.stringify({
+    ready: true,
+    socket: server.socketPath,
+    providerId: session.provider.id,
+    ...(settingsWeb === undefined ? {} : { settingsWeb: settingsWeb.url }),
+  })}\n`)
   process.on('SIGTERM', () => { void shutdown() })
   process.on('SIGINT', () => { void shutdown() })
   process.on('beforeExit', () => { void shutdown() })
 }
 
 async function commandSettingsServe(environment: NodeJS.ProcessEnv): Promise<void> {
-  const providers = await readImeProviderOptions(environment)
+  const dataRoot = dataRootFor(environment)
+  const initialProviders = await readImeProviderStatuses(environment)
   const controller = new RemoteController({
     environment,
     live: false,
@@ -270,10 +365,43 @@ async function commandSettingsServe(environment: NodeJS.ProcessEnv): Promise<voi
     idleMs: 30 * 60_000,
     imeSettings: {
       path: imeConfigPath(environment),
+      dataRoot,
       read: () => readImeSettings(environment),
-      providers: () => providers,
+      providers: () => initialProviders.options,
+      providerStatuses: async () => (await readImeProviderStatuses(environment)).details,
+      selectedProviderId: () => initialProviders.defaultProviderId,
+      prepare: async (providerId) => {
+        if (await sendControlMessage(environment, { type: 'prepare', ...(providerId === undefined ? {} : { providerId }) })) {
+          return
+        }
+        const entry = process.argv[1]
+        if (entry === undefined) throw new Error('cannot locate IME helper entry to prepare model')
+        const childArgs = [entry, 'prepare', ...(providerId === undefined ? [] : [providerId])]
+        const child = spawn(process.execPath, childArgs, { detached: true, stdio: 'ignore', windowsHide: true, env: environment })
+        child.unref()
+      },
+      cancelPrepare: async () => {
+        await sendControlMessage(environment, { type: 'cancel-prepare' })
+      },
+      resetMicPosition: async () => {
+        const current = await readImeSettings(environment)
+        const next: ImeSettings = { ...current, floatingMicPosition: null }
+        await writeImeSettings(next, environment)
+        await sendControlMessage(environment, { type: 'reset-mic-position' })
+        return next
+      },
+      microphones: () => listAudioInputDevices(environment),
+      diagnostics: async () => ({
+        platform: process.platform,
+        dataRoot,
+        sharedConfig: sharedConfigPath(dataRoot),
+        sharedConfigExists: existsSync(sharedConfigPath(dataRoot)),
+        recorders: readRecorderAvailability(environment),
+        helperConnected: false,
+      }),
       save: async (next) => {
         await writeImeSettings(next, environment)
+        await sendControlMessage(environment, { type: 'reload' })
         return await readImeSettings(environment)
       },
     },
@@ -294,7 +422,8 @@ async function commandSettingsServe(environment: NodeJS.ProcessEnv): Promise<voi
 async function commandSettingsWeb(environment: NodeJS.ProcessEnv): Promise<void> {
   const existing = await readSettingsWebRuntime(environment)
   if (existing !== undefined && await pingSettingsWeb(existing)) {
-    await openInBrowser(existing.url, environment)
+    const launchUrl = await launchUrlForRuntime(existing)
+    await openInBrowser(launchUrl, environment)
     return
   }
   const entry = process.argv[1]
@@ -315,7 +444,8 @@ async function commandSettingsWeb(environment: NodeJS.ProcessEnv): Promise<void>
     runtime = undefined
   }
   if (runtime === undefined) throw new Error('the IME settings page did not start')
-  await openInBrowser(runtime.url, environment)
+  const launchUrl = await launchUrlForRuntime(runtime)
+  await openInBrowser(launchUrl, environment)
 }
 
 async function commandPrepare(environment: NodeJS.ProcessEnv, args: string[]): Promise<void> {
@@ -351,7 +481,8 @@ async function commandPrepare(environment: NodeJS.ProcessEnv, args: string[]): P
 async function commandProbe(environment: NodeJS.ProcessEnv): Promise<void> {
   const dataRoot = dataRootFor(environment)
   const shared = await readSharedConfig(dataRoot)
-  const visible = resolveVisibleProviders(sharedToConfig(shared), { platform: process.platform, logger: { info: () => {}, warn: () => {} } })
+  const config = withSuppliedRuntime(sharedToConfig(shared), environment)
+  const visible = resolveVisibleProviders(config, { platform: process.platform, logger: { info: () => {}, warn: () => {} } })
   const settings = await readImeSettings(environment)
   printJson({
     platform: process.platform,
@@ -363,22 +494,10 @@ async function commandProbe(environment: NodeJS.ProcessEnv): Promise<void> {
     defaultProviderId: visible.defaultImeProviderId,
     providers: visible.all.map((provider) => provider.descriptor.id),
     recorders: readRecorderAvailability(environment),
-    audioDevices: await readAudioDevices(environment),
+    audioDevices: await listAudioInputDevices(environment),
     helperNode: process.execPath,
     helperEntry: process.argv[1],
     fcitx5DataDirs: (environment.XDG_DATA_DIRS ?? '').split(':').filter((entry) => entry.length > 0),
-  })
-}
-
-async function readAudioDevices(environment: NodeJS.ProcessEnv): Promise<string[]> {
-  const arecord = findOnPath('arecord', environment)
-  if (arecord === undefined) return []
-  const { execFile } = await import('node:child_process')
-  return await new Promise<string[]>((resolve) => {
-    execFile(arecord, ['-l'], { timeout: 2_000 }, (error, stdout) => {
-      if (error !== null) resolve([])
-      else resolve(stdout.split('\n').filter((line) => line.startsWith('card ')))
-    })
   })
 }
 
@@ -405,8 +524,6 @@ export async function runCli(argv: readonly string[] = process.argv.slice(2), en
       await commandProbe(environment)
       return
     case 'settings-ui':
-      await runSettingsUi(environment)
-      return
     case 'settings-web':
       await commandSettingsWeb(environment)
       return
@@ -416,7 +533,7 @@ export async function runCli(argv: readonly string[] = process.argv.slice(2), en
     case undefined:
     case 'help':
     case '--help':
-      process.stdout.write('usage: ime-helper <serve|providers|config|locks|prepare|probe|settings-ui|settings-web|settings-serve> [args]\n')
+      process.stdout.write('usage: ime-helper <serve|providers|config|locks|prepare|probe|settings-web|settings-serve> [args]\n')
       return
     default:
       throw new Error(`unknown IME helper command: ${command}`)

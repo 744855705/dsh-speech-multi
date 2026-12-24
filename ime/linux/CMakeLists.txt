@@ -8,7 +8,10 @@ set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 find_package(Fcitx5Core REQUIRED)
 find_package(Fcitx5Utils REQUIRED)
 find_package(Qt6 REQUIRED COMPONENTS Widgets Network DBus)
-find_package(LayerShellQt REQUIRED)
+# LayerShellQt is optional: the overlay must also build and run on X11 and on
+# Wayland compositors without wl-layer-shell support (L-08). HAVE_LAYERSHELLQT is
+# defined only when the development package is present.
+find_package(LayerShellQt QUIET)
 
 add_library(dshspeechime MODULE src/addon.cpp)
 target_include_directories(dshspeechime PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
@@ -19,13 +22,19 @@ add_executable(dsh-speech-ime-overlay
     overlay/main.cpp
     overlay/helperclient.cpp
     overlay/iconpainter.cpp
+    overlay/overlayhudwindow.cpp
     overlay/overlaymenu.cpp
     overlay/overlaymenuwindow.cpp
     overlay/overlaywindow.cpp
     overlay/workarea.cpp)
 target_include_directories(dsh-speech-ime-overlay PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/overlay)
-target_link_libraries(dsh-speech-ime-overlay PRIVATE Qt6::Widgets Qt6::Network Qt6::DBus LayerShellQt::Interface)
+target_link_libraries(dsh-speech-ime-overlay PRIVATE Qt6::Widgets Qt6::Network Qt6::DBus)
 target_compile_options(dsh-speech-ime-overlay PRIVATE -Wall -Wextra)
+
+if(LayerShellQt_FOUND)
+  target_compile_definitions(dsh-speech-ime-overlay PRIVATE HAVE_LAYERSHELLQT)
+  target_link_libraries(dsh-speech-ime-overlay PRIVATE LayerShellQt::Interface)
+endif()
 
 include(GNUInstallDirs)
 install(TARGETS dshspeechime LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR}/fcitx5)

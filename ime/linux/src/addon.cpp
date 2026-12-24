@@ -23,12 +23,14 @@
 #include <fcitx-utils/event.h>
 #include <fcitx-utils/key.h>
 #include <fcitx-utils/keysymgen.h>
+#include <fcitx-utils/trackableobject.h>
 
 #include <nlohmann/json.hpp>
 
 #include <fcntl.h>
 #include <sys/file.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/un.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -50,6 +52,14 @@
 namespace {
 
 using json = nlohmann::json;
+
+/** Modifier bits that matter for hotkey/confirm matching (ignoring Repeat and friends). */
+constexpr fcitx::KeyState kModifierBits =
+    static_cast<fcitx::KeyState>(static_cast<uint32_t>(fcitx::KeyState::Ctrl)
+                                 | static_cast<uint32_t>(fcitx::KeyState::Alt)
+                                 | static_cast<uint32_t>(fcitx::KeyState::Shift)
+                                 | static_cast<uint32_t>(fcitx::KeyState::Super));
+const fcitx::KeyStates kModifierMask = fcitx::KeyStates(kModifierBits);
 
 /** A candidate that simply runs a callback when the user selects it. */
 class ActionCandidate : public fcitx::CandidateWord {
@@ -87,18 +97,41 @@ std::string settingsPath() {
     return base + "/dsh-speech-ime/config.json";
 }
 
+// Create the private runtime directory and require it to belong to this uid.
+// Without XDG_RUNTIME_DIR the fallback lives in the shared /tmp namespace, so an
+// unrelated account could otherwise pre-create the path and receive our
+// transcripts; refusing a foreign owner closes that window (L-09).
+bool ensurePrivateRuntimeDirectory(const std::string &directory) {
+    if (directory.empty()) return false;
+    if (::mkdir(directory.c_str(), 0700) != 0 && errno != EEXIST) {
+        std::cerr << "dsh-speech-ime: cannot create runtime directory " << directory << "\n";
+        return false;
+    }
+    struct stat info {};
+    if (::stat(directory.c_str(), &info) != 0) return false;
+    if (!S_ISDIR(info.st_mode) || info.st_uid != ::getuid()) {
+        std::cerr << "dsh-speech-ime: runtime directory " << directory << " is not owned by this user\n";
+        return false;
+    }
+    return true;
+}
+
 std::string socketPath() {
     const std::string overridePath = environmentValue("DSH_SPEECH_IME_SOCKET");
     if (!overridePath.empty()) {
         return overridePath;
     }
-    std::string base = environmentValue("XDG_RUNTIME_DIR");
-    if (base.empty()) {
-        base = "/tmp/dsh-speech-ime-" + std::to_string(static_cast<long long>(getuid()));
-    } else {
-        base += "/dsh-speech-ime";
+    const std::string runtime = environmentValue("XDG_RUNTIME_DIR");
+    if (!runtime.empty()) {
+        const std::string directory = runtime + "/dsh-speech-ime";
+        // An unusable directory must abort the connection attempt instead of pointing
+        // the socket at a path another account controls (L-09).
+        if (!ensurePrivateRuntimeDirectory(directory)) return std::string();
+        return directory + "/control.sock";
     }
-    return base + "/control.sock";
+    const std::string fallback = "/tmp/dsh-speech-ime-" + std::to_string(static_cast<long long>(getuid()));
+    if (!ensurePrivateRuntimeDirectory(fallback)) return std::string();
+    return fallback + "/control.sock";
 }
 
 json readSettings() {
@@ -147,6 +180,34 @@ struct Hotkey {
     fcitx::KeySym sym = FcitxKey_space;
     fcitx::KeyStates states = fcitx::KeyStates{fcitx::KeyState::Ctrl, fcitx::KeyState::Alt};
 
+    // Both the configured chord and the incoming event go through Key::normalize(),
+    // which keeps only ctrl/alt/shift/super and resolves the Shift+letter case, so
+    // matching is symmetric regardless of how the keysym was written down (L-05).
+    static Hotkey fromKey(fcitx::KeySym sym, fcitx::KeyStates states) {
+        const fcitx::Key normalized = fcitx::Key(sym, states).normalize();
+        Hotkey result;
+        result.sym = normalized.sym();
+        result.states = normalized.states() & kModifierMask;
+        return result;
+    }
+
+    bool matches(const fcitx::Key &eventKey) const {
+        return eventKey.sym() == sym && (eventKey.states() & kModifierMask) == states;
+    }
+
+    static std::optional<Hotkey> fromSpec(const json &spec) {
+        if (!spec.is_object() || !spec.contains("keysym") || !spec["keysym"].is_number_integer()) {
+            return std::nullopt;
+        }
+        const auto sym = static_cast<fcitx::KeySym>(spec["keysym"].get<uint32_t>());
+        fcitx::KeyStates states = fcitx::KeyStates{fcitx::KeyState::NoState};
+        if (spec.value("ctrl", false)) states |= fcitx::KeyState::Ctrl;
+        if (spec.value("alt", false)) states |= fcitx::KeyState::Alt;
+        if (spec.value("shift", false)) states |= fcitx::KeyState::Shift;
+        if (spec.value("meta", false)) states |= fcitx::KeyState::Super;
+        return fromKey(sym, states);
+    }
+
     static Hotkey parse(const std::string &text) {
         Hotkey result;
         std::stringstream stream(text);
@@ -161,91 +222,44 @@ struct Hotkey {
             std::string lower = tokens[i];
             std::transform(lower.begin(), lower.end(), lower.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
             if (lower == "ctrl" || lower == "control") states |= fcitx::KeyState::Ctrl;
-            else if (lower == "alt") states |= fcitx::KeyState::Alt;
+            else if (lower == "alt" || lower == "option") states |= fcitx::KeyState::Alt;
             else if (lower == "shift") states |= fcitx::KeyState::Shift;
-            else if (lower == "super" || lower == "meta" || lower == "win") states |= fcitx::KeyState::Super;
+            else if (lower == "super" || lower == "meta" || lower == "win" || lower == "cmd" || lower == "command") states |= fcitx::KeyState::Super;
         }
         const auto sym = keySymFromName(tokens.back());
-        if (!sym.has_value() || states == fcitx::KeyState::NoState) return result;
-        result.sym = *sym;
-        result.states = states;
-        return result;
+        if (!sym.has_value()) return result;
+        const bool isFnKey = *sym >= FcitxKey_F1 && *sym <= FcitxKey_F24;
+        if (states == fcitx::KeyState::NoState && !isFnKey) return result;
+        return fromKey(*sym, states);
     }
 };
 
-struct ProviderChoice {
-    std::string id;
-    std::string label;
-};
-
-// Populated from the helper's provider list; the built-in list keeps the settings page usable
-// while the helper is still connecting.
-std::vector<ProviderChoice> providerChoices = {
-    {"multi-xasr", "X-ASR zh-en (int8, punctuation)"},
-    {"multi-mimo-q8", "MiMo-V2.5-ASR Q8_0"},
-    {"multi-mimo-q6", "MiMo-V2.5-ASR Q6_K"},
-    {"multi-gpu-qwen3-1.7b-bf16", "Qwen3-ASR 1.7B BF16 (GPU)"},
-    {"multi-gpu-qwen3-1.7b-q8", "Qwen3-ASR 1.7B Q8_0 (GPU)"},
-    {"multi-gpu-qwen3-06b-bf16", "Qwen3-ASR 0.6B BF16 (GPU)"},
-    {"multi-gpu-qwen3-06b-q8", "Qwen3-ASR 0.6B Q8_0 (GPU)"},
-};
-
-struct ProviderEnumAnnotation : fcitx::EnumAnnotation {
-    void dumpDescription(fcitx::RawConfig &config) const {
-        fcitx::EnumAnnotation::dumpDescription(config);
-        int index = 0;
-        config.setValueByPath("Enum/" + std::to_string(index), "auto");
-        config.setValueByPath("EnumI18n/" + std::to_string(index), "自动（默认 CPU provider）");
-        ++index;
-        for (const auto &choice : providerChoices) {
-            config.setValueByPath("Enum/" + std::to_string(index), choice.id);
-            config.setValueByPath("EnumI18n/" + std::to_string(index), choice.label);
-            ++index;
-        }
-    }
-};
-
-using ProviderOption = fcitx::Option<std::string, fcitx::NoConstrain<std::string>,
-                                      fcitx::DefaultMarshaller<std::string>, ProviderEnumAnnotation>;
-
-void applyProviderList(const json &providers) {
-    if (!providers.is_array()) return;
-    std::vector<ProviderChoice> next;
-    for (const auto &provider : providers) {
-        if (!provider.is_object()) continue;
-        const std::string id = provider.value("id", "");
-        if (id.empty() || id == "auto") continue;
-        const std::string name = provider.value("name", id);
-        next.push_back({id, name.empty() ? id : name});
-    }
-    if (!next.empty()) providerChoices = std::move(next);
-}
-
+// All IME settings are edited exclusively in the unified local Web settings center
+// (`dsh-speech-ime-helper settings-web`), avoiding partial competing forms that could
+// overwrite fields stored in `~/.config/dsh-speech-ime/config.json`.
 FCITX_CONFIGURATION(
     DshSpeechImeConfig,
-    ProviderOption provider{this, "Provider", "Provider（下拉选择；自动=默认 CPU provider）", "auto"};
-    fcitx::Option<std::string> language{this, "Language", "语言（auto/zh/en）", "auto"};
-    fcitx::Option<std::string> hotkey{this, "Hotkey", "热键（如 Ctrl+Alt+Space）", "Ctrl+Alt+Space"};
-    fcitx::Option<bool> toggleMode{this, "ToggleMode", "按一下开始/停止（关闭=按住说话）", false};
-    fcitx::Option<bool> autoCommit{this, "AutoCommit", "自动上屏（关闭=预览确认）", true};
-    fcitx::Option<bool> vadAutoStop{this, "VadAutoStop", "静音自动停止", false};
-    fcitx::Option<std::string> hotwords{this, "Hotwords", "追加热词（逗号分隔）", ""};
-    fcitx::ExternalOption remoteSettings{this, "RemoteSettings", "遥控器设置…", "/usr/bin/dsh-speech-ime-helper settings-web"};
+    fcitx::ExternalOption settingsCenter{this, "SettingsCenter", "打开语音输入设置…", "/usr/bin/dsh-speech-ime-helper settings-web"};
 );
 
 class SpeechEngine : public fcitx::InputMethodEngine {
 public:
     explicit SpeechEngine(fcitx::Instance *instance) : instance_(instance) {
         const json settings = readSettings();
-        applySettingsToConfig(settings);
-        hotkey_ = Hotkey::parse(config_.hotkey.value());
+        if (settings.contains("hotkey") && settings["hotkey"].is_string()) {
+            hotkey_ = Hotkey::parse(settings["hotkey"].get<std::string>());
+        }
+        // The watcher runs after the active input method resolved the key, so a
+        // hotkey pressed while another IME (or the plain keyboard layout) is active
+        // would otherwise leak into the focused application. Claiming it here is what
+        // makes the global hotkey work from any input method (L-01).
         watch_ = instance_->watchEvent(
             fcitx::EventType::InputContextKeyEvent,
             fcitx::EventWatcherPhase::PostInputMethod,
             [this](fcitx::Event &event) {
                 auto &keyEvent = static_cast<fcitx::KeyEvent &>(event);
                 if (keyEvent.filtered()) return;
-                handleKey(keyEvent);
+                if (handleKey(keyEvent)) keyEvent.filterAndAccept();
             });
         retry_ = instance_->eventLoop().addTimeEvent(
             CLOCK_MONOTONIC,
@@ -263,6 +277,7 @@ public:
         if (watch_ != nullptr) watch_.reset();
         if (retry_ != nullptr) retry_.reset();
         if (io_) io_.reset();
+        preeditIc_.unwatch();
         if (fd_ >= 0) {
             ::close(fd_);
             fd_ = -1;
@@ -293,114 +308,57 @@ public:
     }
 
     void setConfig(const fcitx::RawConfig &raw) override {
+        // ExternalOption launches the unified settings page; never clobber IME config.json here.
         config_.load(raw, true);
-        hotkey_ = Hotkey::parse(config_.hotkey.value());
-        writeSettingsFromConfig();
-        reloadHelper();
     }
 
 private:
-    std::vector<std::string> splitHotwords(const std::string &text) {
-        std::vector<std::string> result;
-        std::stringstream stream(text);
-        std::string item;
-        while (std::getline(stream, item, ',')) {
-            const size_t begin = item.find_first_not_of(" \t\r\n");
-            const size_t end = item.find_last_not_of(" \t\r\n");
-            if (begin == std::string::npos) continue;
-            result.push_back(item.substr(begin, end - begin + 1));
-        }
-        return result;
-    }
-
-    void applySettingsToConfig(const json &settings) {
-        const auto stringValue = [&settings](const char *key, const std::string &fallback) {
-            return settings.contains(key) && settings[key].is_string()
-                ? settings[key].get<std::string>()
-                : fallback;
-        };
-        const auto boolValue = [&settings](const char *key, bool fallback) {
-            return settings.contains(key) && settings[key].is_boolean()
-                ? settings[key].get<bool>()
-                : fallback;
-        };
-        const std::string provider = stringValue("providerId", "");
-        config_.provider.setValue(provider.empty() ? "auto" : provider);
-        config_.language.setValue(stringValue("language", "auto"));
-        config_.hotkey.setValue(stringValue("hotkey", "Ctrl+Alt+Space"));
-        config_.toggleMode.setValue(stringValue("triggerMode", "hold") == "toggle");
-        config_.autoCommit.setValue(boolValue("autoCommit", true));
-        config_.vadAutoStop.setValue(boolValue("vadAutoStop", false));
-        std::string hotwords;
-        if (settings.contains("hotwords") && settings["hotwords"].is_array()) {
-            for (const auto &term : settings["hotwords"]) {
-                if (!term.is_string()) continue;
-                if (!hotwords.empty()) hotwords += ", ";
-                hotwords += term.get<std::string>();
+    void applyHotkeyFromSettings(const json &settingsObj) {
+        if (!settingsObj.is_object()) return;
+        if (settingsObj.contains("linuxHotkeySpec")) {
+            const auto parsed = Hotkey::fromSpec(settingsObj["linuxHotkeySpec"]);
+            if (parsed.has_value()) {
+                hotkey_ = *parsed;
+                return;
             }
         }
-        config_.hotwords.setValue(hotwords);
-    }
-
-    void writeSettingsFromConfig() {
-        try {
-            json settings = readSettings();
-            settings["schemaVersion"] = 1;
-            const std::string provider = config_.provider.value();
-            if (provider.empty() || provider == "auto") {
-                settings["providerId"] = nullptr;
-            } else {
-                settings["providerId"] = provider;
-            }
-            settings["language"] = config_.language.value();
-            settings["hotkey"] = config_.hotkey.value();
-            settings["triggerMode"] = config_.toggleMode.value() ? "toggle" : "hold";
-            settings["autoCommit"] = config_.autoCommit.value();
-            settings["vadAutoStop"] = config_.vadAutoStop.value();
-            settings["hotwords"] = splitHotwords(config_.hotwords.value());
-            const std::string path = settingsPath();
-            std::error_code error;
-            std::filesystem::create_directories(std::filesystem::path(path).parent_path(), error);
-            const std::string temporary = path + ".tmp";
-            {
-                std::ofstream output(temporary, std::ios::trunc);
-                if (!output.good()) return;
-                output << settings.dump(2) << "\n";
-            }
-            std::filesystem::rename(temporary, path, error);
-            if (error) {
-                std::filesystem::remove(path, error);
-                std::filesystem::rename(temporary, path, error);
-            }
-        } catch (...) {
-            std::cerr << "dsh-speech-ime: failed to save settings\n";
+        if (settingsObj.contains("hotkey") && settingsObj["hotkey"].is_string()) {
+            hotkey_ = Hotkey::parse(settingsObj["hotkey"].get<std::string>());
         }
-    }
-
-    void reloadHelper() {
-        if (!ensureHelper()) return;
-        writeJson({{"type", "reload"}});
     }
 
     bool handleKey(fcitx::KeyEvent &event) {
-        const fcitx::Key key = event.key();
+        // Normalize before matching so the left/right modifier variants and the
+        // X11 alias order (Alt+Ctrl vs Ctrl+Alt) compare symmetrically (L-05).
+        const fcitx::Key rawKey = event.key();
+        const fcitx::Key key = rawKey.normalize();
         const bool release = event.isRelease();
+        const fcitx::KeyStates modifiers = key.states() & kModifierMask;
+        const bool plainKey = (modifiers & kModifierMask) == fcitx::KeyStates{fcitx::KeyState::NoState};
+        const bool isConfirmKey =
+            key.sym() == FcitxKey_Return || key.sym() == FcitxKey_KP_Enter || key.sym() == FcitxKey_Escape;
 
         if (!release) {
-            if (state_ == "preview" && (key.sym() == FcitxKey_Return || key.sym() == FcitxKey_Escape)) {
-                sendTrigger(key.sym() == FcitxKey_Return ? "confirm" : "cancel");
+            // Confirmation only fires for a bare key: Ctrl+Enter and friends must keep
+            // reaching the application instead of being eaten as a preview decision.
+            if (state_ == "preview" && plainKey && isConfirmKey) {
+                sendTrigger(key.sym() == FcitxKey_Escape ? "cancel" : "confirm");
                 return true;
             }
-            if (state_ == "recording" && key.sym() == FcitxKey_Escape) {
+            if (state_ == "recording" && plainKey && key.sym() == FcitxKey_Escape) {
                 sendTrigger("cancel");
                 return true;
             }
-            if (key.sym() == hotkey_.sym && key.states().test(hotkey_.states)) {
-                if (key.states().test(fcitx::KeyState::Repeat)) {
+            if (hotkey_.matches(key)) {
+                // normalize() strips the Repeat bit, so look at the raw event state.
+                if (rawKey.states().test(fcitx::KeyState::Repeat)) {
+                    // Auto-repeat keeps the key claimed but must not re-fire press.
                     return true;
                 }
-                hotkeyDown_ = true;
-                sendTrigger("press");
+                if (!hotkeyDown_) {
+                    hotkeyDown_ = true;
+                    sendTrigger("press");
+                }
                 return true;
             }
             return false;
@@ -417,6 +375,7 @@ private:
     bool ensureHelper() {
         if (fd_ >= 0) return true;
         const std::string path = socketPath();
+        if (path.empty()) return false;
         int fd = ::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
         if (fd < 0) return false;
         sockaddr_un address{};
@@ -437,11 +396,16 @@ private:
         const int flags = ::fcntl(fd, F_GETFL, 0);
         if (flags >= 0) ::fcntl(fd, F_SETFL, flags | O_NONBLOCK);
         fd_ = fd;
+        writeQueue_.clear();
+        writeOffset_ = 0;
+        writeInterest_ = false;
         io_ = instance_->eventLoop().addIOEvent(
             fd_,
             fcitx::IOEventFlags{fcitx::IOEventFlag::In},
-            [this](fcitx::EventSourceIO *, int, fcitx::IOEventFlags) {
-                readFromHelper();
+            [this](fcitx::EventSourceIO *, int, fcitx::IOEventFlags flags) {
+                if (flags & fcitx::IOEventFlag::In) readFromHelper();
+                // A half-written line is finished here once the socket drains.
+                if (fd_ >= 0 && (flags & fcitx::IOEventFlag::Out)) flushWrites();
                 return true;
             });
         writeJson({{"type", "hello"}});
@@ -462,8 +426,12 @@ private:
 
     std::string overlayLockPath() {
         const std::string socket = socketPath();
+        // socketPath() is empty when the runtime directory failed its ownership check;
+        // returning an empty lock path keeps the precheck from writing ./overlay.lock.
+        if (socket.empty()) return std::string();
         const size_t slash = socket.find_last_of('/');
-        return (slash == std::string::npos ? std::string(".") : socket.substr(0, slash)) + "/overlay.lock";
+        if (slash == std::string::npos) return std::string();
+        return socket.substr(0, slash) + "/overlay.lock";
     }
 
     // Cheap equivalent of the Windows named-mutex precheck: the overlay holds an
@@ -471,6 +439,7 @@ private:
     // instead of starting a full Qt/Wayland process only to lose the lock race.
     bool overlayRunning() {
         const std::string path = overlayLockPath();
+        if (path.empty()) return false;
         const int fd = ::open(path.c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0600);
         if (fd < 0) return false;
         const bool locked = ::flock(fd, LOCK_EX | LOCK_NB) != 0;
@@ -515,18 +484,32 @@ private:
         reapMiddleChild(pid);
     }
 
+    // Full reset of every per-connection field. Leaving buffer_, writeQueue_ or
+    // state_ behind made the next connection parse stale bytes or resume a preview
+    // that no longer exists (L-05).
     void closeHelper() {
+        const bool hadPreedit = preeditShown_;
         if (io_) io_.reset();
         if (fd_ >= 0) {
             ::close(fd_);
             fd_ = -1;
         }
+        buffer_.clear();
+        writeQueue_.clear();
+        writeOffset_ = 0;
+        writeInterest_ = false;
+        state_ = "idle";
+        hotkeyDown_ = false;
+        pendingAction_.clear();
         // A reset means the helper exited or dropped the connection; allow the retry timer to
         // spawn a fresh helper instead of leaving the addon permanently disconnected.
         helperSpawned_ = false;
+        if (hadPreedit) clearPreedit();
+        preeditIc_.unwatch();
     }
 
     void readFromHelper() {
+        if (fd_ < 0) return;
         char buffer[4096];
         for (;;) {
             const ssize_t count = ::recv(fd_, buffer, sizeof(buffer), 0);
@@ -538,6 +521,7 @@ private:
                 closeHelper();
                 break;
             }
+            if (errno == EINTR) continue;
             if (errno == EAGAIN || errno == EWOULDBLOCK) break;
             closeHelper();
             break;
@@ -562,23 +546,15 @@ private:
         if (!message.is_object()) return;
         const std::string type = message.value("type", "");
         if (type == "hello") {
-            if (message.contains("providers")) applyProviderList(message["providers"]);
-            if (message.contains("settings") && message["settings"].is_object()
-                && message["settings"].contains("hotkey") && message["settings"]["hotkey"].is_string()) {
-                hotkey_ = Hotkey::parse(message["settings"]["hotkey"].get<std::string>());
-            }
+            if (message.contains("settings")) applyHotkeyFromSettings(message["settings"]);
             if (message.contains("state") && message["state"].is_string()) state_ = message["state"].get<std::string>();
             return;
         }
         if (type == "providers") {
-            if (message.contains("providers")) applyProviderList(message["providers"]);
             return;
         }
         if (type == "settings") {
-            if (message.contains("settings") && message["settings"].is_object()
-                && message["settings"].contains("hotkey") && message["settings"]["hotkey"].is_string()) {
-                hotkey_ = Hotkey::parse(message["settings"]["hotkey"].get<std::string>());
-            }
+            if (message.contains("settings")) applyHotkeyFromSettings(message["settings"]);
             return;
         }
         if (type == "state") {
@@ -617,18 +593,46 @@ private:
         writeJson({{"type", "trigger"}, {"action", action}});
     }
 
+    // The socket is non-blocking: a send() that hits EAGAIN used to drop the rest of
+    // the line, truncating JSON mid-object. Queue the remainder and ask the event loop
+    // for writability instead (L-05).
     void writeJson(const json &message) {
         if (fd_ < 0) return;
-        const std::string line = message.dump() + "\n";
-        size_t sent = 0;
-        while (sent < line.size()) {
-            const ssize_t count = ::send(fd_, line.data() + sent, line.size() - sent, MSG_NOSIGNAL);
+        writeQueue_.append(message.dump() + "\n");
+        flushWrites();
+    }
+
+    void flushWrites() {
+        if (fd_ < 0) return;
+        while (writeOffset_ < writeQueue_.size()) {
+            const ssize_t count = ::send(fd_, writeQueue_.data() + writeOffset_,
+                                         writeQueue_.size() - writeOffset_, MSG_NOSIGNAL);
             if (count <= 0) {
-                if (count < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) return;
+                if (count < 0 && errno == EINTR) continue;
+                if (count < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+                    pendingWriteRemainder();
+                    return;
+                }
+                writeQueue_.clear();
+                writeOffset_ = 0;
                 closeHelper();
                 return;
             }
-            sent += static_cast<size_t>(count);
+            writeOffset_ += static_cast<size_t>(count);
+        }
+        writeQueue_.clear();
+        writeOffset_ = 0;
+        if (writeInterest_) {
+            writeInterest_ = false;
+            if (io_) io_->setEvents(fcitx::IOEventFlags{fcitx::IOEventFlag::In});
+        }
+    }
+
+    void pendingWriteRemainder() {
+        if (writeInterest_) return;
+        writeInterest_ = true;
+        if (io_) {
+            io_->setEvents(fcitx::IOEventFlags{fcitx::IOEventFlag::In, fcitx::IOEventFlag::Out});
         }
     }
 
@@ -657,6 +661,7 @@ private:
         ic->inputPanel().setPreedit(fcitx::Text(text));
         ic->inputPanel().setClientPreedit(fcitx::Text(text));
         ic->updatePreedit();
+        preeditIc_ = ic->watch();
         preeditShown_ = true;
     }
 
@@ -676,13 +681,19 @@ private:
         ic->inputPanel().setClientPreedit(fcitx::Text(text));
         ic->updatePreedit();
         ic->updateUserInterface(fcitx::UserInterfaceComponent::InputPanel);
+        preeditIc_ = ic->watch();
         preeditShown_ = true;
         candidateShown_ = true;
     }
 
     void clearPreedit() {
         if (!preeditShown_) return;
-        auto *ic = context();
+        // Prefer the context that actually received the preedit: by the time the helper
+        // reports idle the user may already have focused another window, and clearing
+        // the most recent context would leave a stale status line behind (L-05).
+        auto *ic = preeditIc_.get();
+        if (ic == nullptr) ic = context();
+        preeditIc_.unwatch();
         preeditShown_ = false;
         if (ic == nullptr) return;
         if (candidateShown_) {
@@ -697,7 +708,8 @@ private:
 
     void commit(const std::string &text) {
         if (text.empty()) return;
-        auto *ic = context();
+        auto *ic = preeditIc_.get();
+        if (ic == nullptr) ic = context();
         if (ic == nullptr) return;
         ic->commitString(text);
     }
@@ -708,8 +720,14 @@ private:
     std::unique_ptr<fcitx::EventSourceIO> io_;
     std::unique_ptr<fcitx::EventSourceTime> retry_;
     std::unique_ptr<fcitx::HandlerTableEntry<fcitx::EventHandler>> watch_;
+    /** Context that owns the preedit we wrote; weak so a destroyed window is detected. */
+    fcitx::TrackableObjectReference<fcitx::InputContext> preeditIc_;
     int fd_ = -1;
     std::string buffer_;
+    /** Bytes accepted from send() but not yet written; never truncated mid-line. */
+    std::string writeQueue_;
+    size_t writeOffset_ = 0;
+    bool writeInterest_ = false;
     std::string state_ = "idle";
     std::string pendingAction_;
     bool hotkeyDown_ = false;

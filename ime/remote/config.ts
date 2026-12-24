@@ -7,7 +7,7 @@
  * user chooses one.
  */
 import { readFile, mkdir } from 'node:fs/promises'
-import { dirname } from 'node:path'
+import { dirname, join } from 'node:path'
 import { writeJsonState } from '../../src/engine/state-file.ts'
 import { imeConfigDirectory } from '../helper/settings.ts'
 import { normalizeAddress } from './host/core/address.ts'
@@ -78,7 +78,7 @@ export function remoteConfigPath(
   const directory = platform === process.platform
     ? imeConfigDirectory(environment)
     : imeConfigDirectory(environment, undefined, platform)
-  return `${directory}/remote.json`
+  return join(directory, 'remote.json')
 }
 
 /** Fresh settings with all keys left to the system. */

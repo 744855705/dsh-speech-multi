@@ -13,6 +13,7 @@ import { basename, dirname, join } from 'node:path'
 import type { Config } from '../config.ts'
 import { acquirePrepareLock } from '../engine/prepare-lock.ts'
 import { assetFor, type AssetManifest } from '../runtime/assets.ts'
+import type { DownloadProgress } from '../runtime/download.ts'
 import { fetchArchive } from '../runtime/prepare.ts'
 import { extractZip } from '../runtime/zip.ts'
 import { amdGpuTargets, cudaArchitecture, type GpuBackend } from './backend.ts'
@@ -100,6 +101,8 @@ export interface BuildInput {
   readonly signal: AbortSignal
   /** Reports a human-readable step, so the settings page can show what is happening. */
   readonly onStep?: ((step: string) => void) | undefined
+  /** Reports download bytes while fetching the runtime archive. */
+  readonly onDownload?: ((progress: DownloadProgress) => void) | undefined
   /** Reports something the user should know about but which did not stop the build. */
   readonly onNotice?: ((message: string) => void) | undefined
 }
@@ -547,6 +550,7 @@ async function compileRuntime(input: BuildInput): Promise<string> {
       signal: input.signal,
       progressIntervalMs: input.config.progressIntervalMs,
       segments: input.config.downloadSegments,
+      ...input.onDownload === undefined ? {} : { onProgress: input.onDownload },
     }, LLAMA_SOURCE_ARCHIVE, record)
     input.onStep?.('extract')
     await rm(source, { recursive: true, force: true })
@@ -597,7 +601,7 @@ async function compileRuntime(input: BuildInput): Promise<string> {
     ...BACKEND_FLAGS[input.backend],
     ...platform.configureArguments({
       backend: input.backend,
-      amdTargets: amdGpuTargets(platform, input.deviceName),
+      amdTargets: input.backend === 'hip' ? amdGpuTargets(platform, input.deviceName) : undefined,
       hipcc: hipCompiler(platform),
       cudaArchitecture: input.backend === 'cuda' ? cudaArchitecture() : undefined,
       msvc: environment !== undefined,

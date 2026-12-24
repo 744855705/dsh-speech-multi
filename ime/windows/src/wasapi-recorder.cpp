@@ -1,16 +1,24 @@
 /*
  * WASAPI recorder for the Windows IME helper.
  *
- * Captures the default capture endpoint in shared mode, asking Windows for 16 kHz mono PCM16
- * (AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM does the device-format conversion), and writes a standard
- * RIFF/WAVE file. The Node helper stops it by writing "stop\n" on stdin so the file is always
- * finalized before the process exits.
+ * Captures a capture endpoint in shared mode, asking Windows for 16 kHz mono PCM16
+ * (AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM does the device-format conversion), and writes a
+ * standard RIFF/WAVE file. The Node helper stops it by writing "stop" + newline on stdin so the
+ * file is always finalized before the process exits.
+ *
+ * Two extra command lines back the shared settings page: --list-devices prints the active capture
+ * endpoints as JSON so the user can pick a microphone, and --device <id> opens that endpoint
+ * instead of the system default.
  */
 #define NOMINMAX
 #include <windows.h>
 #include <shellapi.h>
 #include <mmdeviceapi.h>
 #include <audioclient.h>
+#include <propidl.h>
+#include <propsys.h>
+#include <initguid.h>
+#include <functiondiscoverykeys_devpkey.h>
 
 #include <atomic>
 #include <cstdint>
@@ -60,7 +68,9 @@ void writeHeader(FILE *file) {
 
 void finalizeHeader(FILE *file) {
     const long position = std::ftell(file);
-    if (position < 8) return;
+    // The data chunk starts at byte 44. A file shorter than the header never got a single packet,
+    // and the old "< 8" guard let "position - 44" wrap around into a huge unsigned data size.
+    if (position < 44) return;
     const uint32_t dataBytes = static_cast<uint32_t>(position - 44);
     std::fseek(file, 4, SEEK_SET);
     writeU32(file, dataBytes + 36);
@@ -77,6 +87,45 @@ std::wstring wideArgument(const char *argument) {
     MultiByteToWideChar(CP_UTF8, 0, argument, -1, value.data(), size);
     value.resize(static_cast<size_t>(size - 1));
     return value;
+}
+
+std::string utf8FromWide(const std::wstring &value) {
+    if (value.empty()) return {};
+    const int size = WideCharToMultiByte(CP_UTF8, 0, value.data(), static_cast<int>(value.size()),
+                                        nullptr, 0, nullptr, nullptr);
+    if (size <= 0) return {};
+    std::string out(static_cast<size_t>(size), '\0');
+    WideCharToMultiByte(CP_UTF8, 0, value.data(), static_cast<int>(value.size()), out.data(), size,
+                        nullptr, nullptr);
+    return out;
+}
+
+/** Escape one UTF-8 string for a JSON string literal (the device list is parsed by JSON.parse). */
+std::string jsonEscape(const std::string &value) {
+    std::string out;
+    out.reserve(value.size() + 8);
+    for (const char raw : value) {
+        const unsigned char code = static_cast<unsigned char>(raw);
+        switch (code) {
+            case '"': out += "\\\""; break;
+            case '\\': out += "\\\\"; break;
+            case '\b': out += "\\b"; break;
+            case '\f': out += "\\f"; break;
+            case '\n': out += "\\n"; break;
+            case '\r': out += "\\r"; break;
+            case '\t': out += "\\t"; break;
+            default:
+                if (code < 0x20) {
+                    char escaped[8]{};
+                    std::snprintf(escaped, sizeof(escaped), "\\u%04x", static_cast<unsigned int>(code));
+                    out += escaped;
+                } else {
+                    out.push_back(raw);
+                }
+                break;
+        }
+    }
+    return out;
 }
 
 void readStdin() {
@@ -122,20 +171,106 @@ FILE *openOutput(const std::wstring &path) {
 #endif
 }
 
+/** Friendly name from the endpoint property store; empty when the device does not expose one. */
+std::string friendlyName(IMMDevice *device) {
+    if (device == nullptr) return {};
+    IPropertyStore *store = nullptr;
+    if (FAILED(device->OpenPropertyStore(STGM_READ, &store)) || store == nullptr) return {};
+    PROPVARIANT value{};   // zero-initialised == PropVariantInit()
+    std::string label;
+    if (SUCCEEDED(store->GetValue(PKEY_Device_FriendlyName, &value))
+        && value.vt == VT_LPWSTR && value.pwszVal != nullptr) {
+        label = utf8FromWide(std::wstring(value.pwszVal));
+    }
+    PropVariantClear(&value);
+    store->Release();
+    return label;
+}
+
+/** Print the active capture endpoints as a JSON array, default endpoint flagged. */
+int listDevices() {
+    IMMDeviceEnumerator *enumerator = nullptr;
+    HRESULT hr = CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL,
+                                 IID_PPV_ARGS(&enumerator));
+    if (FAILED(hr) || enumerator == nullptr) return fail("cannot create the audio device enumerator");
+
+    std::string defaultId;
+    IMMDevice *defaultDevice = nullptr;
+    if (SUCCEEDED(enumerator->GetDefaultAudioEndpoint(eCapture, eConsole, &defaultDevice))
+        && defaultDevice != nullptr) {
+        LPWSTR wideId = nullptr;
+        if (SUCCEEDED(defaultDevice->GetId(&wideId)) && wideId != nullptr) {
+            defaultId = utf8FromWide(std::wstring(wideId));
+            CoTaskMemFree(wideId);
+        }
+        defaultDevice->Release();
+    }
+
+    IMMDeviceCollection *collection = nullptr;
+    hr = enumerator->EnumAudioEndpoints(eCapture, DEVICE_STATE_ACTIVE, &collection);
+    if (FAILED(hr) || collection == nullptr) {
+        enumerator->Release();
+        return fail("cannot enumerate the active capture endpoints");
+    }
+    UINT count = 0;
+    if (FAILED(collection->GetCount(&count))) count = 0;
+
+    std::string json = "[";
+    for (UINT index = 0; index < count; ++index) {
+        IMMDevice *device = nullptr;
+        if (FAILED(collection->Item(index, &device)) || device == nullptr) continue;
+        std::string id;
+        LPWSTR wideId = nullptr;
+        if (SUCCEEDED(device->GetId(&wideId)) && wideId != nullptr) {
+            id = utf8FromWide(std::wstring(wideId));
+            CoTaskMemFree(wideId);
+        }
+        if (!id.empty()) {
+            std::string label = friendlyName(device);
+            if (label.empty()) label = "麦克风 " + std::to_string(static_cast<unsigned long long>(index) + 1ULL);
+            if (json.size() > 1) json += ",";
+            json += "{\"id\":\"" + jsonEscape(id) + "\",\"label\":\"" + jsonEscape(label)
+                + "\",\"isDefault\":" + (id == defaultId ? "true" : "false") + "}";
+        }
+        device->Release();
+    }
+    collection->Release();
+    enumerator->Release();
+
+    json += "]\n";
+    std::fwrite(json.data(), 1, json.size(), stdout);
+    std::fflush(stdout);
+    return 0;
+}
+
 } // namespace
 
 int main() {
     int argc = 0;
     LPWSTR *arguments = CommandLineToArgvW(GetCommandLineW(), &argc);
+    if (arguments == nullptr) return fail("cannot read the command line");
     std::wstring output;
-    for (int i = 1; i + 1 < argc; ++i) {
-        if (std::wstring(arguments[i]) == L"--output") {
-            output = arguments[i + 1];
-            ++i;
+    std::wstring deviceId;
+    bool listRequested = false;
+    for (int i = 1; i < argc; ++i) {
+        const std::wstring argument(arguments[i]);
+        if (argument == L"--output" && i + 1 < argc) {
+            output = arguments[++i];
+        } else if (argument == L"--device" && i + 1 < argc) {
+            deviceId = arguments[++i];
+        } else if (argument == L"--list-devices") {
+            listRequested = true;
         }
     }
-    if (arguments != nullptr) LocalFree(arguments);
-    if (output.empty()) return fail("usage: wasapi-recorder --output <file.wav>");
+    LocalFree(arguments);
+
+    if (listRequested) {
+        const HRESULT initialized = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+        const int code = listDevices();
+        if (SUCCEEDED(initialized)) CoUninitialize();
+        return code;
+    }
+    if (output.empty()) return fail("usage: wasapi-recorder [--device <id>] --output <file.wav>");
 
     FILE *file = openOutput(output);
     if (file == nullptr) return fail("cannot open output WAV");
@@ -157,8 +292,16 @@ int main() {
     do {
         hr = CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL, IID_PPV_ARGS(&enumerator));
         if (FAILED(hr)) { exitCode = fail("CoCreateInstance(MMDeviceEnumerator) failed"); break; }
-        hr = enumerator->GetDefaultAudioEndpoint(eCapture, eConsole, &device);
-        if (FAILED(hr)) { exitCode = fail("no default capture endpoint"); break; }
+        if (!deviceId.empty()) {
+            hr = enumerator->GetDevice(deviceId.c_str(), &device);
+            if (FAILED(hr) || device == nullptr) {
+                exitCode = fail("cannot open the capture device requested by --device");
+                break;
+            }
+        } else {
+            hr = enumerator->GetDefaultAudioEndpoint(eCapture, eConsole, &device);
+            if (FAILED(hr) || device == nullptr) { exitCode = fail("no default capture endpoint"); break; }
+        }
         hr = device->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr, reinterpret_cast<void **>(&client));
         if (FAILED(hr)) { exitCode = fail("IAudioClient activation failed"); break; }
 
@@ -186,7 +329,7 @@ int main() {
         while (!stopRequested) {
             UINT32 packet = 0;
             hr = capture->GetNextPacketSize(&packet);
-            if (FAILED(hr)) break;
+            if (FAILED(hr)) { exitCode = fail("IAudioCaptureClient::GetNextPacketSize failed"); break; }
             if (packet == 0) {
                 Sleep(10);
                 continue;
@@ -195,13 +338,16 @@ int main() {
             UINT32 frames = 0;
             DWORD flags = 0;
             hr = capture->GetBuffer(&data, &frames, &flags, nullptr, nullptr);
-            if (FAILED(hr)) break;
+            if (FAILED(hr)) { exitCode = fail("IAudioCaptureClient::GetBuffer failed"); break; }
             if (flags & AUDCLNT_BUFFERFLAGS_SILENT) {
                 std::vector<unsigned char> silence(static_cast<size_t>(frames) * 2, 0);
                 std::fwrite(silence.data(), 1, silence.size(), file);
             } else if (data != nullptr && frames > 0) {
                 std::fwrite(data, 1, static_cast<size_t>(frames) * 2, file);
             }
+            // The Node helper watches the growing WAV for vadAutoStop, so every packet must reach
+            // the disk now instead of waiting for the stdio buffer to fill up.
+            std::fflush(file);
             capture->ReleaseBuffer(frames);
         }
         stopRequested = true;

@@ -3,16 +3,21 @@
 # `node ime/build-linux-package.mjs` and never runs an installer against the live system.
 pkgname=dsh-speech-ime
 pkgver=0.1.0
-pkgrel=5
+pkgrel=6
 pkgdesc="System voice input and floating microphone for fcitx5 backed by the dsh-speech-multi engine"
 arch=('x86_64')
 url="https://github.com/744855705/dsh-speech-multi"
 license=('Apache-2.0')
-depends=('fcitx5' 'nlohmann-json' 'qt6-base' 'layer-shell-qt')
-optdepends=('ibus: GNOME support (Phase 4)'
-            'zenity: settings dialogs on non-KDE desktops'
-            'kdialog: settings dialogs on KDE')
-makedepends=('cmake' 'gcc' 'nodejs' 'pnpm')
+# Runtime: fcitx5 + Qt6 libraries, xdg-utils for 打开配置目录, libnotify for tray
+# notifications, python for the IBus frontend. nlohmann-json is header-only and only
+# used while compiling, so it belongs in makedepends (L-09).
+depends=('fcitx5' 'qt6-base' 'xdg-utils' 'libnotify' 'python')
+optdepends=('pipewire: 麦克风录音（PipeWire）'
+            'pulseaudio: 麦克风录音（PulseAudio）'
+            'alsa-utils: 麦克风录音（ALSA）'
+            'ibus: GNOME 桌面输入法前端'
+            'layer-shell-qt: Wayland 悬浮窗与右键菜单（可选，缺失时退回 X11 窗口）')
+makedepends=('cmake' 'gcc' 'nodejs' 'pnpm' 'nlohmann-json')
 source=()
 
 build() {

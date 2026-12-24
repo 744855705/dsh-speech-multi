@@ -7,8 +7,9 @@
  * server object, and the registry decides which one is currently allowed to hold the GPU.
  */
 import { spawn, type ChildProcess } from 'node:child_process'
-import { delimiter, dirname } from 'node:path'
-import { freePort } from '../gpu/server.ts'
+import type { Config } from '../config.ts'
+import { hostProfile } from '../gpu/host.ts'
+import { freePort, waitServerReady } from '../gpu/server.ts'
 import type { MimoPaths } from './spec.ts'
 
 /** How long a server may take to load the model and answer its health endpoint. */
@@ -81,11 +82,9 @@ export function serverArguments(paths: MimoPaths, port: number, threads: number)
  * @param binary - CrispASR executable path.
  * @returns environment additions.
  */
-export function runtimeEnvironment(binary: string): Record<string, string> {
-  const directory = dirname(binary)
-  const key = process.platform === 'win32' ? 'PATH' : process.platform === 'darwin' ? 'DYLD_LIBRARY_PATH' : 'LD_LIBRARY_PATH'
-  const current = process.env[key]
-  return { [key]: current === undefined || current.length === 0 ? directory : `${directory}${delimiter}${current}` }
+export function runtimeEnvironment(binary: string,
+  config?: Pick<Config, 'gpuRuntimeDir' | 'gpuToolchainRoot'> | undefined): Record<string, string> {
+  return hostProfile(config).libraryEnvironment(binary)
 }
 
 /**
@@ -102,26 +101,6 @@ export function transcriptionText(payload: unknown): string {
   if (text === undefined) return ''
   if (typeof text !== 'string') throw new Error('speech-multi CrispASR server returned a non-string text field')
   return text
-}
-
-/**
- * Wait until the server reports itself healthy.
- * @param port - port to probe.
- * @param deadline - epoch milliseconds after which the wait fails.
- * @returns true when the server answered 200 before the deadline.
- */
-async function serverReady(port: number, deadline: number): Promise<boolean> {
-  while (Date.now() < deadline) {
-    try {
-      const response = await fetch(`http://127.0.0.1:${port}/health`, { signal: AbortSignal.timeout(1000) })
-      await response.text().catch(() => '')
-      if (response.ok) return true
-    } catch {
-      // Not accepting yet, or still loading.
-    }
-    await new Promise((resolve) => setTimeout(resolve, 100))
-  }
-  return false
 }
 
 /** One resident CrispASR server. */
@@ -218,7 +197,7 @@ export class CrispServer {
     child.stderr?.on('data', collect)
     const deadline = Date.now() + START_TIMEOUT_MS
     const ready = Promise.race([
-      serverReady(port, deadline),
+      waitServerReady(port, deadline, signal),
       exited.then(() => false),
       failed,
     ])
@@ -226,6 +205,7 @@ export class CrispServer {
     if (!ok) {
       const reason = this.tail.trim().split('\n').slice(-4).join(' | ')
       await this.stop()
+      if (signal.aborted) throw (signal.reason instanceof Error ? signal.reason : new Error('speech-multi CrispASR server startup cancelled'))
       throw new Error(`speech-multi CrispASR server did not become ready: ${reason.slice(-400)}`)
     }
     this.portNumber = port

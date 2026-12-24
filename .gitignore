@@ -4,6 +4,8 @@ node_modules/
 *.tgz
 .dsh/
 .dsh-code-index/
+.tasks/
+.agents/
 mimo-v2.5-asr-gguf/
 ime/dist/
 ime/windows/dist/

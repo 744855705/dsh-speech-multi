@@ -42,26 +42,10 @@ function packageRoot(): string {
 /** Where the compiled helper sits, relative to the package root. */
 const BUILT_HELPER = join(packageRoot(), 'build', 'darwin', 'g9n9n-helper')
 
-/**
- * The helper to run, overridable for tests.
- *
- * The protocol this module speaks — ready, ended, error, a death after ready — is
- * the part that breaks silently, and it can only be exercised against a process
- * that speaks it. Pointing this at a script is how the framing and the ordering
- * are tested without a Bluetooth remote; the shipped build never sets it.
- */
-const HELPER_PATH = process.env.G9N9N_HELPER_PATH ?? BUILT_HELPER
-
-/**
- * A program that runs the helper path, for tests.
- *
- * The tests substitute the compiled helper with a script so they can drive its protocol
- * without a Bluetooth remote. On macOS a script runs by its shebang, but Windows cannot
- * execute one that way — `spawn` fails with EFTYPE — so the suite could not run there at
- * all. This says what should interpret the substituted path; the shipped build never sets
- * it, and without it the helper is spawned exactly as before.
- */
-const HELPER_PREFIX = process.env.G9N9N_HELPER_PREFIX
+function currentHelperPath(): string {
+  const override = process.env.G9N9N_HELPER_PATH?.trim()
+  return override !== undefined && override.length > 0 ? override : BUILT_HELPER
+}
 
 /**
  * What to spawn for one helper run.
@@ -69,8 +53,10 @@ const HELPER_PREFIX = process.env.G9N9N_HELPER_PREFIX
  * @returns the command and its arguments, with the test prefix applied when one is set.
  */
 function invocation(args: readonly string[]): { command: string; argv: string[] } {
-  if (HELPER_PREFIX === undefined) return { command: HELPER_PATH, argv: [...args] }
-  return { command: HELPER_PREFIX, argv: [HELPER_PATH, ...args] }
+  const path = currentHelperPath()
+  const prefix = process.env.G9N9N_HELPER_PREFIX?.trim()
+  if (prefix === undefined || prefix.length === 0) return { command: path, argv: [...args] }
+  return { command: prefix, argv: [path, ...args] }
 }
 
 /** How long a helper may take to report itself ready. */
@@ -104,7 +90,7 @@ export interface HelperProcess {
  * @returns the absolute path, whether or not it exists.
  */
 export function helperPath(): string {
-  return HELPER_PATH
+  return currentHelperPath()
 }
 
 /**
@@ -117,13 +103,14 @@ export function helperPath(): string {
  * @returns the reason, or null when the helper is present and runnable.
  */
 export function helperProblem(): string | null {
-  if (!existsSync(HELPER_PATH)) {
+  const path = currentHelperPath()
+  if (!existsSync(path)) {
     return 'the macOS helper is not built; run node ime/scripts/build-darwin-helper.mjs (needs the Xcode command line tools)'
   }
   try {
-    accessSync(HELPER_PATH, constants.X_OK)
+    accessSync(path, constants.X_OK)
   } catch {
-    return `${HELPER_PATH} is not executable; run node ime/scripts/build-darwin-helper.mjs to rebuild it`
+    return `${path} is not executable; run node ime/scripts/build-darwin-helper.mjs to rebuild it`
   }
   return null
 }

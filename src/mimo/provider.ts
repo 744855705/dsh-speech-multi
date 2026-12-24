@@ -24,12 +24,12 @@ import type { AssetManifest } from '../runtime/assets.ts'
 import { decodeWave } from '../runtime/wav.ts'
 import { detectGpu } from '../gpu/backend.ts'
 import { hostProfile } from '../gpu/host.ts'
-import { persistResidentServers, releaseAll, reserveGpu, touchGpu } from '../gpu/registry.ts'
+import { activeGpu, persistResidentServers, releaseAll, reserveGpu, touchGpu } from '../gpu/registry.ts'
 import { ensureCrispBinary, supportsCrispSourceBuild } from './build.ts'
 import { ensureMimoModels } from './files.ts'
 import { CrispServer, runtimeEnvironment } from './server.ts'
 import { MIMO_LANGUAGES, mimoLanguage, mimoPaths, type MimoModelSpec } from './spec.ts'
-import { InsufficientVramError, reserveVram } from '../engine/gpu-ledger.ts'
+import { InsufficientVramError, releaseVram, reserveVram, vramReservationOf } from '../engine/gpu-ledger.ts'
 
 /** Info the settings page renders for one MiMo variant. */
 export function mimoProviderInfo(spec: MimoModelSpec): SpeechProviderInfo {
@@ -38,6 +38,12 @@ export function mimoProviderInfo(spec: MimoModelSpec): SpeechProviderInfo {
     name: spec.displayName,
     location: 'host-local',
     languages: [...MIMO_LANGUAGES],
+    setupEstimate: {
+      recommendedDiskBytes: spec.requiredBytes,
+      expectedMemoryBytes: spec.requiredBytes,
+      minimumMinutes: 5,
+      maximumMinutes: 45,
+    },
   }
 }
 
@@ -273,22 +279,26 @@ export class MimoProvider implements SpeechPreparation {
     const call = withDeadline(signal, this.config.inferenceTimeoutMs)
     try {
       const capacity = await this.resolveCapacity()
-      const reservation = await reserveVram(this.config.dataRoot, {
-        providerId: this.spec.id,
-        bytes: this.spec.requiredBytes,
-        capacityBytes: capacity,
-      })
+      const existingReservation = await vramReservationOf(this.config.dataRoot, this.spec.id)
+      const alreadyReserved = activeGpu(this.config.dataRoot) === this.spec.id && existingReservation?.pid === process.pid
+      const reservation = alreadyReserved
+        ? undefined
+        : await reserveVram(this.config.dataRoot, {
+          providerId: this.spec.id,
+          bytes: this.spec.requiredBytes,
+          capacityBytes: capacity,
+        })
       const lease = await reserveGpu(this.config.dataRoot, this.spec.id, () => new CrispServer({
         binary: paths.binary,
         paths,
         threads: this.config.threads,
-        environment: runtimeEnvironment(paths.binary),
+        environment: runtimeEnvironment(paths.binary, this.config),
         onStopped: async () => {
-          await reservation.release()
+          await releaseVram(this.config.dataRoot, this.spec.id)
         },
         onLog: (line) => this.ctx.logger.debug?.(`speech-multi ${this.spec.id}: ${line}`),
       }), this.config.idleTimeoutMs, this.config.keepAliveSeconds).catch(async (error: unknown) => {
-        await reservation.release()
+        await reservation?.release()
         throw error
       })
       try {
@@ -300,7 +310,10 @@ export class MimoProvider implements SpeechPreparation {
         const text = trimShortTrailingMarks(sanitize(raw))
         const verdict = checkTranscript({ text, audioSeconds: wave.seconds, speechSeconds: wave.seconds })
         if (!verdict.ok) {
-          this.ctx.logger.warn(`speech-multi mimo ${this.spec.id} rejected a transcript: ${verdict.detail}`)
+          this.ctx.logger.warn(`speech-multi mimo ${this.spec.id} rejected a transcript (${verdict.check}): ${verdict.detail}`)
+          if (verdict.check === 'marker' || verdict.check === 'repetition') {
+            throw new Error(`speech-multi rejected the ${this.spec.id} transcript (${verdict.check}): ${verdict.detail}`)
+          }
         }
         return { text, audioSeconds: wave.seconds, inferenceSeconds: (Date.now() - started) / 1000 }
       } finally {
@@ -328,6 +341,12 @@ export class MimoProvider implements SpeechPreparation {
     return device.vramBytes
   }
 
+  /** Stop the resident GPU server and clear its VRAM reservation. */
+  async unload(): Promise<void> {
+    await releaseAll(this.config.dataRoot)
+    await releaseVram(this.config.dataRoot, this.spec.id)
+  }
+
   /** Settle queued work; the resident server is stopped by the shared GPU registry. */
   async dispose(): Promise<void> {
     this.listeners.clear()
@@ -336,5 +355,7 @@ export class MimoProvider implements SpeechPreparation {
     running?.abort.abort()
     await running?.task.catch(() => undefined)
     await this.tail
+    await releaseAll(this.config.dataRoot).catch(() => undefined)
+    await releaseVram(this.config.dataRoot, this.spec.id).catch(() => undefined)
   }
 }

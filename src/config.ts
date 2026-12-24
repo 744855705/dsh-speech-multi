@@ -65,13 +65,13 @@ export interface Config {
   deviceTier: DeviceTierChoice
   /** CPU intra-operation threads handed to every worker. */
   threads: number
-  /** Silero speech probability threshold. */
   /** Extra hotwords appended to the built-in list. */
   hotwords: string[]
   /** Turns the hotword list off without losing it. */
   hotwordsEnabled: boolean
   /** Families that receive the hotword list. */
   hotwordsModels: string[]
+  /** Speech probability threshold for voice-activity detection. */
   vadThreshold: number
   /** Silence that separates two speech regions. */
   minSilenceSeconds: number
@@ -266,13 +266,9 @@ export const Config: z<Partial<Config>, Config> = z.object({
 export function validateConfig(config: Config): void {
   // A relative path would resolve against wherever the engine was started, which is not a place the
   // user chose; the runtime and the data directory both have to be named outright.
-  for (const path of [config.dataRoot, config.lockFile, config.gpuRuntimeDir, config.gpuBinary,
-    config.mimoBinary, config.mimoLocalRoot]
+  for (const path of [config.dataRoot, config.lockFile, config.gpuLocalRoot, config.gpuRuntimeDir,
+    config.gpuToolchainRoot, config.gpuBinary, config.mimoBinary, config.mimoLocalRoot]
     .filter((value): value is string => value !== undefined)) {
-    if (!isAbsolute(path)) throw new Error(`speech-multi paths must be absolute: ${path}`)
-  }
-
-  for (const path of [config.dataRoot, config.lockFile]) {
     if (!isAbsolute(path)) throw new Error(`speech-multi paths must be absolute: ${path}`)
   }
   const known = new Set<string>(modelIds())

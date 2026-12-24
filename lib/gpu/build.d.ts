@@ -1,5 +1,6 @@
 import type { Config } from '../config.ts';
 import { type AssetManifest } from '../runtime/assets.ts';
+import type { DownloadProgress } from '../runtime/download.ts';
 import { type GpuBackend } from './backend.ts';
 import { type PlatformProfile } from './platform.ts';
 /** Pinned runtime source, published beside the models. */
@@ -43,6 +44,8 @@ export interface BuildInput {
     readonly signal: AbortSignal;
     /** Reports a human-readable step, so the settings page can show what is happening. */
     readonly onStep?: ((step: string) => void) | undefined;
+    /** Reports download bytes while fetching the runtime archive. */
+    readonly onDownload?: ((progress: DownloadProgress) => void) | undefined;
     /** Reports something the user should know about but which did not stop the build. */
     readonly onNotice?: ((message: string) => void) | undefined;
 }

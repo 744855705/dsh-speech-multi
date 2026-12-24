@@ -87,24 +87,41 @@ export async function freePort(): Promise<number> {
 }
 
 /**
- * Wait until the server reports itself healthy.
+ * Wait until the server reports itself healthy, cancelling immediately if `signal` aborts.
  *
  * The listener accepts connections well before the weights are on the device: `/health` answers 503
  * while the model loads, so a plain TCP probe would hand a request to a server that cannot serve it.
  * @param port - port to probe.
  * @param deadline - epoch milliseconds after which the wait fails.
+ * @param signal - optional caller cancellation.
  * @returns true when the server answered 200 before the deadline.
  */
-async function serverReady(port: number, deadline: number): Promise<boolean> {
-  while (Date.now() < deadline) {
+export async function waitServerReady(port: number, deadline: number, signal?: AbortSignal | undefined): Promise<boolean> {
+  const aborted = (): boolean => signal?.aborted === true
+  while (Date.now() < deadline && !aborted()) {
     try {
-      const response = await fetch(`http://127.0.0.1:${port}/health`, { signal: AbortSignal.timeout(1000) })
+      const probeSignal = signal === undefined
+        ? AbortSignal.timeout(1000)
+        : AbortSignal.any([signal, AbortSignal.timeout(1000)])
+      const response = await fetch(`http://127.0.0.1:${port}/health`, { signal: probeSignal })
       await response.text().catch(() => '')
       if (response.ok) return true
     } catch {
+      if (aborted()) return false
       // Not accepting yet, or still loading.
     }
-    await new Promise((resolve) => setTimeout(resolve, 100))
+    if (aborted()) return false
+    await new Promise<void>((resolve) => {
+      const timer = setTimeout(() => {
+        signal?.removeEventListener('abort', onAbort)
+        resolve()
+      }, 100)
+      const onAbort = (): void => {
+        clearTimeout(timer)
+        resolve()
+      }
+      signal?.addEventListener('abort', onAbort, { once: true })
+    })
   }
   return false
 }
@@ -170,6 +187,9 @@ export class LlamaServer {
       '--port', String(port),
       '-ngl', '99',
       '-c', String(CONTEXT_LONG),
+      // llama.cpp sizes itself for four concurrent clients unless told otherwise. A local
+      // dictation has one speaker, so the platform names the count it wants.
+      '--parallel', String(this.options.tuning?.parallel ?? 2),
       '-t', String(this.options.threads),
       '--no-webui',
       // Driver quirks are the platform's business: only one that needs them supplies them, so the
@@ -200,17 +220,18 @@ export class LlamaServer {
     child.stderr?.on('data', collect)
     const deadline = Date.now() + START_TIMEOUT_MS
     const ready = Promise.race([
-      serverReady(port, deadline),
+      waitServerReady(port, deadline, signal),
       exited.then(() => false),
     ])
     const ok = await ready
     if (!ok) {
       const reason = this.tail.trim().split('\n').slice(-3).join(' | ')
       await this.stop()
+      if (signal.aborted) throw (signal.reason instanceof Error ? signal.reason : new Error('speech-multi llama-server startup cancelled'))
       throw new Error(`speech-multi llama-server did not become ready: ${reason.slice(-400)}`)
     }
     this.portNumber = port
-    const props = await fetch(`http://127.0.0.1:${port}/props`).then(async (response) => await response.json()).catch(() => undefined)
+    const props = await fetch(`http://127.0.0.1:${port}/props`, { signal }).then(async (response) => await response.json()).catch(() => undefined)
     const marker = (props as { media_marker?: unknown } | undefined)?.media_marker
     if (typeof marker !== 'string' || marker.length === 0) {
       await this.stop()

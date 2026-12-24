@@ -39,6 +39,11 @@ const GUID kProfileGuid = {0x8a3f1c64, 0x7b90, 0x4d12, {0xa4, 0x1e, 0x5c, 0x9d, 
 const CLSID kClsidInputProcessorProfiles = {0x33c53a50, 0xf456, 0x4884, {0xb0, 0x49, 0x85, 0xfd, 0x64, 0x3e, 0xcf, 0xed}};
 const CLSID kClsidCategoryMgr = {0xa4b544a1, 0x438d, 0x4b41, {0x93, 0x25, 0x86, 0x95, 0x23, 0xe2, 0xd6, 0xc7}};
 const GUID kGuidTfcatTipKeyboard = {0x34745c63, 0xb2f0, 0x4784, {0x8b, 0x67, 0x5e, 0x12, 0xc8, 0x70, 0x1a, 0x31}};
+// Category GUIDs that older SDK/Wine header sets do not define. Registering the immersive
+// (UWP / modern application) and systray support categories is what makes this text service
+// usable in WinUI/UWP hosts and visible in the language bar; keybd category alone is desktop-only.
+const GUID kGuidTfcatTipcapImmersiveSupport = {0x13a016df, 0x560b, 0x46cd, {0x94, 0x7a, 0x4c, 0x3a, 0xf1, 0xe0, 0xe3, 0x5d}};
+const GUID kGuidTfcatTipcapSystraySupport = {0x25504fb4, 0x7bab, 0x4bc1, {0x9c, 0x69, 0xcf, 0x81, 0x89, 0x0f, 0x0e, 0xf5}};
 
 HINSTANCE gInstance = nullptr;
 volatile LONG gObjectCount = 0;
@@ -308,13 +313,21 @@ private:
     }
 
     void tryConnect() {
-        if (pipe_ != INVALID_HANDLE_VALUE) return;
+        if (pipe_ != INVALID_HANDLE_VALUE || connecting_) return;
+        // Re-entrancy guard: connecting reports focus, which writes a line, which used to call
+        // back into tryConnect(). Together with the "never connect from writeLine()" rule below
+        // this breaks the tryConnect -> refreshFocus -> sendFocus -> writeLine -> tryConnect cycle.
+        connecting_ = true;
         HANDLE pipe = CreateFileW(kPipeName, GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, 0, nullptr);
-        if (pipe == INVALID_HANDLE_VALUE) return;
-        pipe_ = pipe;
-        buffer_.clear();
-        writeLine("{\"type\":\"hello\"}");
-        refreshFocus();
+        if (pipe != INVALID_HANDLE_VALUE) {
+            pipe_ = pipe;
+            buffer_.clear();
+            // A fresh connection must re-announce the focus state after the hello handshake.
+            reportedFocus_ = false;
+            writeLine("{\"type\":\"hello\"}");
+            refreshFocus();
+        }
+        connecting_ = false;
     }
 
     void closePipe() {
@@ -327,7 +340,7 @@ private:
     }
 
     void writeLine(const std::string &line) {
-        if (pipe_ == INVALID_HANDLE_VALUE) tryConnect();
+        // Never connect here: a failed write must not restart the whole focus handshake.
         if (pipe_ == INVALID_HANDLE_VALUE) return;
         const std::string payload = line + "\n";
         DWORD written = 0;
@@ -362,6 +375,10 @@ private:
                 focused = GetWindowThreadProcessId(foreground, &processId) == GetCurrentThreadId();
             }
         }
+        // A rejected commit suppresses the claim for a while: re-reporting "focused" on the very
+        // next 100 ms poll would take the transcript straight back from the tray's SendInput
+        // fallback, so the failure would look fixed while the text is still lost.
+        if (focused && GetTickCount64() < focusSuppressedUntil_) focused = false;
         if (focused == reportedFocus_) return;
         reportedFocus_ = focused;
         sendFocus(focused);
@@ -433,6 +450,20 @@ private:
         });
     }
 
+    /** Move the caret to the end of the committed text so the next edit starts after it. */
+    static void placeCaretAtEnd(TfEditCookie ec, ITfContext *context) {
+        if (context == nullptr) return;
+        TF_SELECTION selection{};
+        ULONG fetched = 0;
+        if (SUCCEEDED(context->GetSelection(ec, TF_DEFAULT_SELECTION, 1, &selection, &fetched))
+            && fetched == 1 && selection.range != nullptr) {
+            if (SUCCEEDED(selection.range->Collapse(ec, TF_ANCHOR_END))) {
+                context->SetSelection(ec, 1, &selection);
+            }
+            selection.range->Release();
+        }
+    }
+
     HRESULT insertAtSelection(TfEditCookie ec, ITfContext *context, const std::wstring &text) {
         ITfInsertAtSelection *insert = nullptr;
         HRESULT hr = context->QueryInterface(IID_ITfInsertAtSelection, reinterpret_cast<void **>(&insert));
@@ -441,14 +472,20 @@ private:
             hr = insert->InsertTextAtSelection(ec, 0, text.c_str(), static_cast<LONG>(text.size()), &range);
             if (range != nullptr) range->Release();
             insert->Release();
-            if (SUCCEEDED(hr)) return hr;
+            if (SUCCEEDED(hr)) {
+                placeCaretAtEnd(ec, context);
+                return hr;
+            }
         }
         TF_SELECTION selection{};
         ULONG fetched = 0;
         hr = context->GetSelection(ec, TF_DEFAULT_SELECTION, 1, &selection, &fetched);
         if (SUCCEEDED(hr) && fetched == 1 && selection.range != nullptr) {
             hr = selection.range->SetText(ec, 0, text.c_str(), static_cast<LONG>(text.size()));
-            if (SUCCEEDED(hr)) selection.range->Collapse(ec, TF_ANCHOR_END);
+            if (SUCCEEDED(hr)) {
+                selection.range->Collapse(ec, TF_ANCHOR_END);
+                context->SetSelection(ec, 1, &selection);
+            }
             selection.range->Release();
         }
         return hr;
@@ -459,7 +496,7 @@ private:
             cancelComposition();
             return;
         }
-        requestEdit([this, text](ITfContext *context, TfEditCookie ec) -> HRESULT {
+        const bool inserted = requestEdit([this, text](ITfContext *context, TfEditCookie ec) -> HRESULT {
             if (composition_ != nullptr && compositionContext_ == context) {
                 HRESULT hr = S_OK;
                 ITfRange *range = nullptr;
@@ -476,10 +513,22 @@ private:
                 }
                 const HRESULT ended = composition->EndComposition(ec);
                 composition->Release();
-                return FAILED(hr) ? hr : ended;
+                if (FAILED(hr)) return hr;
+                if (FAILED(ended)) return ended;
+                placeCaretAtEnd(ec, context);
+                return S_OK;
             }
             return insertAtSelection(ec, context, text);
         });
+        if (!inserted) {
+            // The host rejected the edit (read-only field, focus changed between the poll and
+            // the commit, the composition was terminated...). Drop the TSF claim so the tray
+            // falls back to SendInput instead of silently losing the transcript.
+            reportedFocus_ = false;
+            focusSuppressedUntil_ = GetTickCount64() + 3000;
+            sendFocus(false);
+            closePipe();
+        }
     }
 
     void cancelComposition() {
@@ -569,6 +618,8 @@ private:
     std::string buffer_;
     std::string state_ = "idle";
     bool reportedFocus_ = false;
+    bool connecting_ = false;
+    ULONGLONG focusSuppressedUntil_ = 0;
     ITfComposition *composition_ = nullptr;
     ITfContext *compositionContext_ = nullptr;
 };
@@ -677,6 +728,10 @@ HRESULT registerService() {
     if (SUCCEEDED(hr) && SUCCEEDED(CoCreateInstance(kClsidCategoryMgr, nullptr, CLSCTX_INPROC_SERVER,
                                                     IID_ITfCategoryMgr, reinterpret_cast<void **>(&categories))) && categories != nullptr) {
         categories->RegisterCategory(kServiceClsid, kGuidTfcatTipKeyboard, kServiceClsid);
+        // Immersive support is what lets UWP / WinUI / packaged applications accept this TIP;
+        // systray support keeps the language-bar entry visible next to the tray.
+        categories->RegisterCategory(kServiceClsid, kGuidTfcatTipcapImmersiveSupport, kServiceClsid);
+        categories->RegisterCategory(kServiceClsid, kGuidTfcatTipcapSystraySupport, kServiceClsid);
         categories->Release();
     }
     if (initialized == S_OK || initialized == S_FALSE) CoUninitialize();
@@ -702,6 +757,8 @@ HRESULT unregisterService() {
     if (SUCCEEDED(CoCreateInstance(kClsidCategoryMgr, nullptr, CLSCTX_INPROC_SERVER,
                                    IID_ITfCategoryMgr, reinterpret_cast<void **>(&categories))) && categories != nullptr) {
         categories->UnregisterCategory(kServiceClsid, kGuidTfcatTipKeyboard, kServiceClsid);
+        categories->UnregisterCategory(kServiceClsid, kGuidTfcatTipcapImmersiveSupport, kServiceClsid);
+        categories->UnregisterCategory(kServiceClsid, kGuidTfcatTipcapSystraySupport, kServiceClsid);
         categories->Release();
     }
     const std::wstring clsidKey = L"CLSID\\" + guidToString(kServiceClsid);

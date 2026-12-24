@@ -12,6 +12,12 @@ struct DSHHotKey {
     let shift: Bool
     let meta: Bool
 
+    /// One enabled macOS symbolic shortcut that consumes the same chord.
+    struct SystemShortcutConflict: Equatable {
+        let id: Int
+        let name: String
+    }
+
     static let fallback = DSHHotKey(keyCode: 49, ctrl: true, alt: true, shift: false, meta: false)
 
     func matches(_ event: NSEvent) -> Bool {
@@ -64,7 +70,48 @@ struct DSHHotKey {
     /// An enabled macOS symbolic shortcut (System Settings → Keyboard →
     /// Keyboard Shortcuts) that consumes the same chord before the event tap
     /// or the active IMK controller can see it.
-    func systemShortcutConflict() -> (id: Int, name: String)? {
+    /// Cached result of `probeSystemShortcutConflict()`. Reading
+    /// `com.apple.symbolichotkeys.plist` synchronously from every `refreshUI`
+    /// blocked the main thread (and the event tap), so the cache is filled on
+    /// a background queue and the first call for a chord only schedules it.
+    func systemShortcutConflict() -> SystemShortcutConflict? {
+        let key = cacheKey
+        Self.conflictLock.lock()
+        let entry = Self.conflictCache[key]
+        Self.conflictLock.unlock()
+        if entry == nil { refreshSystemShortcutConflict() }
+        return entry?.value
+    }
+
+    /// Re-read the system shortcut table in the background and call back on the
+    /// main queue, so opening a menu can refresh the warning without blocking.
+    func refreshSystemShortcutConflict(_ completion: @escaping () -> Void = {}) {
+        let key = cacheKey
+        let hotKey = self
+        Self.conflictLock.lock()
+        if Self.conflictRefreshing.contains(key) {
+            Self.conflictLock.unlock()
+            DispatchQueue.main.async(execute: completion)
+            return
+        }
+        Self.conflictRefreshing.insert(key)
+        Self.conflictLock.unlock()
+        Self.conflictQueue.async {
+            let found = hotKey.probeSystemShortcutConflict()
+            Self.conflictLock.lock()
+            let previous = Self.conflictCache[key]
+            Self.conflictCache[key] = ConflictCacheEntry(value: found)
+            Self.conflictRefreshing.remove(key)
+            Self.conflictLock.unlock()
+            // Only repaint when the answer actually changed; otherwise the
+            // completion would re-enter refreshUI forever.
+            if previous?.value != found {
+                DispatchQueue.main.async(execute: completion)
+            }
+        }
+    }
+
+    private func probeSystemShortcutConflict() -> SystemShortcutConflict? {
         guard let data = try? Data(contentsOf: Self.symbolicHotkeysURL),
               let root = try? PropertyListSerialization.propertyList(from: data, options: [], format: nil) as? [String: Any],
               let entries = root["AppleSymbolicHotKeys"] as? [String: Any] else { return nil }
@@ -81,10 +128,27 @@ struct DSHHotKey {
                   let flags = (parameters[2] as? NSNumber)?.uint64Value,
                   keyCode == wantedKey,
                   (flags & Self.systemModifierMask) == wantedFlags else { continue }
-            return (id, Self.systemShortcutName(id))
+            return SystemShortcutConflict(id: id, name: Self.systemShortcutName(id))
         }
         return nil
     }
+
+    private var cacheKey: String {
+        "\(keyCode)-\(ctrl ? 1 : 0)\(alt ? 1 : 0)\(shift ? 1 : 0)\(meta ? 1 : 0)"
+    }
+
+    private final class ConflictCacheEntry {
+        let value: SystemShortcutConflict?
+        init(value: SystemShortcutConflict?) { self.value = value }
+    }
+
+    private static let conflictQueue = DispatchQueue(
+        label: "io.github.inputmethod.dshspeechime.hotkey-conflict",
+        qos: .utility
+    )
+    private static let conflictLock = NSLock()
+    private static var conflictCache: [String: ConflictCacheEntry] = [:]
+    private static var conflictRefreshing: Set<String> = []
 
     static let systemModifierMask: UInt64 = 0x0002_0000 | 0x0004_0000 | 0x0008_0000 | 0x0010_0000
 
@@ -104,7 +168,8 @@ struct DSHHotKey {
 
     private static let displayKeyNames: [UInt16: String] = {
         var names: [UInt16: String] = [
-            36: "Return", 48: "Tab", 49: "Space", 51: "Delete", 53: "Escape",
+            36: "Return", 48: "Tab", 49: "Space", 51: "Backspace",
+            53: "Escape", 76: "Enter", 117: "Forward Delete",
             122: "F1", 120: "F2", 99: "F3", 118: "F4", 96: "F5", 97: "F6",
             98: "F7", 100: "F8", 101: "F9", 109: "F10", 103: "F11", 111: "F12",
             123: "←", 124: "→", 125: "↓", 126: "↑",
@@ -120,7 +185,14 @@ struct DSHHotKey {
             .split(separator: "+")
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
             .filter { !$0.isEmpty }
-        guard let keyPart = parts.last, parts.count >= 2 else { return nil }
+        guard let keyPart = parts.last else { return nil }
+        let keyName = keyPart.lowercased()
+        // A bare function key (F1–F24) is usable as a global hotkey; every
+        // other single key still needs at least one modifier.
+        let bareFunctionKey = parts.count == 1
+            && keyCodes[keyName] != nil
+            && Self.isFunctionKey(keyName)
+        guard parts.count >= 2 || bareFunctionKey else { return nil }
         var ctrl = false
         var alt = false
         var shift = false
@@ -139,8 +211,15 @@ struct DSHHotKey {
                 return nil
             }
         }
-        guard let keyCode = keyCodes[keyPart.lowercased()] else { return nil }
+        guard let keyCode = keyCodes[keyName] else { return nil }
         return DSHHotKey(keyCode: keyCode, ctrl: ctrl, alt: alt, shift: shift, meta: meta)
+    }
+
+    private static func isFunctionKey(_ name: String) -> Bool {
+        guard name.count >= 2, name.first == "f", let number = Int(name.dropFirst()) else {
+            return false
+        }
+        return (1...24).contains(number)
     }
 
     private static let keyCodes: [String: UInt16] = [
@@ -150,12 +229,26 @@ struct DSHHotKey {
         "9": 25, "7": 26, "-": 27, "8": 28, "0": 29, "]": 30, "o": 31, "u": 32,
         "[": 33, "i": 34, "p": 35, "return": 36, "enter": 36, "l": 37, "j": 38,
         "'": 39, "k": 40, ";": 41, "\\": 42, ",": 43, "/": 44, "n": 45, "m": 46,
-        ".": 47, "tab": 48, "space": 49, "`": 50, "delete": 51, "backspace": 51,
+        ".": 47, "tab": 48, "space": 49, "`": 50, "backspace": 51,
+        // macOS has no separate forward-delete code: 117 is Forward Delete.
+        "delete": 117, "forwarddelete": 117,
         "escape": 53, "esc": 53, "f1": 122, "f2": 120, "f3": 99, "f4": 118,
         "f5": 96, "f6": 97, "f7": 98, "f8": 100, "f9": 101, "f10": 109,
-        "f11": 103, "f12": 111, "home": 115, "pageup": 116, "forwarddelete": 117,
+        "f11": 103, "f12": 111, "f13": 105, "f14": 107, "f15": 113,
+        "f16": 106, "f17": 64, "f18": 79, "f19": 80, "f20": 90,
+        // macOS keyboards stop at F20. A PC keyboard's F21–F24 report the same
+        // physical key codes as the Mac F14–F17 keys, so these aliases match what
+        // the OS actually delivers instead of inventing unusable key codes.
+        // codes so a configured F21–F24 still parses on external keyboards.
+        "f21": 107, "f22": 113, "f23": 106, "f24": 64,
+        "home": 115, "pageup": 116, "insert": 114,
         "end": 119, "pagedown": 121, "left": 123, "arrowleft": 123,
         "right": 124, "arrowright": 124, "down": 125, "arrowdown": 125,
         "up": 126, "arrowup": 126,
+        "numpad0": 82, "numpad1": 83, "numpad2": 84, "numpad3": 85,
+        "numpad4": 86, "numpad5": 87, "numpad6": 88, "numpad7": 89,
+        "numpad8": 91, "numpad9": 92, "numpadclear": 71, "numpaddecimal": 65,
+        "numpadmultiply": 67, "numpadadd": 69, "numpaddivide": 75,
+        "numpadenter": 76, "numpadsubtract": 78,
     ]
 }

@@ -7,6 +7,7 @@
  */
 import { join } from 'node:path'
 import type { Config } from '../config.ts'
+import { hostProfile } from '../gpu/host.ts'
 import type { DeviceCapabilities } from '../gpu/spec.ts'
 
 /** One MiMo quantisation offered as a provider. */
@@ -70,7 +71,7 @@ export function runnableMimoModels(availableBytes: number,
 
 /** Resolve the CrispASR executable, or the default place in the data root. */
 export function mimoBinaryPath(config: Config): string {
-  return config.mimoBinary ?? join(config.dataRoot, 'crisp', process.platform === 'win32' ? 'crispasr.exe' : 'crispasr')
+  return config.mimoBinary ?? join(config.dataRoot, 'crisp', `crispasr${hostProfile(config).executableSuffix}`)
 }
 
 /** Resolve the directory holding the four GGUF files. */

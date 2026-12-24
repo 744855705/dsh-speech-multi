@@ -203,7 +203,7 @@ export interface Discovery {
    * asking the system, as macOS does. The host awaits either; the union is what
    * lets a slow source answer without blocking the event loop.
    */
-  list(): Remote[] | Promise<Remote[]>
+  list(options?: { readonly fresh?: boolean }): Remote[] | Promise<Remote[]>
   /**
    * Which remote to use, given the last choice.
    * @param chosen - the address last selected, if any.

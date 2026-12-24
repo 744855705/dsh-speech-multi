@@ -20,11 +20,11 @@ import type { Config } from '../config.ts'
 import { withDeadline } from '../deadline.ts'
 import { checkTranscript, sanitize, trimShortTrailingMarks } from '../health.ts'
 import { decodeWave } from '../runtime/wav.ts'
-import { persistResidentServers, releaseAll, reserveGpu, touchGpu } from '../gpu/registry.ts'
+import { activeGpu, persistResidentServers, releaseAll, reserveGpu, touchGpu } from '../gpu/registry.ts'
 import { CrispServer, runtimeEnvironment } from '../mimo/server.ts'
 import { XASR_LANGUAGES, xasrLanguage, xasrPaths, type XasrModelSpec, type XasrPaths } from './spec.ts'
 import { xasrServerArguments } from './server.ts'
-import { InsufficientVramError, reserveVram } from '../engine/gpu-ledger.ts'
+import { InsufficientVramError, releaseVram, reserveVram, vramReservationOf } from '../engine/gpu-ledger.ts'
 import { detectGpu } from '../gpu/backend.ts'
 import { hostProfile } from '../gpu/host.ts'
 
@@ -162,7 +162,10 @@ export class XasrProvider implements SpeechPreparation {
       const text = trimShortTrailingMarks(sanitize(raw))
       const verdict = checkTranscript({ text, audioSeconds: wave.seconds, speechSeconds: wave.seconds })
       if (!verdict.ok) {
-        this.ctx.logger.warn(`speech-multi xasr ${this.spec.id} rejected a transcript: ${verdict.detail}`)
+        this.ctx.logger.warn(`speech-multi xasr ${this.spec.id} rejected a transcript (${verdict.check}): ${verdict.detail}`)
+        if (verdict.check === 'marker' || verdict.check === 'repetition') {
+          throw new Error(`speech-multi rejected the ${this.spec.id} transcript (${verdict.check}): ${verdict.detail}`)
+        }
       }
       return { text, audioSeconds: wave.seconds, inferenceSeconds: (Date.now() - started) / 1000 }
     } catch (error) {
@@ -183,7 +186,7 @@ export class XasrProvider implements SpeechPreparation {
     return new CrispServer({
       binary: paths.binary,
       threads: this.config.threads,
-      environment: runtimeEnvironment(paths.binary),
+      environment: runtimeEnvironment(paths.binary, this.config),
       ...gpu ? {
         ...onStopped === undefined ? {} : { onStopped },
       } : {},
@@ -209,16 +212,20 @@ export class XasrProvider implements SpeechPreparation {
     const capacity = this.config.gpuVramOverrideBytes === undefined
       ? detected.vramBytes
       : this.config.gpuVramOverrideBytes
-    const reservation = await reserveVram(this.config.dataRoot, {
-      providerId: this.spec.id,
-      bytes: this.spec.requiredBytes ?? 0,
-      capacityBytes: capacity,
-    })
+    const existingReservation = await vramReservationOf(this.config.dataRoot, this.spec.id)
+    const alreadyReserved = activeGpu(this.config.dataRoot) === this.spec.id && existingReservation?.pid === process.pid
+    const reservation = alreadyReserved
+      ? undefined
+      : await reserveVram(this.config.dataRoot, {
+        providerId: this.spec.id,
+        bytes: this.spec.requiredBytes ?? 0,
+        capacityBytes: capacity,
+      })
     const lease = await reserveGpu(this.config.dataRoot, this.spec.id,
       () => this.createServer(paths, true, async () => {
-        await reservation.release()
+        await releaseVram(this.config.dataRoot, this.spec.id)
       }), this.config.idleTimeoutMs, this.config.keepAliveSeconds).catch(async (error: unknown) => {
-        await reservation.release()
+        await reservation?.release()
         throw error
       })
     try {
@@ -251,9 +258,14 @@ export class XasrProvider implements SpeechPreparation {
     await server.stop()
   }
 
-  /** Settle queued work and stop the CPU server this provider owns. */
+  /** Settle queued work and stop the server this provider owns. */
   async unload(): Promise<void> {
-    if (this.spec.device === 'cpu') await this.stopCpuServer()
+    if (this.spec.device === 'cpu') {
+      await this.stopCpuServer()
+    } else {
+      await releaseAll(this.config.dataRoot)
+      await releaseVram(this.config.dataRoot, this.spec.id)
+    }
   }
 
   /** Settle queued work and stop the CPU server this provider owns. */

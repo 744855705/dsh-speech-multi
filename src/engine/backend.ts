@@ -7,17 +7,19 @@
  * provider's run lock, so plugin and IME always meet the same backend.
  */
 import { createServer, type Server, type Socket } from 'node:net'
-import { chmod, mkdir, unlink } from 'node:fs/promises'
+import { chmod, mkdir, stat, unlink } from 'node:fs/promises'
+import { dirname } from 'node:path'
 import { timingSafeEqual } from 'node:crypto'
 import type { Config } from '../config.ts'
 import { loadManifest } from '../runtime/assets.ts'
+import { withSuppliedRuntime } from '../gpu/host.ts'
 import { cleanupOrphansForProvider } from '../gpu/ledger.ts'
 import { releaseAll } from '../gpu/registry.ts'
 import { acquireFileLock, type FileLock, LockHeldError } from './file-lock.ts'
 import { releaseVram } from './gpu-ledger.ts'
 import { selectionHolders } from './selection.ts'
 import { resolveBackendProvider } from './catalog.ts'
-import { readSharedConfig, sharedToConfig } from './shared-config.ts'
+import { readSharedConfig, sharedConfigPath, sharedToConfig } from './shared-config.ts'
 import { createProviderInstance, type EngineProvider } from './provider-factory.ts'
 import { BackendLogger } from './backend-log.ts'
 import { standaloneContext } from './standalone-subprocess.ts'
@@ -89,6 +91,34 @@ function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error)
 }
 
+const HOT_RELOAD_KEYS: readonly (keyof Config)[] = [
+  'releaseBaseUrl',
+  'threads',
+  'vadThreshold',
+  'minSilenceSeconds',
+  'minSpeechSeconds',
+  'maxSpeechSeconds',
+  'maxRecordingSeconds',
+  'maxAudioBytes',
+  'prepareTimeoutMs',
+  'inferenceTimeoutMs',
+  'idleTimeoutMs',
+  'maxPending',
+  'graceMs',
+  'maxLogBytes',
+  'maxResponseBytes',
+  'progressIntervalMs',
+  'downloadSegments',
+  'buildJobs',
+  'keepAliveSeconds',
+]
+
+function applyHotConfig(target: Config, next: Config): void {
+  const mutable = target as unknown as Record<string, unknown>
+  const source = next as unknown as Record<string, unknown>
+  for (const key of HOT_RELOAD_KEYS) mutable[key] = source[key]
+}
+
 function validId(value: unknown): value is number {
   return typeof value === 'number' && Number.isInteger(value) && value >= 0
 }
@@ -144,6 +174,7 @@ export async function startBackend(options: StartBackendOptions): Promise<Runnin
   }
   const logger = new BackendLogger(endpoint.logPath, 256 * 1024)
   let config: Config | undefined
+  let lastConfigMtimeMs = 0
   let server: Server | undefined
   let provider: EngineProvider | undefined
   let unsubscribe: (() => void) | undefined
@@ -154,6 +185,23 @@ export async function startBackend(options: StartBackendOptions): Promise<Runnin
   const serverAbort = new AbortController()
   let activeRequests = 0
   const token = lock.owner.token
+
+  const refreshSharedConfig = async (): Promise<void> => {
+    if (closing || config === undefined) return
+    const path = sharedConfigPath(options.dataRoot)
+    const info = await stat(path).catch(() => undefined)
+    const mtime = info?.mtimeMs ?? 0
+    if (mtime === lastConfigMtimeMs) return
+    try {
+      const shared = await readSharedConfig(options.dataRoot)
+      const next = withSuppliedRuntime(sharedToConfig(shared))
+      applyHotConfig(config, next)
+      lastConfigMtimeMs = mtime
+      logger.info('reloaded shared configuration')
+    } catch (error) {
+      logger.warn(`could not reload shared configuration: ${errorMessage(error)}`)
+    }
+  }
 
   const broadcast = (state: unknown): void => {
     const event: EngineEvent = { type: 'event', event: 'state', data: state }
@@ -212,20 +260,25 @@ export async function startBackend(options: StartBackendOptions): Promise<Runnin
     idleTimer = setTimeout(() => {
       idleTimer = undefined
       if (closing) return
-      if (activeRequests > 0 || connections.size > 0 || preparingPhase(preparationPhase(provider?.snapshot()))) {
-        scheduleIdle()
-        return
-      }
-      const remaining = idleSince + idleTimeoutMs - Date.now()
-      if (remaining > 0) {
-        idleTimer = setTimeout(() => {
-          idleTimer = undefined
+      void refreshSharedConfig().finally(() => {
+        if (closing || config === undefined) return
+        if (activeRequests > 0 || connections.size > 0 || preparingPhase(preparationPhase(provider?.snapshot()))) {
           scheduleIdle()
-        }, Math.min(remaining, 60_000))
-        idleTimer.unref?.()
-        return
-      }
-      void close()
+          return
+        }
+        const effectiveIdleTimeoutMs = config.idleTimeoutMs
+        if (effectiveIdleTimeoutMs <= 0) return
+        const remaining = idleSince + effectiveIdleTimeoutMs - Date.now()
+        if (remaining > 0) {
+          idleTimer = setTimeout(() => {
+            idleTimer = undefined
+            scheduleIdle()
+          }, Math.min(remaining, 60_000))
+          idleTimer.unref?.()
+          return
+        }
+        void close()
+      })
     }, delay)
     idleTimer.unref?.()
   }
@@ -273,6 +326,7 @@ export async function startBackend(options: StartBackendOptions): Promise<Runnin
     }
     switch (request.type) {
       case 'status': {
+        await refreshSharedConfig()
         const result: StatusResult = {
           providerId: options.providerId,
           preparation: provider.snapshot(),
@@ -289,6 +343,7 @@ export async function startBackend(options: StartBackendOptions): Promise<Runnin
         return
       }
       case 'prepare': {
+        await refreshSharedConfig()
         try {
           provider.prepare({})
         } catch (error) {
@@ -338,6 +393,7 @@ export async function startBackend(options: StartBackendOptions): Promise<Runnin
         return
       }
       case 'transcribe': {
+        await refreshSharedConfig()
         let audio: Buffer
         try {
           audio = Buffer.from(request.audio, 'base64')
@@ -430,7 +486,9 @@ export async function startBackend(options: StartBackendOptions): Promise<Runnin
 
   try {
     const shared = await readSharedConfig(options.dataRoot)
-    config = sharedToConfig(shared)
+    const initialStat = await stat(sharedConfigPath(options.dataRoot)).catch(() => undefined)
+    lastConfigMtimeMs = initialStat?.mtimeMs ?? 0
+    config = withSuppliedRuntime(sharedToConfig(shared))
     logger.info(`starting backend for ${options.providerId}`)
     const resolution = resolveBackendProvider(config, options.providerId, { logger, platform })
     if (resolution === undefined) throw new Error(`speech-multi provider ${options.providerId} is not visible on this host`)
@@ -448,7 +506,10 @@ export async function startBackend(options: StartBackendOptions): Promise<Runnin
       scheduleIdle()
     })
     provider.inspect?.()
-    if (platform !== 'win32') await unlink(endpoint.address).catch(() => undefined)
+    if (platform !== 'win32') {
+      await mkdir(dirname(endpoint.address), { recursive: true, mode: 0o700 })
+      await unlink(endpoint.address).catch(() => undefined)
+    }
     server = createServer(handleConnection)
     await new Promise<void>((resolve, reject) => {
       server?.once('error', reject)

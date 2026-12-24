@@ -10,7 +10,6 @@ import InputMethodKit
 @objc(DSHSpeechInputController)
 final class DSHMacInputController: IMKInputController {
     private var markedActive = false
-    private var alertVisible = false
     private var hotKeyHeld = false
     private var releaseWatchTimer: Timer?
 
@@ -47,15 +46,22 @@ final class DSHMacInputController: IMKInputController {
         let runtime = DSHRuntime.shared
         switch event.type {
         case .keyDown:
-            if runtime.state == "preview" {
-                if event.keyCode == 36 || event.keyCode == 76 {
-                    _ = runtime.sendTrigger("confirm")
-                    return true
+            let modifiers = event.modifierFlags
+                .intersection(.deviceIndependentFlagsMask)
+                .intersection([.control, .option, .shift, .command])
+            let hasModifier = !modifiers.isEmpty
+            // The same Esc contract as the global tap: a running recording is
+            // cancelled by an unmodified Esc, even without the event tap.
+            if runtime.state == "recording", !hasModifier, event.keyCode == 53 {
+                _ = runtime.sendTrigger("cancel")
+                return true
+            }
+            if runtime.state == "preview", !hasModifier,
+               event.keyCode == 36 || event.keyCode == 76 || event.keyCode == 53 {
+                if !event.isARepeat {
+                    _ = runtime.sendTrigger(event.keyCode == 53 ? "cancel" : "confirm")
                 }
-                if event.keyCode == 53 {
-                    _ = runtime.sendTrigger("cancel")
-                    return true
-                }
+                return true
             }
             if runtime.hotKey.matches(event) {
                 if !event.isARepeat {
@@ -128,19 +134,8 @@ final class DSHMacInputController: IMKInputController {
 
     override func menu() -> NSMenu! {
         let menu = NSMenu(title: "DSH 语音输入")
-        menu.autoenablesItems = false
-        let runtime = DSHRuntime.shared
-        let status = NSMenuItem(title: "状态：\(stateLabel(runtime.state))", action: nil, keyEquivalent: "")
-        status.isEnabled = false
-        menu.addItem(status)
-        if let error = runtime.lastError, !error.isEmpty {
-            let detail = NSMenuItem(title: "最近错误：\(error)", action: nil, keyEquivalent: "")
-            detail.isEnabled = false
-            menu.addItem(detail)
-        }
-        menu.addItem(.separator())
-        menu.addItem(menuItem("打开语音输入设置…", action: #selector(openSettings(_:))))
-        menu.addItem(runtime.buildPermissionMenu())
+        // One shared builder for the status bar, the floating mic and IMK (M-10).
+        DSHRuntime.shared.buildUnifiedMenu(into: menu)
         return menu
     }
 
@@ -148,7 +143,7 @@ final class DSHMacInputController: IMKInputController {
         guard !DSHRuntime.shared.globalUIReady else { return }
         switch state {
         case "recording":
-            setMarked("● 录音中… 松开结束")
+            setMarked("● 录音中… \(DSHRuntime.shared.recordingHint)")
         case "transcribing":
             setMarked("… 识别中")
         case "preparing", "loading":
@@ -222,20 +217,6 @@ final class DSHMacInputController: IMKInputController {
         return CGRect(x: minX, y: minY, width: max(1, width), height: height)
     }
 
-    func showError(_ message: String) {
-        setMarked(nil)
-        guard !alertVisible else { return }
-        alertVisible = true
-        let alert = NSAlert()
-        alert.messageText = "DSH 语音输入"
-        alert.informativeText = message
-        alert.alertStyle = .warning
-        alert.addButton(withTitle: "好")
-        NSApp.activate(ignoringOtherApps: true)
-        alert.runModal()
-        alertVisible = false
-    }
-
     private func setMarked(_ text: String?) {
         if let text = text, !text.isEmpty {
             client().setMarkedText(
@@ -252,26 +233,6 @@ final class DSHMacInputController: IMKInputController {
             )
             markedActive = false
         }
-    }
-
-    private func stateLabel(_ state: String) -> String {
-        switch state {
-        case "recording": return "录音中"
-        case "transcribing": return "识别中"
-        case "preview": return "等待确认"
-        case "preparing", "loading": return "准备中"
-        default: return "空闲"
-        }
-    }
-
-    private func menuItem(_ title: String, action: Selector) -> NSMenuItem {
-        let item = NSMenuItem(title: title, action: action, keyEquivalent: "")
-        item.target = self
-        return item
-    }
-
-    @objc private func openSettings(_ sender: Any?) {
-        DSHRuntime.shared.openSettings()
     }
 
 }

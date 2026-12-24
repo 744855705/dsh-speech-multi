@@ -2,9 +2,9 @@ import AppKit
 
 /// The menu-bar presence of the input method.
 ///
-/// It mirrors the Windows tray and the Linux overlay tray: current state in the
-/// tooltip, state-sensitive cancellation and confirmation, and the common menu
-/// actions. The panel is driven by the same runtime as the floating microphone.
+/// It mirrors the Windows tray and the Linux overlay tray: the icon and tooltip
+/// follow the runtime state, and the menu itself is built by
+/// `DSHRuntime.buildUnifiedMenu` so all three surfaces show the same items.
 final class DSHStatusBar: NSObject, NSMenuDelegate {
     private let runtime: DSHRuntime
     private let item: NSStatusItem
@@ -38,6 +38,9 @@ final class DSHStatusBar: NSObject, NSMenuDelegate {
         case "preview":
             symbol = "checkmark.circle.fill"
             label += " — 预览"
+        case "disconnected":
+            symbol = "mic.slash"
+            label += " — 未连接"
         default:
             symbol = "mic.fill"
         }
@@ -59,41 +62,7 @@ final class DSHStatusBar: NSObject, NSMenuDelegate {
     }
 
     func menuNeedsUpdate(_ menu: NSMenu) {
-        menu.removeAllItems()
-        let state = runtime.state
-        let status = NSMenuItem(title: "状态：\(runtime.stateLabel)", action: nil, keyEquivalent: "")
-        status.isEnabled = false
-        menu.addItem(status)
-        if let error = runtime.lastError, !error.isEmpty {
-            let detail = NSMenuItem(title: "最近错误：\(error)", action: nil, keyEquivalent: "")
-            detail.isEnabled = false
-            menu.addItem(detail)
-        }
-        for warning in runtime.permissionWarnings() {
-            let item = NSMenuItem(title: "提示：\(warning)", action: nil, keyEquivalent: "")
-            item.isEnabled = false
-            menu.addItem(item)
-        }
-        menu.addItem(.separator())
-        if state == "recording" {
-            menu.addItem(runtime.menuItem("取消录音", #selector(DSHRuntime.cancelCurrent)))
-        }
-        if state == "preview" {
-            menu.addItem(runtime.menuItem("确认上屏", #selector(DSHRuntime.confirmCurrent)))
-            menu.addItem(runtime.menuItem("取消预览", #selector(DSHRuntime.cancelCurrent)))
-        }
-        if state == "recording" || state == "preview" {
-            menu.addItem(.separator())
-        }
-        menu.addItem(runtime.menuItem("设置…", #selector(DSHRuntime.openSettingsFromMenu)))
-        menu.addItem(runtime.menuItem(
-            runtime.floatingMicVisible ? "隐藏麦克风悬浮窗" : "显示麦克风悬浮窗",
-            #selector(DSHRuntime.toggleFloatingMicVisibility)
-        ))
-        menu.addItem(runtime.menuItem("打开配置目录", #selector(DSHRuntime.openConfigDirectoryFromMenu)))
-        menu.addItem(runtime.buildPermissionMenu())
-        menu.addItem(.separator())
-        menu.addItem(runtime.menuItem("退出", #selector(DSHRuntime.quitFromMenu)))
+        runtime.buildUnifiedMenu(into: menu)
     }
 
     func close() {

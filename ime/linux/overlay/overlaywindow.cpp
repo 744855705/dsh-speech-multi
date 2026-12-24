@@ -3,7 +3,9 @@
 #include "iconpainter.h"
 #include "workarea.h"
 
+#ifdef HAVE_LAYERSHELLQT
 #include <LayerShellQt/window.h>
+#endif
 
 #include <QDBusConnection>
 #include <QDBusMessage>
@@ -46,6 +48,7 @@ OverlayWindow::OverlayWindow(QWidget *parent) : QWidget(parent), micSize_(kMicSi
     setFixedSize(micSize_, micSize_);
 
     wayland_ = QGuiApplication::platformName().startsWith(QStringLiteral("wayland"));
+#ifdef HAVE_LAYERSHELLQT
     if (wayland_) {
         createWinId();
         if (QWindow *handle = windowHandle()) {
@@ -68,25 +71,41 @@ OverlayWindow::OverlayWindow(QWidget *parent) : QWidget(parent), micSize_(kMicSi
             }
         }
     }
-    const auto refreshAfterScreenChange = [this](const QRect &) {
-        refreshWorkArea();
-        clampPosition();
-        applyPosition();
-    };
-    if (QScreen *screen = QGuiApplication::primaryScreen()) {
-        connect(screen, &QScreen::availableGeometryChanged, this, refreshAfterScreenChange);
-        connect(screen, &QScreen::geometryChanged, this, refreshAfterScreenChange);
-    }
-    connect(qGuiApp, &QGuiApplication::primaryScreenChanged, this, [this, refreshAfterScreenChange](QScreen *screen) {
-        if (screen != nullptr) {
-            connect(screen, &QScreen::availableGeometryChanged, this, refreshAfterScreenChange);
-            connect(screen, &QScreen::geometryChanged, this, refreshAfterScreenChange);
-            if (layer_ != nullptr) layer_->setScreen(screen);
-        }
-        refreshAfterScreenChange(QRect());
+#endif
+    // Bind the primary screen once and re-bind only when the primary actually changes;
+    // connecting unconditionally on every primaryScreenChanged duplicated the same
+    // QScreen connections and refreshed the work area several times per event (L-08).
+    bindScreen(QGuiApplication::primaryScreen());
+    connect(qGuiApp, &QGuiApplication::primaryScreenChanged, this, [this](QScreen *screen) {
+#ifdef HAVE_LAYERSHELLQT
+        if (layer_ != nullptr && screen != nullptr) layer_->setScreen(screen);
+#endif
+        bindScreen(screen);
+        onScreenGeometryChanged();
     });
     refreshWorkArea();
     placeAtDefault();
+}
+
+void OverlayWindow::bindScreen(QScreen *screen) {
+    if (screen == connectedScreen_) return;
+    if (connectedScreen_ != nullptr) {
+        disconnect(connectedScreen_, &QScreen::availableGeometryChanged, this, nullptr);
+        disconnect(connectedScreen_, &QScreen::geometryChanged, this, nullptr);
+    }
+    connectedScreen_ = screen;
+    if (connectedScreen_ != nullptr) {
+        connect(connectedScreen_, &QScreen::availableGeometryChanged, this,
+                [this](const QRect &) { onScreenGeometryChanged(); });
+        connect(connectedScreen_, &QScreen::geometryChanged, this,
+                [this](const QRect &) { onScreenGeometryChanged(); });
+    }
+}
+
+void OverlayWindow::onScreenGeometryChanged() {
+    refreshWorkArea();
+    clampPosition();
+    applyPosition();
 }
 
 QScreen *OverlayWindow::targetScreen() const {
@@ -152,6 +171,7 @@ void OverlayWindow::clampPosition() {
 }
 
 void OverlayWindow::applyPosition() {
+#ifdef HAVE_LAYERSHELLQT
     if (layer_ != nullptr) {
         QScreen *screen = targetScreen();
         const QRect geometry = screen != nullptr ? screen->geometry() : QRect(0, 0, 0, 0);
@@ -159,17 +179,38 @@ void OverlayWindow::applyPosition() {
         const int marginY = std::max(0, position_.y() - geometry.y());
         layer_->setDesiredSize(QSize(micSize_, micSize_));
         layer_->setMargins(QMargins(marginX, marginY, 0, 0));
-    } else {
-        move(position_);
+        return;
     }
+#endif
+    move(position_);
 }
 
 void OverlayWindow::placeAtDefault() {
     const QRect area = availableGeometry();
     position_ = QPoint(area.x() + area.width() - micSize_ - kEdgeMargin,
                        area.y() + area.height() - micSize_ - kEdgeMargin);
+    userMoved_ = false;
     clampPosition();
     applyPosition();
+}
+
+void OverlayWindow::setStoredPosition(const std::optional<QPoint> &position) {
+    // A null stored position means "reset to the default corner"; anything else is
+    // clamped into the current work area so a saved point from a removed monitor
+    // never puts the button off-screen.
+    if (!position.has_value()) {
+        placeAtDefault();
+        return;
+    }
+    position_ = *position;
+    userMoved_ = true;
+    clampPosition();
+    applyPosition();
+}
+
+QRect OverlayWindow::micGlobalRect() const {
+    // position_ already lives in the work-area (= global) coordinate space.
+    return QRect(position_, QSize(micSize_, micSize_));
 }
 
 void OverlayWindow::setMicSize(int size) {
@@ -266,7 +307,13 @@ void OverlayWindow::mouseReleaseEvent(QMouseEvent *event) {
         const bool dragged = dragging_;
         pressing_ = false;
         dragging_ = false;
-        if (!dragged && onClicked) onClicked();
+        if (!dragged) {
+            if (onClicked) onClicked();
+        } else if (onPositionCommitted) {
+            // Persist only a drag that really changed the position, so a tiny
+            // wobble under the threshold does not overwrite the saved point.
+            onPositionCommitted(position_);
+        }
         event->accept();
         return;
     }

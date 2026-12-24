@@ -23,6 +23,9 @@ export declare class SelectionSync {
     constructor(ctx: Context, config: Config, visible: VisibleProviders, providers: ReadonlyMap<string, EngineSpeechProvider>, clientId: string);
     /** Start observing the host's selection. */
     start(): void;
+    private unloadProvider;
+    /** Re-run the VRAM pre-check for the currently selected provider (e.g. after another client freed GPU memory). */
+    recheck(providerId: string): Promise<void>;
     private follow;
     private apply;
     /** Stop observing and release this plugin's hold; other clients keep their providers. */

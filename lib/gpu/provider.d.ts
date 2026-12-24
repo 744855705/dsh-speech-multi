@@ -55,7 +55,11 @@ export declare class GpuProvider implements SpeechPreparation {
     /** When the current build phase started, for the spinning indicator. */
     private buildStartedAt;
     private running;
-    constructor(ctx: Context, config: Config, spec: GpuModelSpec, device: GpuDevice, manifest: AssetManifest);
+    private tail;
+    private pending;
+    private readonly lifetime;
+    private readonly maxRecordingSeconds;
+    constructor(ctx: Context, config: Config, spec: GpuModelSpec, device: GpuDevice, manifest: AssetManifest, maxRecordingSeconds?: number | undefined);
     /** @returns the current Host-owned preparation state. */
     snapshot(): SpeechPreparationState;
     /** @param listener - invalidation callback. @returns its disposer. */
@@ -84,6 +88,7 @@ export declare class GpuProvider implements SpeechPreparation {
     transcribe(input: SpeechInput, signal: AbortSignal, options?: {
         readonly hotwords?: readonly string[] | undefined;
     }): Promise<Transcript>;
+    private execute;
     /**
      * Transcribe through the resident server, falling back to the CPU batch CLI.
      *
@@ -142,4 +147,8 @@ export declare class GpuProvider implements SpeechPreparation {
      * @param state - the new state; omitted steps are derived from the previous ones.
      */
     private publish;
+    /** Stop the resident GPU server and clear its VRAM reservation. */
+    unload(): Promise<void>;
+    /** Abort in-flight preparation/transcriptions and release resident GPU resources. */
+    dispose(): Promise<void>;
 }

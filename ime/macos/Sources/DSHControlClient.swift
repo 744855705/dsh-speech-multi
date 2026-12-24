@@ -8,6 +8,16 @@ import Darwin
 final class DSHControlClient {
     private var descriptor: Int32 = -1
     private let descriptorLock = NSLock()
+    /// Bumped on every connect/close so a queued write never lands on a
+    /// descriptor number that the kernel has recycled for a newer socket.
+    private var connectionGeneration: UInt64 = 0
+    /// Every socket write happens here, never on the caller's thread:
+    /// `send()` is called from the main thread and from the CGEventTap callback,
+    /// where a blocking `write` would stall input handling.
+    private let writeQueue = DispatchQueue(
+        label: "io.github.inputmethod.dshspeechime.control-write",
+        qos: .userInitiated
+    )
     var onEvent: (([String: Any]) -> Void)?
     var onDisconnect: (() -> Void)?
 
@@ -48,6 +58,7 @@ final class DSHControlClient {
         }
         descriptorLock.lock()
         descriptor = fd
+        connectionGeneration &+= 1
         descriptorLock.unlock()
         let thread = Thread { [weak self] in
             self?.readLoop(fd)
@@ -60,6 +71,7 @@ final class DSHControlClient {
         descriptorLock.lock()
         let fd = descriptor
         descriptor = -1
+        connectionGeneration &+= 1
         descriptorLock.unlock()
         if fd >= 0 { Darwin.close(fd) }
     }
@@ -67,27 +79,42 @@ final class DSHControlClient {
     @discardableResult
     func send(_ object: [String: Any]) -> Bool {
         guard JSONSerialization.isValidJSONObject(object),
-              let data = try? JSONSerialization.data(withJSONObject: object),
-              var text = String(data: data, encoding: .utf8) else {
+              var data = try? JSONSerialization.data(withJSONObject: object) else {
             return false
         }
-        text.append("\n")
-        guard let line = text.data(using: .utf8) else { return false }
+        data.append(0x0A)
         descriptorLock.lock()
         let fd = descriptor
+        let generation = connectionGeneration
         descriptorLock.unlock()
         guard fd >= 0 else { return false }
+        writeQueue.async { [weak self] in
+            self?.writeAll(data, to: fd, generation: generation)
+        }
+        return true
+    }
+
+    /// Handle partial writes and `EINTR`; a closed or broken socket simply drops
+    /// the line (the read loop reports the disconnect).
+    private func writeAll(_ data: Data, to fd: Int32, generation: UInt64) {
+        descriptorLock.lock()
+        let current = descriptor
+        let currentGeneration = connectionGeneration
+        descriptorLock.unlock()
+        guard current == fd, currentGeneration == generation else { return }
         var written = 0
-        let result: Bool = line.withUnsafeBytes { raw in
-            guard let base = raw.baseAddress else { return false }
+        data.withUnsafeBytes { raw in
+            guard let base = raw.baseAddress else { return }
             while written < raw.count {
                 let count = Darwin.write(fd, base.advanced(by: written), raw.count - written)
-                if count <= 0 { return false }
+                if count < 0 {
+                    if errno == EINTR { continue }
+                    return
+                }
+                if count == 0 { return }
                 written += count
             }
-            return true
         }
-        return result
     }
 
     private func readLoop(_ fd: Int32) {

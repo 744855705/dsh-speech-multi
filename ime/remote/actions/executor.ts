@@ -53,6 +53,7 @@ interface RepeatState {
 export class RemoteActionExecutor {
   private readonly repeats = new Map<RemoteKey, RepeatState>()
   private readonly repeat: { delayMs: number; intervalMs: number }
+  private chain: Promise<void> = Promise.resolve()
 
   constructor(private readonly options: RemoteActionExecutorOptions) {
     this.repeat = options.repeat ?? DEFAULT_REPEAT
@@ -110,14 +111,17 @@ export class RemoteActionExecutor {
     this.repeats.delete(key)
   }
 
-  private async invoke(key: RemoteKey, action: RemoteAction): Promise<void> {
-    try {
-      await this.execute(action)
-    } catch (error) {
-      this.options.reportError?.(
-        `remote key ${key}: ${error instanceof Error ? error.message : String(error)}`,
-      )
+  private invoke(key: RemoteKey, action: RemoteAction): void {
+    const run = async (): Promise<void> => {
+      try {
+        await this.execute(action)
+      } catch (error) {
+        this.options.reportError?.(
+          `remote key ${key}: ${error instanceof Error ? error.message : String(error)}`,
+        )
+      }
     }
+    this.chain = this.chain.then(run, run)
   }
 
   private async execute(action: RemoteAction): Promise<void> {

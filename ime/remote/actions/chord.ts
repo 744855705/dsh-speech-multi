@@ -96,6 +96,25 @@ const PUNCTUATION: Readonly<Record<string, string>> = {
   ']': 'BracketRight',
 }
 
+const NUMPAD_CODES: Readonly<Record<string, string>> = {
+  numpad0: 'Numpad0',
+  numpad1: 'Numpad1',
+  numpad2: 'Numpad2',
+  numpad3: 'Numpad3',
+  numpad4: 'Numpad4',
+  numpad5: 'Numpad5',
+  numpad6: 'Numpad6',
+  numpad7: 'Numpad7',
+  numpad8: 'Numpad8',
+  numpad9: 'Numpad9',
+  numpadadd: 'NumpadAdd',
+  numpadsubtract: 'NumpadSubtract',
+  numpadmultiply: 'NumpadMultiply',
+  numpaddivide: 'NumpadDivide',
+  numpaddecimal: 'NumpadDecimal',
+  numpadenter: 'NumpadEnter',
+}
+
 /**
  * Normalize one key token to `KeyboardEvent.code`.
  * @param token - token from the configuration.
@@ -103,7 +122,7 @@ const PUNCTUATION: Readonly<Record<string, string>> = {
  */
 function codeOf(token: string): string | null {
   const lower = token.toLowerCase()
-  const named = NAMED_CODES[lower] ?? PUNCTUATION[token]
+  const named = NAMED_CODES[lower] ?? NUMPAD_CODES[lower] ?? PUNCTUATION[token]
   if (named !== undefined) return named
   if (/^Key[A-Z]$/u.test(token)) return token
   if (/^Digit[0-9]$/u.test(token)) return token

@@ -274,6 +274,16 @@ void HelperClient::shutdown() {
     shuttingDown_ = true;
     if (connectTimer_ != nullptr) connectTimer_->stop();
     if (watchdog_ != nullptr) watchdog_->stop();
+    // Ask the helper to exit cleanly on its own before severing the sockets, so it can
+    // flush session state instead of being killed mid-write (L-08).
+    if (reader_ != nullptr && reader_->state() == QLocalSocket::ConnectedState) {
+        const QByteArray line = QJsonDocument(
+            QJsonObject{{QStringLiteral("type"), QStringLiteral("shutdown")}}).toJson(QJsonDocument::Compact) + '\n';
+        reader_->write(line);
+        reader_->flush();
+        reader_->waitForBytesWritten(500);
+        reader_->waitForDisconnected(500);
+    }
     readerConnected_ = false;
     resetWriterState();
     if (reader_ != nullptr) reader_->abort();

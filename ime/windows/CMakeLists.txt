@@ -12,12 +12,27 @@ endif()
 add_executable(wasapi-recorder src/wasapi-recorder.cpp)
 target_link_libraries(wasapi-recorder PRIVATE ole32 oleaut32 uuid shell32)
 
+# The tray is the only Win32 UI process: user32 for the windows and the low-level hook,
+# gdi32 + gdiplus for the layered GDI+ rendering, shell32 for the notification icon and
+# ShellExecute, ole32/oleaut32/uuid for the background UIA caret thread, advapi32 for the
+# registry fallbacks.
+#
+# app.manifest is embedded by app.rc (CREATEPROCESS_MANIFEST_RESOURCE_ID RT_MANIFEST), so it must
+# NOT also be listed as a source: CMake would hand it to the linker as a /MANIFESTINPUT and the
+# extra id-1 RT_MANIFEST collides with the .rc one (CVTRES CVT1100: duplicate resource).
+# OBJECT_DEPENDS keeps the rebuild-on-manifest-change behaviour the source listing used to give.
 add_executable(dsh-speech-ime-windows WIN32 src/tray-helper.cpp app.rc)
+target_link_libraries(dsh-speech-ime-windows PRIVATE user32 shell32 gdi32 gdiplus advapi32 ole32 oleaut32 uuid)
+set_source_files_properties(app.rc PROPERTIES OBJECT_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/app.manifest")
+if(MSVC)
+  # Belt and braces: even if some generator still tries to auto-embed a manifest, the linker must
+  # not add a second one next to the resource-compiled copy.
+  target_link_options(dsh-speech-ime-windows PRIVATE /MANIFEST:NO)
+endif()
 
 # Installer-only helper: terminates only processes whose executable is under {app}.
 add_executable(dsh-speech-ime-install-cleanup src/install-cleanup.cpp)
 target_link_libraries(dsh-speech-ime-install-cleanup PRIVATE advapi32)
-target_link_libraries(dsh-speech-ime-windows PRIVATE user32 shell32 gdi32 advapi32 winmm)
 
 # The Windows remote backend is the copied dsh-g9n9n-remote helper (GATT voice,
 # firmware-based HID/ETW key routing) plus the IME-only `inject` mode used by

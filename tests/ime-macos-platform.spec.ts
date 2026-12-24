@@ -142,7 +142,7 @@ describe.runIf(process.platform === 'darwin')('macOS input source declaration', 
 })
 
 describe('settings profile download', () => {
-  it('serves the shipped Bluetooth logging profile as an attachment', async () => {
+  it('serves the shipped Bluetooth logging profile only on macOS with valid authorization', async () => {
     const fakeController = {
       async describe() { return { devices: [], settings: { enabled: false } } },
     } as unknown as RemoteController
@@ -165,13 +165,30 @@ describe('settings profile download', () => {
       },
     })
     try {
-      const response = await fetch(`http://127.0.0.1:${server.port}/g9n9n-remote/bluetooth-logging.mobileconfig`)
+      const unauth = await fetch(`http://127.0.0.1:${server.port}/g9n9n-remote/bluetooth-logging.mobileconfig`)
+      expect(unauth.status).toBe(401)
+      const response = await fetch(`http://127.0.0.1:${server.port}/g9n9n-remote/bluetooth-logging.mobileconfig`, {
+        headers: { 'x-dsh-settings-token': server.token },
+      })
       expect(response.status).toBe(200)
       expect(response.headers.get('content-type')).toBe('application/x-apple-aspen-config')
       expect(response.headers.get('content-disposition')).toContain('g9n9n-remote-bluetooth-logging.mobileconfig')
       expect(await response.text()).toContain('com.apple.bluetooth')
     } finally {
       await server.close()
+    }
+    const linuxServer = await startSettingsWebServer({
+      environment: env,
+      platform: 'linux',
+      controller: fakeController,
+    })
+    try {
+      const linuxResponse = await fetch(`http://127.0.0.1:${linuxServer.port}/g9n9n-remote/bluetooth-logging.mobileconfig`, {
+        headers: { 'x-dsh-settings-token': linuxServer.token },
+      })
+      expect(linuxResponse.status).toBe(404)
+    } finally {
+      await linuxServer.close()
     }
   })
 })

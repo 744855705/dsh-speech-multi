@@ -42,7 +42,7 @@ export async function create(platform: string): Promise<Backend> {
     firmware: (address): Promise<string | null> => firmwareAt(address),
     // Discovery asks the system, which takes a fraction of a second: it answers
     // through the contract's asynchronous half rather than blocking the host.
-    list: (): Promise<Remote[]> => discover(),
+    list: (options): Promise<Remote[]> => discover(options),
     choose: (chosen): Promise<string | null> => resolveAddress(chosen),
   }
 }

@@ -56,6 +56,8 @@ export declare class MimoProvider implements SpeechPreparation {
     private execute;
     /** Resolve usable device memory, caching the detection performed while preparing. */
     private resolveCapacity;
+    /** Stop the resident GPU server and clear its VRAM reservation. */
+    unload(): Promise<void>;
     /** Settle queued work; the resident server is stopped by the shared GPU registry. */
     dispose(): Promise<void>;
 }

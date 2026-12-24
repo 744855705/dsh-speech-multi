@@ -9,11 +9,12 @@
  * The record is deliberately small and self-describing: a process id alone is not enough, because
  * the operating system reuses them, so the command line is checked before anything is signalled.
  */
-import { mkdir, readFile, rename, unlink, writeFile } from 'node:fs/promises'
+import { mkdir, readFile, unlink } from 'node:fs/promises'
 import { existsSync } from 'node:fs'
 import { join } from 'node:path'
 import { currentPlatform } from './platform.ts'
 import { acquireFileLock } from '../engine/file-lock.ts'
+import { writeJsonState } from '../engine/state-file.ts'
 
 /** One server the plugin started. */
 export interface ServerRecord {
@@ -64,12 +65,7 @@ export async function readLedger(dataRoot: string): Promise<ServerRecord[]> {
  * @param servers - what is running now.
  */
 export async function writeLedger(dataRoot: string, servers: readonly ServerRecord[]): Promise<void> {
-  const target = ledgerPath(dataRoot)
-  // Written beside the target and renamed, so a crash mid-write cannot leave a half file that the
-  // next start would refuse to read.
-  const temporary = `${target}.tmp`
-  await writeFile(temporary, `${JSON.stringify({ servers }, null, 2)}\n`, 'utf8')
-  await rename(temporary, target)
+  await writeJsonState(ledgerPath(dataRoot), { servers })
 }
 
 /**
@@ -120,7 +116,9 @@ export function commandLine(pid: number): string | undefined {
 export function looksLikeOurServer(record: ServerRecord, dataRoot: string): boolean {
   const line = commandLine(record.pid)
   if (line === undefined) return false
-  if (line.includes('llama-server') && line.includes(join(dataRoot, 'gpu'))) return true
+  if (line.includes('llama-server') && (line.includes(join(dataRoot, 'gpu')) || (line.includes('--mmproj') && line.includes('--no-webui')))) {
+    return true
+  }
   // CrispASR servers are recorded with a MiMo provider id. Their binary and model paths may be
   // configured outside dataRoot, so recognise the runtime and its server/backend arguments instead.
   if (!line.includes('crispasr') || !line.includes('--server')) return false

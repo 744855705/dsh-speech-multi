@@ -44,8 +44,9 @@ export async function openAtvv(
   // A notification the stack delivered twice is dropped per handle here, where
   // the rule is testable, rather than inside the driver.
   const dedupe = createFrameDedupe()
+  const python = process.env.DSH_SPEECH_IME_PYTHON?.trim() || 'python3'
   const child = await startChildTransport({
-    command: 'python3',
+    command: python,
     args: ['-c', source, address],
     label: 'the BlueZ driver',
     readyTimeoutMs: READY_TIMEOUT_MS,

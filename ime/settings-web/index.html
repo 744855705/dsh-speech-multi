@@ -3,7 +3,7 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>DSH 语音输入法 · 遥控器设置</title>
+    <title>DSH 语音输入法设置</title>
     <link rel="icon" href="data:," />
     <link rel="stylesheet" href="/style.css" />
   </head>
@@ -12,86 +12,152 @@
       <header class="topbar">
         <div>
           <h1>语音输入法设置</h1>
-          <p class="subtitle">DSH 语音输入法 · 遥控器</p>
+          <p class="subtitle">DSH 语音输入法 · 跨平台统一设置中心</p>
         </div>
-        <span id="status-pill" class="pill">加载中</span>
+        <div class="pill-group">
+          <span id="ime-status-pill" class="pill">引擎加载中</span>
+          <span id="status-pill" class="pill">加载中</span>
+        </div>
       </header>
 
       <div id="load-error" class="banner error" hidden></div>
 
-      <section id="ime-settings-card" class="card" hidden>
+      <div id="ime-settings-card" hidden>
+        <section class="card">
+          <div class="card-head">
+            <div>
+              <h2>语音模型与推理引擎</h2>
+              <p class="hint">与 DeepSeek-Harness 共享本地推理后端与显存账本；IME 选择单独保存，不改写插件配置。</p>
+            </div>
+            <div class="btn-group">
+              <button id="ime-prepare-btn" type="button" class="outline">立即准备</button>
+              <button id="ime-cancel-prepare-btn" type="button" class="outline" hidden>取消准备</button>
+            </div>
+          </div>
+          <div id="ime-unavailable-banner" class="banner error" hidden></div>
+          <div class="field">
+            <label for="ime-provider">语音引擎</label>
+            <select id="ime-provider"></select>
+          </div>
+          <div id="ime-prep-box" class="prep-box" hidden>
+            <div class="prep-head">
+              <span id="ime-prep-status">未检查</span>
+              <span id="ime-prep-detail" class="hint small"></span>
+            </div>
+            <div id="ime-prep-progress-track" class="progress-track" hidden>
+              <div id="ime-prep-progress-bar" class="progress-bar"></div>
+            </div>
+          </div>
+          <details id="ime-locks-details" class="advanced-details">
+            <summary>高级：准备锁管理（<span id="ime-locks-count">0</span>）</summary>
+            <p class="hint small">下载或编译模型时用于防止并发冲突；仅在确认无后台任务且锁已僵死时手动清除。</p>
+            <div id="ime-locks-list" class="locks-list"></div>
+          </details>
+        </section>
+
+        <section class="card">
+          <div class="card-head">
+            <div>
+              <h2>录音与听写</h2>
+              <p class="hint">Linux、Windows 与 macOS 共用同一套热键、触发方式、麦克风与热词配置。</p>
+            </div>
+          </div>
+          <div class="field">
+            <label for="ime-microphone">输入麦克风</label>
+            <select id="ime-microphone"></select>
+          </div>
+          <div class="field">
+            <label for="ime-language">识别语言</label>
+            <select id="ime-language">
+              <option value="auto">自动</option>
+              <option value="zh">中文</option>
+              <option value="en">English</option>
+              <option value="ja">日本語</option>
+              <option value="ko">한국어</option>
+            </select>
+          </div>
+          <div class="field">
+            <label for="ime-hotkey">语音热键</label>
+            <div class="hotkey-row">
+              <input id="ime-hotkey" type="text" autocomplete="off" spellcheck="false" placeholder="Ctrl+Alt+Space" />
+              <button id="ime-hotkey-record" type="button" class="outline">录制快捷键</button>
+            </div>
+            <p class="hint" id="ime-hotkey-display"></p>
+            <div id="ime-hotkey-warning" class="banner warning" hidden></div>
+            <p class="hint">点击“录制快捷键”后直接按下组合键即可绑定；录制时 Esc 取消，单独的修饰键会被忽略。macOS 默认热键是 Control+Option+Space（配置写作 Ctrl+Alt+Space）；三端使用同一配置项，保存后即时生效。</p>
+          </div>
+          <div class="field">
+            <label for="ime-trigger-mode">触发方式</label>
+            <select id="ime-trigger-mode">
+              <option value="hold">按住说话，松开结束</option>
+              <option value="toggle">按一下开始，再按结束</option>
+            </select>
+          </div>
+          <div class="field">
+            <label for="ime-max-recording-seconds">单次最长录音时长（秒，留空使用系统上限）</label>
+            <input id="ime-max-recording-seconds" type="text" inputmode="numeric" autocomplete="off" placeholder="默认（跟随设备档位）" />
+          </div>
+          <div class="field">
+            <label for="ime-auto-commit">
+              <input id="ime-auto-commit" type="checkbox" />
+              识别完成后自动上屏（关闭后进入预览，Enter/点击确认，Esc 取消）
+            </label>
+          </div>
+          <div class="field">
+            <label for="ime-vad-auto-stop">
+              <input id="ime-vad-auto-stop" type="checkbox" />
+              末尾静音后自动结束
+            </label>
+          </div>
+          <div class="field">
+            <label for="ime-hotwords-enabled">
+              <input id="ime-hotwords-enabled" type="checkbox" />
+              启用热词偏置
+            </label>
+          </div>
+          <div class="field">
+            <label for="ime-hotwords">自定义热词（每行一个，最多 400 条）</label>
+            <textarea id="ime-hotwords" spellcheck="false" placeholder="每行输入一个专业名词或人名"></textarea>
+          </div>
+        </section>
+
+        <section class="card">
+          <div class="card-head">
+            <div>
+              <h2>悬浮窗与状态提示</h2>
+              <p class="hint">三端采用统一的圆角方形麦克风悬浮窗与深色状态提示卡（HUD）。</p>
+            </div>
+            <button id="ime-reset-mic-pos" type="button" class="outline">重置悬浮窗位置</button>
+          </div>
+          <div class="field">
+            <label for="ime-floating-mic-size">悬浮球大小（Windows / Linux / macOS）</label>
+            <div class="range-row">
+              <input id="ime-floating-mic-size" type="range" min="20" max="64" step="1" value="30" />
+              <output id="ime-floating-mic-size-value" for="ime-floating-mic-size">30 px</output>
+              <span id="ime-mic-preview" class="mic-preview" aria-hidden="true"></span>
+            </div>
+            <p class="hint">桌面悬浮麦克风按钮的边长（逻辑像素），随系统 DPI 缩放；保存后立即生效。</p>
+          </div>
+          <div class="field">
+            <label for="ime-hud-enabled">
+              <input id="ime-hud-enabled" type="checkbox" />
+              显示录音、识别与错误状态悬浮提示（HUD）
+            </label>
+          </div>
+          <p id="ime-config-path" class="hint small"></p>
+        </section>
+      </div>
+
+      <section id="diagnostics-card" class="card">
         <div class="card-head">
           <div>
-            <h2>语音输入设置</h2>
-            <p class="hint">保存在 IME 自己的配置文件里，不写入 DSH 语音插件配置。</p>
+            <h2>系统权限与环境诊断</h2>
+            <p class="hint">检查本机录音后端、全局热键/辅助功能与输入监控权限。</p>
           </div>
+          <button id="refresh-diagnostics" type="button" class="outline">重新检查</button>
         </div>
-        <div class="field">
-          <label for="ime-provider">语音引擎</label>
-          <select id="ime-provider"></select>
-        </div>
-        <div class="field">
-          <label for="ime-language">识别语言</label>
-          <select id="ime-language">
-            <option value="auto">自动</option>
-            <option value="zh">中文</option>
-            <option value="en">English</option>
-            <option value="ja">日本語</option>
-            <option value="ko">한국어</option>
-          </select>
-        </div>
-        <div class="field">
-          <label for="ime-hotkey">语音热键</label>
-          <div class="hotkey-row">
-            <input id="ime-hotkey" type="text" autocomplete="off" spellcheck="false" placeholder="Ctrl+Alt+Space" />
-            <button id="ime-hotkey-record" type="button" class="outline">录制快捷键</button>
-          </div>
-          <p class="hint" id="ime-hotkey-display"></p>
-          <div id="ime-hotkey-warning" class="banner warning" hidden></div>
-          <p class="hint">点击“录制快捷键”后直接按下组合键即可绑定；录制时 Esc 取消，单独的修饰键会被忽略。macOS 默认热键是 Control+Option+Space（配置里写作 Ctrl+Alt+Space，Alt 即 Option），使用系统辅助功能下的全局热键，保存后即时生效；Linux fcitx5 与 Windows 托盘全局钩子使用同一个配置项。</p>
-        </div>
-        <div class="field">
-          <label for="ime-trigger-mode">触发方式</label>
-          <select id="ime-trigger-mode">
-            <option value="hold">按住说话，松开结束</option>
-            <option value="toggle">按一下开始，再按结束</option>
-          </select>
-        </div>
-        <div class="field">
-          <label for="ime-floating-mic-size">悬浮球大小（Windows / Linux / macOS）</label>
-          <div class="range-row">
-            <input id="ime-floating-mic-size" type="range" min="20" max="64" step="1" value="30" />
-            <output id="ime-floating-mic-size-value" for="ime-floating-mic-size">30 px</output>
-          </div>
-          <p class="hint">桌面悬浮麦克风按钮的边长（逻辑像素），随系统 DPI 缩放；保存后立即生效。</p>
-        </div>
-        <div class="field">
-          <label for="ime-auto-commit">
-            <input id="ime-auto-commit" type="checkbox" />
-            识别完成后自动上屏（关闭后等待确认）
-          </label>
-        </div>
-        <div class="field">
-          <label for="ime-vad-auto-stop">
-            <input id="ime-vad-auto-stop" type="checkbox" />
-            末尾静音后自动结束
-          </label>
-        </div>
-        <div class="field">
-          <label for="ime-hotwords-enabled">
-            <input id="ime-hotwords-enabled" type="checkbox" />
-            启用热词
-          </label>
-        </div>
-        <div class="field">
-          <label for="ime-hotwords">热词（每行一个）</label>
-          <textarea id="ime-hotwords" spellcheck="false"></textarea>
-        </div>
-        <div class="field">
-          <label for="ime-hotwords-models">适用模型族（逗号分隔）</label>
-          <input id="ime-hotwords-models" type="text" autocomplete="off" spellcheck="false" />
-        </div>
-        <p id="ime-config-path" class="hint"></p>
+        <div id="env-diagnostics" class="access-panel"></div>
+        <div id="system-keyboard-access" class="access-panel"></div>
       </section>
 
       <section class="card">
@@ -101,12 +167,12 @@
           <span class="switch-text">
             <strong>启用遥控器</strong>
             <small>
-              默认关闭。启用时必须手动选择一只遥控器；本插件不会自动接管，也不会检测另一个程序是否占用同一只遥控器。
+              可选扩展，默认关闭。启用时必须手动选择一只遥控器；本插件不会自动接管，也不会检测另一个程序是否占用同一只遥控器。
             </small>
           </span>
         </label>
         <p id="disabled-note" class="hint">
-          关闭时不会连接任何遥控器。语音输入仍使用系统默认麦克风。
+          关闭时不会连接任何遥控器。语音输入仍使用系统默认或上方指定的麦克风。
         </p>
       </section>
 
@@ -129,7 +195,7 @@
 
         <section class="card">
           <div class="card-head">
-            <h2>权限</h2>
+            <h2>遥控器权限</h2>
             <button id="refresh-access" type="button" class="outline">重新检查</button>
           </div>
           <div id="remote-access" class="access-panel"></div>
@@ -140,7 +206,7 @@
           <h2>语音键</h2>
           <p>
             <strong>麦克风键始终接管，并使用遥控器自己的麦克风。</strong>
-            输入法的其它触发方式（热键、按键映射触发的听写等）一律使用系统默认麦克风。
+            输入法的其它触发方式（热键、悬浮窗、按键映射触发的听写等）一律使用系统麦克风。
           </p>
         </section>
 

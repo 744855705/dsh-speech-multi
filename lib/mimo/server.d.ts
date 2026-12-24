@@ -1,3 +1,4 @@
+import type { Config } from '../config.ts';
 import type { MimoPaths } from './spec.ts';
 /** Where a resident CrispASR server listens and what it serves. */
 export interface CrispServerOptions {
@@ -39,7 +40,7 @@ export declare function serverArguments(paths: MimoPaths, port: number, threads:
  * @param binary - CrispASR executable path.
  * @returns environment additions.
  */
-export declare function runtimeEnvironment(binary: string): Record<string, string>;
+export declare function runtimeEnvironment(binary: string, config?: Pick<Config, 'gpuRuntimeDir' | 'gpuToolchainRoot'> | undefined): Record<string, string>;
 /**
  * Extract the transcript from CrispASR's OpenAI-compatible JSON response.
  * @param payload - parsed response body.

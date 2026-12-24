@@ -66,6 +66,7 @@ const INTEGRATED_PATTERNS: readonly RegExp[] = [
   /\bAPU\b/iu,
   /Radeon(?:\(TM\)|™)?\s*Graphics\b/iu,
   /\bVega\s+\d+\b/iu,
+  /\bIntel(?:\(R\)|®)?\b.*\b(?:UHD|HD|Iris)\b/iu,
   // A phone's GPU is part of the same package as the processor and shares its memory; the OpenCL
   // report says nothing about the class, so the name is what identifies it.
   /\bAdreno\b/iu,
@@ -462,7 +463,7 @@ export function detectGpu(prefer?: GpuBackend | undefined,
       ready: () => {
         // A host that cross-compiles does not build Vulkan at all: on Adreno its quantised kernels
         // return garbled text for everything but BF16, while OpenCL is correct at every precision.
-        if (platform.runtimeSource === 'build') return false
+        if (platform.runtimePreference === 'build-first') return false
         const tools = platform.vulkanTools()
         if (tools.vulkaninfo === undefined) return false
         // glslc only matters where the shaders are compiled from source; a supplied runtime carries

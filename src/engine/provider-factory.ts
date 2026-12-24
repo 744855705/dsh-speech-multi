@@ -72,7 +72,7 @@ export function createProviderInstance(descriptor: ProviderDescriptor, config: C
       const spec = descriptor.gpuSpec
       if (spec === undefined) throw new Error(`speech-multi provider ${descriptor.id} has no GPU spec`)
       if (resolved.device === undefined) throw new Error(`speech-multi provider ${descriptor.id} has no resolved GPU device`)
-      return new GpuProvider(context, config, spec, resolved.device, manifest) as unknown as EngineProvider
+      return new GpuProvider(context, config, spec, resolved.device, manifest, visible.maxRecordingSeconds) as unknown as EngineProvider
     }
     case 'mimo': {
       const spec = descriptor.mimoSpec

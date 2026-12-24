@@ -1,30 +1,56 @@
 /*
- * Windows tray helper for route C (global hotkey + SendInput).
+ * Windows tray helper for route C (global hotkey + SendInput) with a TSF fallback.
  *
- * It only owns the Windows-facing edges: it registers a low-level keyboard hook for the trigger
- * key and preview keys, starts the shared Node helper, and injects committed text with SendInput.
- * Provider selection, recording (through wasapi-recorder.exe) and engine IPC all stay in the Node
+ * It owns the Windows-facing edges: the global low-level keyboard hook, the shared Node IME
+ * helper process, the GDI+ floating microphone and status HUD, and the tray menu. Provider
+ * selection, recording (through wasapi-recorder.exe) and engine IPC all stay in the Node
  * helper, the same one the Linux fcitx5 addon talks to.
+ *
+ * Rendering contract: ime/shared/ui-spec.json is the single source of truth for the floating
+ * microphone (28% corner-radius squircle, six visual states) and the status HUD (10 px rounded
+ * #1C1C20 card at 92% opacity). Every window is a layered GDI+ surface presented through
+ * UpdateLayeredWindow, so the edges stay anti-aliased at any DPI and the HUD really is
+ * click-through.
  */
+// Windows 10 is the floor: WM_DPICHANGED, GetTickCount64 and CancelSynchronousIo all need it,
+// and the SDK hides them when _WIN32_WINNT still defaults to an older target.
+#ifndef _WIN32_WINNT
+#define _WIN32_WINNT 0x0A00
+#endif
 #define NOMINMAX
+
+// <gdiplustypes.h> calls unqualified min/max the moment <gdiplus.h> pulls it in, and NOMINMAX has
+// already removed the macros. Both the standard header and the Gdiplus-scope using-declarations
+// therefore have to be visible BEFORE <gdiplus.h>; placing them after it was an MSVC/Wine C3861.
+#include <algorithm>
+
+namespace Gdiplus {
+using std::max;
+using std::min;
+}
+
 #include <windows.h>
 #include <objbase.h>
 #include <UIAutomationClient.h>
 #include <shellapi.h>
+#include <gdiplus.h>
 
 #pragma comment(lib, "ole32.lib")
 #pragma comment(lib, "oleaut32.lib")
 #pragma comment(lib, "uuid.lib")
+#pragma comment(lib, "gdiplus.lib")
 
 #include "../resource.h"
 
-#include <algorithm>
 #include <atomic>
 #include <cmath>
 #include <condition_variable>
-#include <cwchar>
 #include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <cwchar>
 #include <deque>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -32,51 +58,40 @@
 
 namespace {
 
-constexpr UINT kTrayMessage = WM_APP + 4;
 constexpr UINT kStateMessage = WM_APP + 1;
 constexpr UINT kCommitMessage = WM_APP + 2;
 constexpr UINT kPreviewMessage = WM_APP + 3;
+constexpr UINT kTrayMessage = WM_APP + 4;
 constexpr UINT kMicSizeMessage = WM_APP + 5;
+constexpr UINT kMicPositionMessage = WM_APP + 6;
 constexpr UINT_PTR kHelperWatchdogTimerId = 2;
 constexpr UINT kHelperWatchdogTickMs = 1000;
+constexpr UINT_PTR kHudTimerId = 1;
+constexpr UINT kHudTickMs = 300;
 constexpr ULONGLONG kHelperHealthyMs = 15000;
 constexpr ULONGLONG kHelperRetryDelaysMs[] = {2000, 4000, 8000, 15000};
 constexpr int kMicSizeMin = 20;
 constexpr int kMicSizeMax = 64;
 constexpr int kMicSizeDefault = 30;
+constexpr int kMicEdgeMargin = 24;
+constexpr int kMicDragThresholdPx = 4;
+constexpr float kMicCornerRadiusRatio = 0.28f;
+constexpr int kHudCornerRadius = 10;
+constexpr int kHudPaddingX = 14;
+constexpr int kHudPaddingY = 12;
+constexpr int kHudMinWidth = 220;
+constexpr int kHudMaxWidth = 420;
+constexpr int kHudTitlePx = 14;
+constexpr int kHudSubtitlePx = 12;
+constexpr int kHudBorderWidth = 1;
+constexpr ULONGLONG kErrorDisplayMs = 5000;
+constexpr ULONGLONG kUiaSnapshotMaxAgeMs = 2000;
+constexpr ULONGLONG kUiaRequestIntervalMs = 200;
+constexpr size_t kTooltipSummaryChars = 40;
 const wchar_t *kPipeName = L"\\\\.\\pipe\\dsh-speech-ime-control";
-
-HWND gWindow = nullptr;
-std::mutex gQueueMutex;
-std::condition_variable gQueueReady;
-std::deque<std::string> gPipeQueue;
-std::string gState = "idle";
-std::string gTriggerMode = "hold";
-std::atomic<bool> gRunning{true};
-HHOOK gKeyboardHook = nullptr;
-bool gHotkeyDown = false;
-NOTIFYICONDATAW gTray{};
-PROCESS_INFORMATION gHelperProcess{};
-size_t gHelperRetryIndex = 0;
-ULONGLONG gHelperStartedAt = 0;
-ULONGLONG gHelperNextRetryAt = 0;
-std::wstring gConfigDirectory;
-std::wstring gPreview;
-std::mutex gStateMutex;
-bool gOwnerTsf = false;
-HWND gPreviewWindow = nullptr;
-HWND gMicWindow = nullptr;
-IUIAutomation *gUia = nullptr;
-std::wstring gHudMain;
-std::wstring gHudTarget;
-std::wstring gHudDetail;
-std::wstring gHudWindowTitle;
-bool gHudPreview = false;
-COLORREF gHudMainColor = RGB(245, 245, 245);
-int gMicWindowSize = kMicSizeDefault;
-bool gMicDragging = false;
-POINT gMicDragStart{};
-POINT gMicDragWindowStart{};
+const wchar_t *kHudClass = L"DshSpeechImeHud";
+const wchar_t *kMicClass = L"DshSpeechImeMicFloat";
+const wchar_t *kTaskbarCreatedName = L"TaskbarCreated";
 
 struct HotkeySpec {
     UINT vk = VK_SPACE;
@@ -85,7 +100,96 @@ struct HotkeySpec {
     bool shift = false;
     bool meta = false;
 };
+
+enum MicBadge {
+    kBadgeNone = 0,
+    kBadgeStop,
+    kBadgeEllipsis,
+    kBadgeCheck,
+    kBadgeExclamation,
+    kBadgeSlash,
+};
+
+struct MicVisual {
+    BYTE r;
+    BYTE g;
+    BYTE b;
+    float opacity;
+    float hoverOpacity;
+    int badge;
+};
+
+// Colours and alphas are copied verbatim from ime/shared/ui-spec.json floatingMic.states.
+constexpr MicVisual kMicIdle{31, 111, 235, 0.90f, 1.0f, kBadgeNone};
+constexpr MicVisual kMicRecording{207, 34, 46, 0.96f, 1.0f, kBadgeStop};
+constexpr MicVisual kMicBusy{110, 119, 129, 0.92f, 1.0f, kBadgeEllipsis};
+constexpr MicVisual kMicPreview{26, 127, 55, 0.96f, 1.0f, kBadgeCheck};
+constexpr MicVisual kMicError{217, 119, 6, 0.96f, 1.0f, kBadgeExclamation};
+constexpr MicVisual kMicDisconnected{87, 96, 106, 0.55f, 0.75f, kBadgeSlash};
+
+struct MicPlacement {
+    bool hasValue = false;
+    int x = 0;
+    int y = 0;
+};
+
+struct CaretAnchor {
+    POINT nextLine{};
+    int lineTop = 0;
+    bool fromCaret = false;
+};
+
+struct UiaSnapshotData {
+    RECT rect{};
+    bool valid = false;
+    ULONGLONG stamp = 0;
+};
+
+HWND gWindow = nullptr;
+HWND gHudWindow = nullptr;
+HWND gMicWindow = nullptr;
+std::mutex gStateMutex;
+std::string gState = "idle";
+std::wstring gPreview;
+std::wstring gLastError;
+std::wstring gProviderName;
+std::string gTriggerSource;
+bool gHudEnabled = true;
+bool gHelperConnected = false;
+ULONGLONG gErrorUntil = 0;
 HotkeySpec gHotkey;
+std::atomic<bool> gRunning{true};
+std::atomic<bool> gHotkeyDown{false};
+HHOOK gKeyboardHook = nullptr;
+NOTIFYICONDATAW gTray{};
+UINT gTaskbarCreatedMessage = 0;
+PROCESS_INFORMATION gHelperProcess{};
+size_t gHelperRetryIndex = 0;
+ULONGLONG gHelperStartedAt = 0;
+ULONGLONG gHelperNextRetryAt = 0;
+std::wstring gConfigDirectory;
+std::mutex gQueueMutex;
+std::condition_variable gQueueReady;
+std::deque<std::string> gPipeQueue;
+HANDLE gReaderThread = nullptr;
+int gMicLogicalSize = kMicSizeDefault;
+bool gMicDragging = false;
+bool gMicHover = false;
+POINT gMicDragStart{};
+POINT gMicDragWindowStart{};
+std::string gMicRenderKey;
+bool gHudVisible = false;
+std::wstring gHudRenderKey;
+ULONG_PTR gGdiplusToken = 0;
+bool gGdiplusReady = false;
+
+std::mutex gUiaMutex;
+UiaSnapshotData gUiaSnapshot;
+std::mutex gUiaRequestMutex;
+std::condition_variable gUiaRequestReady;
+bool gUiaRequestPending = false;
+bool gUiaStop = false;
+ULONGLONG gUiaLastRequest = 0;
 
 std::string currentState() {
     std::lock_guard<std::mutex> lock(gStateMutex);
@@ -102,9 +206,51 @@ std::wstring currentPreview() {
     return gPreview;
 }
 
+std::wstring currentProviderName() {
+    std::lock_guard<std::mutex> lock(gStateMutex);
+    return gProviderName;
+}
+
+std::wstring currentLastError() {
+    std::lock_guard<std::mutex> lock(gStateMutex);
+    return gLastError;
+}
+
+std::string currentTriggerSource() {
+    std::lock_guard<std::mutex> lock(gStateMutex);
+    return gTriggerSource;
+}
+
+bool helperConnected() {
+    std::lock_guard<std::mutex> lock(gStateMutex);
+    return gHelperConnected;
+}
+
+bool hudEnabled() {
+    std::lock_guard<std::mutex> lock(gStateMutex);
+    return gHudEnabled;
+}
+
+bool errorVisible() {
+    std::lock_guard<std::mutex> lock(gStateMutex);
+    return gErrorUntil != 0 && GetTickCount64() < gErrorUntil;
+}
+
+std::wstring truncateLabel(const std::wstring &value, size_t limit) {
+    if (value.size() <= limit) return value;
+    size_t cut = limit;
+    // Never split a UTF-16 surrogate pair: a lone half renders as a replacement glyph.
+    if (cut > 0 && cut < value.size() && value[cut - 1] >= 0xD800 && value[cut - 1] <= 0xDBFF) --cut;
+    std::wstring out = value.substr(0, cut);
+    while (!out.empty() && (out.back() == L'\r' || out.back() == L'\n' || out.back() == L' ')) out.pop_back();
+    out += L"…";
+    return out;
+}
+
 std::string utf8FromWide(const std::wstring &value) {
     if (value.empty()) return {};
     const int size = WideCharToMultiByte(CP_UTF8, 0, value.data(), static_cast<int>(value.size()), nullptr, 0, nullptr, nullptr);
+    if (size <= 0) return {};
     std::string out(static_cast<size_t>(size), '\0');
     WideCharToMultiByte(CP_UTF8, 0, value.data(), static_cast<int>(value.size()), out.data(), size, nullptr, nullptr);
     return out;
@@ -113,6 +259,7 @@ std::string utf8FromWide(const std::wstring &value) {
 std::wstring wideFromUtf8(const std::string &value) {
     if (value.empty()) return {};
     const int size = MultiByteToWideChar(CP_UTF8, 0, value.data(), static_cast<int>(value.size()), nullptr, 0);
+    if (size <= 0) return {};
     std::wstring out(static_cast<size_t>(size), L'\0');
     MultiByteToWideChar(CP_UTF8, 0, value.data(), static_cast<int>(value.size()), out.data(), size);
     return out;
@@ -174,17 +321,26 @@ void sendTrigger(const char *action) {
     writePipeLine(std::string("{\"type\":\"trigger\",\"action\":\"") + action + "\"}");
 }
 
+void sendKeyTap(WORD virtualKey) {
+    INPUT inputs[2]{};
+    inputs[0].type = INPUT_KEYBOARD;
+    inputs[0].ki.wVk = virtualKey;
+    inputs[1] = inputs[0];
+    inputs[1].ki.dwFlags = KEYEVENTF_KEYUP;
+    SendInput(2, inputs, sizeof(INPUT));
+}
+
 void sendUnicodeText(const std::wstring &text) {
-    for (const wchar_t ch : text) {
-        INPUT inputs[2]{};
-        if (ch == L'\n' || ch == L'\r') {
-            inputs[0].type = INPUT_KEYBOARD;
-            inputs[0].ki.wVk = VK_RETURN;
-            inputs[1] = inputs[0];
-            inputs[1].ki.dwFlags = KEYEVENTF_KEYUP;
-            SendInput(2, inputs, sizeof(INPUT));
+    for (size_t index = 0; index < text.size(); ++index) {
+        const wchar_t ch = text[index];
+        if (ch == L'\r' || ch == L'\n') {
+            // A transcript may carry CRLF. Skip the LF that follows a CR so a line break types
+            // exactly one Enter instead of two.
+            if (ch == L'\r' && index + 1 < text.size() && text[index + 1] == L'\n') ++index;
+            sendKeyTap(VK_RETURN);
             continue;
         }
+        INPUT inputs[2]{};
         inputs[0].type = INPUT_KEYBOARD;
         inputs[0].ki.wScan = ch;
         inputs[0].ki.dwFlags = KEYEVENTF_UNICODE;
@@ -225,8 +381,28 @@ std::string jsonString(const std::string &line, const char *field) {
                     else if (h >= 'a' && h <= 'f') code |= static_cast<unsigned int>(h - 'a' + 10);
                     else if (h >= 'A' && h <= 'F') code |= static_cast<unsigned int>(h - 'A' + 10);
                 }
-                const wchar_t wide[1] = {static_cast<wchar_t>(code)};
-                out += utf8FromWide(std::wstring(wide, 1));
+                std::wstring combined(1, static_cast<wchar_t>(code));
+                // JSON escapes characters outside the BMP as a UTF-16 surrogate pair. Both halves
+                // must be decoded together: converting each on its own produced two replacement
+                // characters, which is why Emoji and rare CJK arrived as U+FFFD.
+                if (code >= 0xD800 && code <= 0xDBFF && cursor + 6 <= line.size()
+                    && line[cursor] == '\\' && line[cursor + 1] == 'u') {
+                    unsigned int low = 0;
+                    bool valid = true;
+                    for (size_t i = 0; i < 4; ++i) {
+                        const char h = line[cursor + 2 + i];
+                        low <<= 4;
+                        if (h >= '0' && h <= '9') low |= static_cast<unsigned int>(h - '0');
+                        else if (h >= 'a' && h <= 'f') low |= static_cast<unsigned int>(h - 'a' + 10);
+                        else if (h >= 'A' && h <= 'F') low |= static_cast<unsigned int>(h - 'A' + 10);
+                        else { valid = false; break; }
+                    }
+                    if (valid && low >= 0xDC00 && low <= 0xDFFF) {
+                        combined.push_back(static_cast<wchar_t>(low));
+                        cursor += 6;
+                    }
+                }
+                out += utf8FromWide(combined);
                 break;
             }
             default: out.push_back(escaped); break;
@@ -260,6 +436,11 @@ bool jsonBoolean(const std::string &line, const char *field, bool &value) {
     return false;
 }
 
+bool jsonBoolValue(const std::string &line, const char *field) {
+    bool value = false;
+    return jsonBoolean(line, field, value) && value;
+}
+
 bool parseHotkeySpec(const std::string &line, HotkeySpec &out) {
     const size_t at = line.find("\"hotkeySpec\":");
     if (at == std::string::npos) return false;
@@ -281,15 +462,30 @@ bool parseHotkeySpec(const std::string &line, HotkeySpec &out) {
     return true;
 }
 
-void copyTip(const wchar_t *text) {
-    const size_t capacity = sizeof(gTray.szTip) / sizeof(gTray.szTip[0]);
-    std::wcsncpy(gTray.szTip, text, capacity - 1);
-    gTray.szTip[capacity - 1] = L'\0';
+// 1 = object parsed, 0 = field missing or malformed, -1 = explicit null (reset to default).
+int parseMicPosition(const std::string &line, int &x, int &y) {
+    const std::string key = "\"floatingMicPosition\":";
+    const size_t start = line.find(key);
+    if (start == std::string::npos) return 0;
+    size_t cursor = start + key.size();
+    while (cursor < line.size() && (line[cursor] == ' ' || line[cursor] == '\t')) ++cursor;
+    if (cursor >= line.size()) return 0;
+    if (line.compare(cursor, 4, "null") == 0) return -1;
+    if (line[cursor] != '{') return 0;
+    const size_t end = line.find('}', cursor);
+    if (end == std::string::npos) return 0;
+    const std::string object = line.substr(cursor, end - cursor);
+    int parsedX = 0;
+    int parsedY = 0;
+    if (!jsonNumber(object, "x", parsedX) || !jsonNumber(object, "y", parsedY)) return 0;
+    x = parsedX;
+    y = parsedY;
+    return 1;
 }
 
-void updateTooltip(const std::wstring &text) {
-    copyTip(text.c_str());
-    Shell_NotifyIconW(NIM_MODIFY, &gTray);
+void markHelperConnected(bool connected) {
+    std::lock_guard<std::mutex> lock(gStateMutex);
+    gHelperConnected = connected;
 }
 
 void handleLine(const std::string &line) {
@@ -300,71 +496,87 @@ void handleLine(const std::string &line) {
             std::lock_guard<std::mutex> lock(gStateMutex);
             gHotkey = parsed;
         }
-        const std::string triggerMode = jsonString(line, "triggerMode");
-        if (triggerMode == "hold" || triggerMode == "toggle") {
-            std::lock_guard<std::mutex> lock(gStateMutex);
-            gTriggerMode = triggerMode;
-        }
         int floatingMicSize = 0;
-        if (jsonNumber(line, "floatingMicSize", floatingMicSize)) {
-            if (floatingMicSize < kMicSizeMin) floatingMicSize = kMicSizeMin;
-            else if (floatingMicSize > kMicSizeMax) floatingMicSize = kMicSizeMax;
-            PostMessageW(gWindow, kMicSizeMessage, static_cast<WPARAM>(floatingMicSize), 0);
-        }
-        if (type == "hello") {
-            const std::string state = jsonString(line, "state");
-            if (!state.empty()) {
-                std::lock_guard<std::mutex> lock(gStateMutex);
-                gState = state;
+        bool hudEnabledValue = true;
+        {
+            std::lock_guard<std::mutex> lock(gStateMutex);
+            if (jsonBoolean(line, "hudEnabled", hudEnabledValue)) gHudEnabled = hudEnabledValue;
+            // A settings reload carries the new provider name when the user switches engines in
+            // the settings page, so the tray menu must follow it on "settings" too, not only hello.
+            const std::string providerName = jsonString(line, "providerName");
+            if (!providerName.empty()) gProviderName = wideFromUtf8(providerName);
+            if (type == "hello") {
+                const std::string state = jsonString(line, "state");
+                if (!state.empty()) gState = state;
             }
-            PostMessageW(gWindow, kStateMessage, 0, 0);
         }
+        if (jsonNumber(line, "floatingMicSize", floatingMicSize)) {
+            floatingMicSize = std::clamp(floatingMicSize, kMicSizeMin, kMicSizeMax);
+            if (gWindow != nullptr) PostMessageW(gWindow, kMicSizeMessage, static_cast<WPARAM>(floatingMicSize), 0);
+        }
+        int positionX = 0;
+        int positionY = 0;
+        const int positionResult = parseMicPosition(line, positionX, positionY);
+        if (positionResult != 0 && gWindow != nullptr) {
+            auto *placement = new MicPlacement{positionResult > 0, positionX, positionY};
+            PostMessageW(gWindow, kMicPositionMessage, 0, reinterpret_cast<LPARAM>(placement));
+        }
+        if (gWindow != nullptr) PostMessageW(gWindow, kStateMessage, 0, 0);
         return;
     }
     if (type == "state") {
         const std::string state = jsonString(line, "state");
-        const bool ownerTsf = jsonString(line, "owner") == "tsf";
+        const std::string triggerSource = jsonString(line, "triggerSource");
+        const std::string providerName = jsonString(line, "providerName");
+        const bool preserveError = jsonBoolValue(line, "preserveError");
         {
             std::lock_guard<std::mutex> lock(gStateMutex);
-            gState = state;
-            gOwnerTsf = ownerTsf;
+            if (!state.empty()) gState = state;
+            if (!triggerSource.empty()) gTriggerSource = triggerSource;
+            if (!providerName.empty()) gProviderName = wideFromUtf8(providerName);
+            // The helper reports "idle + preserveError" right after a failure. Keep the error card
+            // up for the rest of its window instead of flashing it away; an idle without that flag
+            // ends the window immediately.
+            if (state == "idle" && !(preserveError && GetTickCount64() < gErrorUntil)) gErrorUntil = 0;
+            // Any active state means the user has moved on: without this, a retry started inside
+            // the 5 s window kept the button orange and the card stuck on "语音输入失败", because
+            // micVisualFor() and buildHudContent() both rank errorActive first.
+            const bool activeState = state == "recording" || state == "transcribing"
+                || state == "preparing" || state == "loading" || state == "preview";
+            if (activeState) gErrorUntil = 0;
         }
-        std::wstring label = L"DSH 语音输入";
-        if (state == "recording") label += L" — 录音中";
-        else if (state == "transcribing") label += L" — 识别中";
-        else if (state == "preparing" || state == "loading") label += L" — 准备中";
-        else if (state == "preview") label += L" — 预览";
-        updateTooltip(label);
-        PostMessageW(gWindow, kStateMessage, 0, 0);
+        if (gWindow != nullptr) PostMessageW(gWindow, kStateMessage, 0, 0);
         return;
     }
     if (type == "preview") {
         const std::wstring text = wideFromUtf8(jsonString(line, "text"));
-        const bool ownerTsf = jsonString(line, "owner") == "tsf";
         {
             std::lock_guard<std::mutex> lock(gStateMutex);
             gPreview = text;
-            gOwnerTsf = ownerTsf;
+            // A finished transcript replaces whatever error card was still ticking down.
+            gErrorUntil = 0;
         }
-        updateTooltip(L"DSH 语音输入 — " + text.substr(0, 40));
-        PostMessageW(gWindow, kPreviewMessage, 0, 0);
+        if (gWindow != nullptr) PostMessageW(gWindow, kPreviewMessage, 0, 0);
         return;
     }
     if (type == "commit") {
-        const bool ownerTsf = jsonString(line, "owner") == "tsf";
-        {
-            std::lock_guard<std::mutex> lock(gStateMutex);
-            gOwnerTsf = ownerTsf;
-        }
-        if (ownerTsf) return; // the TSF text service owns this insertion
+        if (jsonString(line, "owner") == "tsf") return; // the TSF text service owns this insertion
         const std::wstring text = wideFromUtf8(jsonString(line, "text"));
+        if (gWindow == nullptr) return;
         auto *payload = new std::wstring(text);
-        PostMessageW(gWindow, kCommitMessage, 0, reinterpret_cast<LPARAM>(payload));
+        if (PostMessageW(gWindow, kCommitMessage, 0, reinterpret_cast<LPARAM>(payload)) == FALSE) delete payload;
         return;
     }
     if (type == "error") {
         const std::wstring message = wideFromUtf8(jsonString(line, "message"));
-        updateTooltip(L"DSH 语音输入 — " + message.substr(0, 40));
+        int expiresMs = 0;
+        if (!jsonNumber(line, "expiresMs", expiresMs) || expiresMs <= 0) expiresMs = static_cast<int>(kErrorDisplayMs);
+        {
+            std::lock_guard<std::mutex> lock(gStateMutex);
+            gLastError = message;
+            gErrorUntil = GetTickCount64() + static_cast<ULONGLONG>(expiresMs);
+        }
+        if (gWindow != nullptr) PostMessageW(gWindow, kStateMessage, 0, 0);
     }
 }
 
@@ -382,6 +594,7 @@ void pipeReader() {
             Sleep(150);
             continue;
         }
+        markHelperConnected(true);
         std::string buffer;
         char chunk[4096];
         for (;;) {
@@ -399,48 +612,54 @@ void pipeReader() {
             buffer.erase(0, position);
         }
         CloseHandle(pipe);
+        markHelperConnected(false);
         if (!gRunning) break;
         // A dead helper must never leave a stale recording/transcribing HUD on screen.
-        bool resetState = false;
         {
             std::lock_guard<std::mutex> lock(gStateMutex);
-            if (gState != "idle" || !gPreview.empty() || gOwnerTsf) {
-                gState = "idle";
-                gPreview.clear();
-                gOwnerTsf = false;
-                resetState = true;
-            }
+            gState = "idle";
+            gPreview.clear();
+            gTriggerSource.clear();
         }
-        if (resetState && gRunning.load() && gWindow != nullptr) {
-            updateTooltip(L"DSH 语音输入");
-            PostMessageW(gWindow, kStateMessage, 0, 0);
-        }
+        // A held trigger must not stay latched across a helper restart, otherwise the next
+        // key-down of the hotkey is swallowed as if it were autorepeat.
+        gHotkeyDown = false;
+        if (gWindow != nullptr) PostMessageW(gWindow, kStateMessage, 0, 0);
         Sleep(150);
     }
+    markHelperConnected(false);
 }
 
 LRESULT CALLBACK keyboardHook(int code, WPARAM wParam, LPARAM lParam) {
     if (code == HC_ACTION) {
         const auto *event = reinterpret_cast<KBDLLHOOKSTRUCT *>(lParam);
-        if ((event->flags & LLKHF_INJECTED) == 0) {
+        if (event != nullptr && (event->flags & LLKHF_INJECTED) == 0) {
             const bool release = wParam == WM_KEYUP || wParam == WM_SYSKEYUP;
             const std::string state = currentState();
-            const bool preview = state == "preview";
-            if (preview && (event->vkCode == VK_RETURN || event->vkCode == VK_ESCAPE)) {
+            const HotkeySpec hotkey = currentHotkey();
+            // Only a bare key press is ours: Ctrl+Enter, Alt+Esc or Win+Enter belong to the app.
+            const bool plainKey = (GetAsyncKeyState(VK_CONTROL) & 0x8000) == 0
+                && (GetAsyncKeyState(VK_MENU) & 0x8000) == 0
+                && ((GetAsyncKeyState(VK_LWIN) | GetAsyncKeyState(VK_RWIN)) & 0x8000) == 0;
+            if (state == "preview" && plainKey && (event->vkCode == VK_RETURN || event->vkCode == VK_ESCAPE)) {
                 if (!release) sendTrigger(event->vkCode == VK_RETURN ? "confirm" : "cancel");
                 return 1;
             }
-            if (state == "recording" && event->vkCode == VK_ESCAPE) {
+            if (state == "recording" && plainKey && event->vkCode == VK_ESCAPE) {
                 if (!release) sendTrigger("cancel");
                 return 1;
             }
-            const HotkeySpec hotkey = currentHotkey();
             if (event->vkCode == hotkey.vk) {
+                // Windows repeats WM_KEYDOWN every ~33 ms while the key is held. The first event
+                // already started the utterance, so eat the repeats before the foreground window
+                // sees them; they used to leak into the app as typed characters.
+                if (!release && gHotkeyDown) return 1;
                 const bool ctrl = (GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0;
                 const bool alt = (GetAsyncKeyState(VK_MENU) & 0x8000) != 0;
                 const bool shift = (GetAsyncKeyState(VK_SHIFT) & 0x8000) != 0;
                 const bool meta = ((GetAsyncKeyState(VK_LWIN) | GetAsyncKeyState(VK_RWIN)) & 0x8000) != 0;
-                if (!release && ctrl == hotkey.ctrl && alt == hotkey.alt && shift == hotkey.shift && meta == hotkey.meta && !gHotkeyDown) {
+                if (!release && ctrl == hotkey.ctrl && alt == hotkey.alt && shift == hotkey.shift
+                    && meta == hotkey.meta && !gHotkeyDown) {
                     gHotkeyDown = true;
                     sendTrigger("press");
                     return 1;
@@ -454,6 +673,753 @@ LRESULT CALLBACK keyboardHook(int code, WPARAM wParam, LPARAM lParam) {
         }
     }
     return CallNextHookEx(gKeyboardHook, code, wParam, lParam);
+}
+
+using GetDpiForWindowProc = UINT(WINAPI *)(HWND);
+
+UINT windowDpi(HWND window) {
+    static GetDpiForWindowProc getDpiForWindow = nullptr;
+    static bool resolved = false;
+    if (!resolved) {
+        resolved = true;
+        const HMODULE user32 = GetModuleHandleW(L"user32.dll");
+        if (user32 != nullptr) {
+            getDpiForWindow = reinterpret_cast<GetDpiForWindowProc>(GetProcAddress(user32, "GetDpiForWindow"));
+        }
+    }
+    if (getDpiForWindow != nullptr && window != nullptr) {
+        const UINT dpi = getDpiForWindow(window);
+        if (dpi >= 48) return dpi;
+    }
+    return 96;
+}
+
+int scaleForDpi(int value, UINT dpi) {
+    if (dpi == 0) return value;
+    return MulDiv(value, static_cast<int>(dpi), 96);
+}
+
+RECT monitorWorkAreaForRect(const RECT &rect) {
+    HMONITOR monitor = MonitorFromRect(&rect, MONITOR_DEFAULTTONEAREST);
+    MONITORINFO info{};
+    info.cbSize = sizeof(info);
+    if (monitor != nullptr && GetMonitorInfoW(monitor, &info) != FALSE) return info.rcWork;
+    RECT fallback{0, 0, GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)};
+    return fallback;
+}
+
+int clampToRange(int value, int minimum, int maximum) {
+    if (maximum < minimum) return minimum;
+    return std::max(minimum, std::min(maximum, value));
+}
+
+POINT clampTopLeft(int x, int y, int width, int height, const RECT &work) {
+    POINT point{};
+    point.x = clampToRange(x, static_cast<int>(work.left), static_cast<int>(work.right) - width);
+    point.y = clampToRange(y, static_cast<int>(work.top), static_cast<int>(work.bottom) - height);
+    return point;
+}
+
+void enablePerMonitorDpi() {
+    const HMODULE user32 = GetModuleHandleW(L"user32.dll");
+    if (user32 == nullptr) return;
+    // app.manifest already declares PerMonitorV2; this runtime call is the fallback for a build
+    // whose manifest resource was stripped. -4 == DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2.
+    using SetDpiAwarenessContextProc = BOOL(WINAPI *)(HANDLE);
+    const auto setContext = reinterpret_cast<SetDpiAwarenessContextProc>(
+        GetProcAddress(user32, "SetProcessDpiAwarenessContext"));
+    if (setContext != nullptr && setContext(reinterpret_cast<HANDLE>(static_cast<INT_PTR>(-4))) != FALSE) return;
+    // Windows Vista..10 1607 fallback: system DPI awareness still beats bitmap stretching.
+    using SetProcessDpiAwareProc = BOOL(WINAPI *)();
+    const auto setLegacy = reinterpret_cast<SetProcessDpiAwareProc>(GetProcAddress(user32, "SetProcessDPIAware"));
+    if (setLegacy != nullptr) setLegacy();
+}
+
+struct LayeredSurface {
+    HDC dc = nullptr;
+    HBITMAP bitmap = nullptr;
+    HGDIOBJ previous = nullptr;
+    void *pixels = nullptr;
+    int width = 1;
+    int height = 1;
+
+    bool create(int surfaceWidth, int surfaceHeight) {
+        width = std::max(1, surfaceWidth);
+        height = std::max(1, surfaceHeight);
+        BITMAPINFO info{};
+        info.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+        info.bmiHeader.biWidth = width;
+        info.bmiHeader.biHeight = -height; // top-down: GDI+ then uses screen-style coordinates
+        info.bmiHeader.biPlanes = 1;
+        info.bmiHeader.biBitCount = 32;
+        info.bmiHeader.biCompression = BI_RGB;
+        dc = CreateCompatibleDC(nullptr);
+        if (dc == nullptr) return false;
+        bitmap = CreateDIBSection(dc, &info, DIB_RGB_COLORS, &pixels, nullptr, 0);
+        if (bitmap == nullptr || pixels == nullptr) return false;
+        previous = SelectObject(dc, bitmap);
+        // Zero-filled premultiplied ARGB is fully transparent: everything the shapes do not cover
+        // stays see-through instead of a black or blue rectangle.
+        std::memset(pixels, 0, static_cast<size_t>(width) * static_cast<size_t>(height) * 4u);
+        return true;
+    }
+
+    ~LayeredSurface() {
+        if (dc != nullptr) {
+            if (previous != nullptr) SelectObject(dc, previous);
+            if (bitmap != nullptr) DeleteObject(bitmap);
+            DeleteDC(dc);
+        }
+    }
+};
+
+bool presentLayeredWindow(HWND window, HDC sourceDc, int x, int y, int width, int height) {
+    if (window == nullptr || sourceDc == nullptr) return false;
+    HDC screenDc = GetDC(nullptr);
+    if (screenDc == nullptr) return false;
+    POINT destination{x, y};
+    POINT source{0, 0};
+    SIZE size{width, height};
+    BLENDFUNCTION blend{};
+    blend.BlendOp = AC_SRC_OVER;
+    blend.BlendFlags = 0;
+    blend.SourceConstantAlpha = 255;
+    blend.AlphaFormat = AC_SRC_ALPHA;
+    const BOOL updated = UpdateLayeredWindow(window, screenDc, &destination, &size, sourceDc, &source,
+                                            0, &blend, ULW_ALPHA);
+    ReleaseDC(nullptr, screenDc);
+    return updated != FALSE;
+}
+
+void addRoundedRect(Gdiplus::GraphicsPath &path, const Gdiplus::RectF &rect, Gdiplus::REAL radius) {
+    const Gdiplus::REAL diameter = radius * 2.0f;
+    if (diameter <= 1.0f) {
+        path.AddRectangle(rect);
+        return;
+    }
+    path.AddArc(rect.X, rect.Y, diameter, diameter, 180.0f, 90.0f);
+    path.AddArc(rect.X + rect.Width - diameter, rect.Y, diameter, diameter, 270.0f, 90.0f);
+    path.AddArc(rect.X + rect.Width - diameter, rect.Y + rect.Height - diameter, diameter, diameter, 0.0f, 90.0f);
+    path.AddArc(rect.X, rect.Y + rect.Height - diameter, diameter, diameter, 90.0f, 90.0f);
+    path.CloseFigure();
+}
+
+std::unique_ptr<Gdiplus::Font> makeUiFont(Gdiplus::REAL pixelSize, INT style) {
+    static const wchar_t *kFamilies[] = {L"Microsoft YaHei UI", L"Segoe UI", L"Microsoft Sans Serif"};
+    for (const wchar_t *name : kFamilies) {
+        auto family = std::make_unique<Gdiplus::FontFamily>(name);
+        if (family->IsAvailable()) {
+            auto font = std::make_unique<Gdiplus::Font>(family.get(), pixelSize, style, Gdiplus::UnitPixel);
+            if (font->GetLastStatus() == Gdiplus::Ok) return font;
+        }
+    }
+    auto fallback = std::make_unique<Gdiplus::Font>(Gdiplus::FontFamily::GenericSansSerif(), pixelSize, style,
+                                                    Gdiplus::UnitPixel);
+    if (fallback->GetLastStatus() != Gdiplus::Ok) return nullptr;
+    return fallback;
+}
+
+void drawMicGlyph(Gdiplus::Graphics &graphics, const Gdiplus::RectF &bounds, const Gdiplus::Color &color) {
+    const Gdiplus::REAL unit = bounds.Width;
+    const Gdiplus::REAL centerX = bounds.X + unit * 0.5f;
+    const Gdiplus::REAL capsuleWidth = unit * 0.20f;
+    const Gdiplus::REAL capsuleHeight = unit * 0.36f;
+    const Gdiplus::REAL capsuleTop = bounds.Y + unit * 0.20f;
+    Gdiplus::SolidBrush brush(color);
+    Gdiplus::Pen pen(color, std::max<Gdiplus::REAL>(1.0f, unit * 0.055f));
+    pen.SetStartCap(Gdiplus::LineCapRound);
+    pen.SetEndCap(Gdiplus::LineCapRound);
+    Gdiplus::RectF capsule{centerX - capsuleWidth / 2.0f, capsuleTop, capsuleWidth, capsuleHeight};
+    Gdiplus::GraphicsPath capsulePath;
+    addRoundedRect(capsulePath, capsule, capsuleWidth / 2.0f);
+    graphics.FillPath(&brush, &capsulePath);
+    const Gdiplus::REAL arcWidth = unit * 0.44f;
+    const Gdiplus::REAL arcHeight = unit * 0.28f;
+    const Gdiplus::RectF arcRect{centerX - arcWidth / 2.0f, capsuleTop + capsuleHeight * 0.45f, arcWidth, arcHeight};
+    graphics.DrawArc(&pen, arcRect, 0.0f, 180.0f);
+    // The holder arc bottoms out at arcTop + arcHeight; the old "+ arcHeight / 2" left the stem
+    // starting inside the capsule, so the glyph read as a blob instead of a microphone.
+    const Gdiplus::REAL stemTop = capsuleTop + capsuleHeight * 0.45f + arcHeight;
+    const Gdiplus::REAL stemBottom = stemTop + unit * 0.08f;
+    graphics.DrawLine(&pen, Gdiplus::PointF(centerX, stemTop), Gdiplus::PointF(centerX, stemBottom));
+    // Horizontal base, matching the macOS/Linux microphone glyphs.
+    graphics.DrawLine(&pen, Gdiplus::PointF(centerX - unit * 0.11f, stemBottom),
+                      Gdiplus::PointF(centerX + unit * 0.11f, stemBottom));
+}
+
+void drawMicBadge(Gdiplus::Graphics &graphics, const Gdiplus::RectF &bounds, int badge, const Gdiplus::Color &markColor) {
+    if (badge == kBadgeNone) return;
+    const Gdiplus::REAL unit = bounds.Width;
+    const Gdiplus::REAL diameter = unit * 0.34f;
+    const Gdiplus::RectF circle{bounds.X + unit - diameter - unit * 0.02f,
+                                bounds.Y + unit - diameter - unit * 0.02f, diameter, diameter};
+    // The badge disc is white in every state; the glyph on it uses the saturated state colour so
+    // a red stop square, grey ellipsis, green check, orange bang or grey slash stay readable
+    // (ui-spec's badge colour is the plain white disc for all but the recording state).
+    Gdiplus::SolidBrush disc(Gdiplus::Color(255, 255, 255, 255));
+    graphics.FillEllipse(&disc, circle);
+    const Gdiplus::REAL centerX = circle.X + diameter / 2.0f;
+    const Gdiplus::REAL centerY = circle.Y + diameter / 2.0f;
+    Gdiplus::SolidBrush mark(markColor);
+    Gdiplus::Pen pen(markColor, std::max<Gdiplus::REAL>(1.0f, diameter * 0.14f));
+    pen.SetStartCap(Gdiplus::LineCapRound);
+    pen.SetEndCap(Gdiplus::LineCapRound);
+    switch (badge) {
+        case kBadgeStop: {
+            const Gdiplus::REAL side = diameter * 0.54f;
+            const Gdiplus::RectF square{centerX - side / 2.0f, centerY - side / 2.0f, side, side};
+            Gdiplus::GraphicsPath path;
+            addRoundedRect(path, square, side * 0.28f);
+            graphics.FillPath(&mark, &path);
+            break;
+        }
+        case kBadgeEllipsis: {
+            const Gdiplus::REAL dot = diameter * 0.16f;
+            for (int index = -1; index <= 1; ++index) {
+                const Gdiplus::REAL x = centerX + static_cast<Gdiplus::REAL>(index) * dot * 1.9f;
+                graphics.FillEllipse(&mark, Gdiplus::RectF(x - dot / 2.0f, centerY - dot / 2.0f, dot, dot));
+            }
+            break;
+        }
+        case kBadgeCheck:
+            graphics.DrawLine(&pen, Gdiplus::PointF(centerX - diameter * 0.20f, centerY + diameter * 0.02f),
+                              Gdiplus::PointF(centerX - diameter * 0.04f, centerY + diameter * 0.17f));
+            graphics.DrawLine(&pen, Gdiplus::PointF(centerX - diameter * 0.04f, centerY + diameter * 0.17f),
+                              Gdiplus::PointF(centerX + diameter * 0.20f, centerY - diameter * 0.16f));
+            break;
+        case kBadgeExclamation:
+            graphics.DrawLine(&pen, Gdiplus::PointF(centerX, centerY - diameter * 0.19f),
+                              Gdiplus::PointF(centerX, centerY + diameter * 0.05f));
+            graphics.FillEllipse(&mark, Gdiplus::RectF(centerX - diameter * 0.075f, centerY + diameter * 0.13f,
+                                                      diameter * 0.15f, diameter * 0.15f));
+            break;
+        case kBadgeSlash:
+            graphics.DrawLine(&pen, Gdiplus::PointF(centerX - diameter * 0.17f, centerY - diameter * 0.17f),
+                              Gdiplus::PointF(centerX + diameter * 0.17f, centerY + diameter * 0.17f));
+            break;
+        default:
+            break;
+    }
+}
+
+MicVisual micVisualFor(const std::string &state, bool connected, bool errorActive) {
+    if (!connected) return kMicDisconnected;
+    if (errorActive) return kMicError;
+    if (state == "recording") return kMicRecording;
+    if (state == "preview") return kMicPreview;
+    if (state == "transcribing" || state == "preparing" || state == "loading") return kMicBusy;
+    return kMicIdle;
+}
+
+void renderMicWindow() {
+    if (gMicWindow == nullptr) return;
+    RECT rect{};
+    if (GetWindowRect(gMicWindow, &rect) == FALSE) return;
+    const int width = std::max(1, static_cast<int>(rect.right - rect.left));
+    const int height = std::max(1, static_cast<int>(rect.bottom - rect.top));
+    const MicVisual visual = micVisualFor(currentState(), helperConnected(), errorVisible());
+    const float opacity = gMicHover ? visual.hoverOpacity : visual.opacity;
+    LayeredSurface surface;
+    if (!surface.create(width, height)) return;
+    {
+        Gdiplus::Graphics graphics(surface.dc);
+        graphics.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
+        graphics.SetPixelOffsetMode(Gdiplus::PixelOffsetModeHalf);
+        graphics.SetCompositingMode(Gdiplus::CompositingModeSourceOver);
+        const Gdiplus::REAL size = static_cast<Gdiplus::REAL>(std::min(width, height));
+        const Gdiplus::RectF bounds{0.0f, 0.0f, size, size};
+        Gdiplus::GraphicsPath shape;
+        addRoundedRect(shape, bounds, size * kMicCornerRadiusRatio);
+        const BYTE alpha = static_cast<BYTE>(std::lround(255.0f * std::clamp(opacity, 0.0f, 1.0f)));
+        Gdiplus::SolidBrush background(Gdiplus::Color(alpha, visual.r, visual.g, visual.b));
+        graphics.FillPath(&background, &shape);
+        const BYTE glyphAlpha = static_cast<BYTE>(std::lround(255.0f * std::clamp(opacity + 0.1f, 0.0f, 1.0f)));
+        drawMicGlyph(graphics, bounds, Gdiplus::Color(glyphAlpha, 255, 255, 255));
+        drawMicBadge(graphics, bounds, visual.badge, Gdiplus::Color(alpha, visual.r, visual.g, visual.b));
+    }
+    RECT current{rect.left, rect.top, rect.left + width, rect.top + height};
+    const RECT work = monitorWorkAreaForRect(current);
+    const POINT topLeft = clampTopLeft(rect.left, rect.top, width, height, work);
+    presentLayeredWindow(gMicWindow, surface.dc, topLeft.x, topLeft.y, width, height);
+}
+
+void updateMicWindow() {
+    if (gMicWindow == nullptr) return;
+    char key[160]{};
+    std::snprintf(key, sizeof(key), "%s|%d|%d|%d|%d|%u", currentState().c_str(), helperConnected() ? 1 : 0,
+                  errorVisible() ? 1 : 0, gMicHover ? 1 : 0, gMicLogicalSize, windowDpi(gMicWindow));
+    if (gMicRenderKey == key) return; // nothing visible changed: keep the current layered surface
+    gMicRenderKey = key;
+    renderMicWindow();
+}
+
+int micPhysicalSize(HWND window) {
+    const UINT dpi = windowDpi(window);
+    return std::max(8, scaleForDpi(gMicLogicalSize, dpi));
+}
+
+void applyMicWindowMetrics() {
+    if (gMicWindow == nullptr) return;
+    const int size = micPhysicalSize(gMicWindow);
+    RECT rect{};
+    if (GetWindowRect(gMicWindow, &rect) == FALSE) return;
+    const int currentWidth = static_cast<int>(rect.right - rect.left);
+    const int currentHeight = static_cast<int>(rect.bottom - rect.top);
+    if (currentWidth == size && currentHeight == size) {
+        updateMicWindow();
+        return;
+    }
+    // Resize around the button's centre so a settings change does not jump it across the screen.
+    const int centerX = (rect.left + rect.right) / 2;
+    const int centerY = (rect.top + rect.bottom) / 2;
+    const int left = centerX - size / 2;
+    const int top = centerY - size / 2;
+    RECT candidate{left, top, left + size, top + size};
+    const RECT work = monitorWorkAreaForRect(candidate);
+    const POINT topLeft = clampTopLeft(left, top, size, size, work);
+    SetWindowPos(gMicWindow, HWND_TOPMOST, topLeft.x, topLeft.y, size, size, SWP_NOACTIVATE);
+    gMicRenderKey.clear();
+    updateMicWindow();
+}
+
+void applyMicPosition(bool hasValue, int x, int y) {
+    if (gMicWindow == nullptr) return;
+    const int size = micPhysicalSize(gMicWindow);
+    POINT target{};
+    if (hasValue) {
+        target = {x, y};
+    } else {
+        // A null floatingMicPosition restores the default: bottom-right, 24 logical px from the
+        // work area edge (ui-spec floatingMic.edgeMargin).
+        RECT work{};
+        SystemParametersInfoW(SPI_GETWORKAREA, 0, &work, 0);
+        const int margin = scaleForDpi(kMicEdgeMargin, windowDpi(gMicWindow));
+        target = {static_cast<LONG>(work.right - size - margin), static_cast<LONG>(work.bottom - size - margin)};
+    }
+    RECT candidate{target.x, target.y, target.x + size, target.y + size};
+    const RECT work = monitorWorkAreaForRect(candidate);
+    const POINT topLeft = clampTopLeft(target.x, target.y, size, size, work);
+    SetWindowPos(gMicWindow, HWND_TOPMOST, topLeft.x, topLeft.y, size, size, SWP_NOACTIVATE);
+    gMicRenderKey.clear();
+    updateMicWindow();
+}
+
+bool rectFromTextRange(IUIAutomationTextRange *range, RECT &out) {
+    if (range == nullptr) return false;
+    SAFEARRAY *rectangles = nullptr;
+    if (FAILED(range->GetBoundingRectangles(&rectangles)) || rectangles == nullptr) return false;
+    bool found = false;
+    double *data = nullptr;
+    if (SUCCEEDED(SafeArrayAccessData(rectangles, reinterpret_cast<void **>(&data))) && data != nullptr) {
+        long lower = 0;
+        long upper = -1;
+        if (SUCCEEDED(SafeArrayGetLBound(rectangles, 1, &lower))
+            && SUCCEEDED(SafeArrayGetUBound(rectangles, 1, &upper))) {
+            for (long index = lower; index + 3 <= upper; index += 4) {
+                const double left = data[index];
+                const double top = data[index + 1];
+                const double width = data[index + 2];
+                const double height = data[index + 3];
+                if (!std::isfinite(left) || !std::isfinite(top) || !std::isfinite(width) || !std::isfinite(height)) continue;
+                if (height <= 0.5 || width < -0.5) continue;
+                if (std::fabs(left) > 100000.0 || std::fabs(top) > 100000.0) continue;
+                RECT candidate{};
+                candidate.left = static_cast<LONG>(std::lround(left));
+                candidate.top = static_cast<LONG>(std::lround(top));
+                candidate.right = candidate.left + std::max<LONG>(0, static_cast<LONG>(std::lround(width)));
+                candidate.bottom = candidate.top + std::max<LONG>(1, static_cast<LONG>(std::lround(height)));
+                out = candidate;
+                found = true;
+                break;
+            }
+        }
+        SafeArrayUnaccessData(rectangles);
+    }
+    SafeArrayDestroy(rectangles);
+    return found;
+}
+
+// Runs on the UIA worker thread only. Tries the classic text pattern, then the v2 caret range,
+// then the focused element's own rectangle so terminals and custom controls still anchor the HUD.
+bool caretRectFromPatterns(IUIAutomationElement *element, RECT &out) {
+    if (element == nullptr) return false;
+    IUIAutomationTextPattern *textPattern = nullptr;
+    if (SUCCEEDED(element->GetCurrentPatternAs(UIA_TextPatternId, IID_IUIAutomationTextPattern,
+                                               reinterpret_cast<void **>(&textPattern))) && textPattern != nullptr) {
+        IUIAutomationTextRangeArray *selection = nullptr;
+        bool found = false;
+        if (SUCCEEDED(textPattern->GetSelection(&selection)) && selection != nullptr) {
+            int count = 0;
+            selection->get_Length(&count);
+            for (int index = 0; index < count && !found; ++index) {
+                IUIAutomationTextRange *range = nullptr;
+                if (SUCCEEDED(selection->GetElement(index, &range)) && range != nullptr) {
+                    found = rectFromTextRange(range, out);
+                    range->Release();
+                }
+            }
+            selection->Release();
+        }
+        textPattern->Release();
+        if (found) return true;
+    }
+    IUIAutomationTextPattern2 *textPattern2 = nullptr;
+    if (SUCCEEDED(element->GetCurrentPatternAs(UIA_TextPattern2Id, IID_IUIAutomationTextPattern2,
+                                               reinterpret_cast<void **>(&textPattern2))) && textPattern2 != nullptr) {
+        BOOL active = FALSE;
+        IUIAutomationTextRange *caret = nullptr;
+        bool found = false;
+        if (SUCCEEDED(textPattern2->GetCaretRange(&active, &caret)) && caret != nullptr) {
+            found = rectFromTextRange(caret, out);
+            caret->Release();
+        }
+        textPattern2->Release();
+        if (found) return true;
+    }
+    RECT bounds{};
+    if (SUCCEEDED(element->get_CurrentBoundingRectangle(&bounds)) && bounds.bottom > bounds.top) {
+        out = bounds;
+        return true;
+    }
+    return false;
+}
+
+void uiaWorker() {
+    // This thread owns its own COM apartment and IUIAutomation instance: the UIA providers of
+    // Chromium/Electron can block for hundreds of milliseconds, which must never happen on the
+    // thread that owns the low-level keyboard hook (Windows silently unhooks slow hooks).
+    const HRESULT initialized = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    IUIAutomation *automation = nullptr;
+    CoCreateInstance(CLSID_CUIAutomation, nullptr, CLSCTX_INPROC_SERVER, IID_IUIAutomation,
+                     reinterpret_cast<void **>(&automation));
+    for (;;) {
+        {
+            std::unique_lock<std::mutex> lock(gUiaRequestMutex);
+            gUiaRequestReady.wait(lock, [] { return gUiaRequestPending || gUiaStop; });
+            if (gUiaStop) break;
+            gUiaRequestPending = false;
+        }
+        RECT rect{};
+        bool found = false;
+        if (automation != nullptr) {
+            IUIAutomationElement *focused = nullptr;
+            if (SUCCEEDED(automation->GetFocusedElement(&focused)) && focused != nullptr) {
+                found = caretRectFromPatterns(focused, rect);
+                focused->Release();
+            }
+        }
+        {
+            std::lock_guard<std::mutex> lock(gUiaMutex);
+            gUiaSnapshot.rect = rect;
+            gUiaSnapshot.valid = found;
+            gUiaSnapshot.stamp = GetTickCount64();
+        }
+    }
+    if (automation != nullptr) automation->Release();
+    if (SUCCEEDED(initialized)) CoUninitialize();
+}
+
+void requestCaretUpdate() {
+    {
+        std::lock_guard<std::mutex> lock(gUiaRequestMutex);
+        if (gUiaStop || gUiaRequestPending) return;
+        const ULONGLONG now = GetTickCount64();
+        if (now - gUiaLastRequest < kUiaRequestIntervalMs) return;
+        gUiaLastRequest = now;
+        gUiaRequestPending = true;
+    }
+    gUiaRequestReady.notify_one();
+}
+
+bool uiaSnapshot(RECT &out) {
+    std::lock_guard<std::mutex> lock(gUiaMutex);
+    if (!gUiaSnapshot.valid) return false;
+    if (GetTickCount64() - gUiaSnapshot.stamp > kUiaSnapshotMaxAgeMs) return false;
+    out = gUiaSnapshot.rect;
+    return true;
+}
+
+std::wstring compactWindowTitle(const std::wstring &value) {
+    std::wstring out;
+    out.reserve(value.size());
+    bool lastSpace = false;
+    for (const wchar_t ch : value) {
+        if (ch == L'\r' || ch == L'\n' || ch == L'\t' || ch == L' ') {
+            if (!out.empty() && !lastSpace) {
+                out.push_back(L' ');
+                lastSpace = true;
+            }
+        } else {
+            out.push_back(ch);
+            lastSpace = false;
+        }
+    }
+    while (!out.empty() && out.back() == L' ') out.pop_back();
+    constexpr size_t kMaxTitle = 42;
+    return truncateLabel(out, kMaxTitle);
+}
+
+std::wstring foregroundTargetTitle() {
+    const HWND foreground = GetForegroundWindow();
+    if (foreground == nullptr || foreground == gHudWindow || foreground == gMicWindow) return {};
+    wchar_t buffer[256]{};
+    const int length = GetWindowTextW(foreground, buffer, 256);
+    if (length <= 0) return {};
+    return compactWindowTitle(std::wstring(buffer, static_cast<size_t>(length)));
+}
+
+CaretAnchor caretAnchorPoint() {
+    const HWND foreground = GetForegroundWindow();
+    if (foreground != nullptr && foreground != gHudWindow && foreground != gMicWindow) {
+        DWORD processId = 0;
+        const DWORD threadId = GetWindowThreadProcessId(foreground, &processId);
+        GUITHREADINFO info{};
+        info.cbSize = sizeof(info);
+        if (threadId != 0 && GetGUIThreadInfo(threadId, &info) && info.hwndCaret != nullptr
+            && (info.rcCaret.right > info.rcCaret.left || info.rcCaret.bottom > info.rcCaret.top)) {
+            POINT bottom{info.rcCaret.left, info.rcCaret.bottom};
+            POINT top{info.rcCaret.left, info.rcCaret.top};
+            if (ClientToScreen(info.hwndCaret, &bottom)) {
+                if (!ClientToScreen(info.hwndCaret, &top)) top.y = bottom.y;
+                CaretAnchor anchor;
+                anchor.nextLine = bottom;
+                anchor.lineTop = top.y;
+                anchor.fromCaret = true;
+                return anchor;
+            }
+        }
+        RECT snapshot{};
+        if (uiaSnapshot(snapshot) && snapshot.bottom > snapshot.top) {
+            CaretAnchor anchor;
+            anchor.nextLine = POINT{snapshot.left, snapshot.bottom};
+            anchor.lineTop = snapshot.top;
+            anchor.fromCaret = true;
+            return anchor;
+        }
+        requestCaretUpdate();
+    }
+    POINT cursor{};
+    GetCursorPos(&cursor);
+    CaretAnchor anchor;
+    anchor.nextLine = cursor;
+    anchor.lineTop = cursor.y;
+    anchor.fromCaret = false;
+    return anchor;
+}
+
+struct HudContent {
+    bool show = false;
+    bool multiline = false;
+    std::wstring title;
+    std::wstring body;
+    Gdiplus::Color accent{255, 245, 245, 245};
+};
+
+HudContent buildHudContent(const std::string &state, const std::wstring &preview, const std::wstring &lastError,
+                           const std::string &triggerSource, bool showRegularHud, bool errorActive) {
+    HudContent content;
+    if (errorActive) {
+        // The error card outranks hudEnabled: a failed utterance must stay visible for its window.
+        content.show = true;
+        content.title = L"⚠ 语音输入失败";
+        content.body = truncateLabel(lastError, 160);
+        content.accent = Gdiplus::Color(255, 255, 138, 128);
+        return content;
+    }
+    if (!showRegularHud) return content;
+    if (state == "recording") {
+        content.show = true;
+        content.title = L"● 录音中…";
+        // Same copy as the Linux and macOS overlays (plan 3.2): the Esc hint is appended even
+        // though ui-spec only stores the shorter subtitle, so all three ends read identically.
+        content.body = triggerSource == "hold-key" ? L"松开快捷键结束 · Esc 取消"
+                                                  : L"再次点击或按键结束 · Esc 取消";
+        content.accent = Gdiplus::Color(255, 255, 158, 148);
+    } else if (state == "transcribing") {
+        content.show = true;
+        content.title = L"… 识别中";
+        content.body = L"正在调用本地语音引擎";
+        content.accent = Gdiplus::Color(255, 255, 216, 138);
+    } else if (state == "preparing" || state == "loading") {
+        content.show = true;
+        content.title = L"… 准备模型中";
+        content.body = L"正在检查或下载模型资源";
+        content.accent = Gdiplus::Color(255, 182, 204, 255);
+    } else if (state == "preview" && !preview.empty()) {
+        content.show = true;
+        content.multiline = true;
+        content.title = preview;
+        content.body = L"Enter/点击 确认上屏 · Esc 取消";
+        content.accent = Gdiplus::Color(255, 245, 245, 245);
+    }
+    return content;
+}
+
+bool measureHud(const HudContent &content, UINT dpi, int &width, int &height) {
+    const int paddingX = scaleForDpi(kHudPaddingX, dpi);
+    const int paddingY = scaleForDpi(kHudPaddingY, dpi);
+    const int maxWidth = scaleForDpi(kHudMaxWidth, dpi);
+    const int minWidth = scaleForDpi(kHudMinWidth, dpi);
+    const int border = scaleForDpi(kHudBorderWidth, dpi);
+    const int contentMaxWidth = std::max(1, maxWidth - paddingX * 2 - border * 2);
+    auto titleFont = makeUiFont(static_cast<Gdiplus::REAL>(scaleForDpi(kHudTitlePx, dpi)), Gdiplus::FontStyleBold);
+    auto bodyFont = makeUiFont(static_cast<Gdiplus::REAL>(scaleForDpi(kHudSubtitlePx, dpi)), Gdiplus::FontStyleRegular);
+    if (titleFont == nullptr) return false;
+    HDC screenDc = GetDC(nullptr);
+    if (screenDc == nullptr) return false;
+    bool ok = true;
+    {
+        Gdiplus::Graphics graphics(screenDc);
+        graphics.SetTextRenderingHint(Gdiplus::TextRenderingHintAntiAlias);
+        Gdiplus::StringFormat wrapFormat;
+        wrapFormat.SetFormatFlags(Gdiplus::StringFormatFlagsLineLimit);
+        wrapFormat.SetTrimming(Gdiplus::StringTrimmingEllipsisCharacter);
+        Gdiplus::StringFormat lineFormat;
+        lineFormat.SetFormatFlags(Gdiplus::StringFormatFlagsNoWrap | Gdiplus::StringFormatFlagsNoClip);
+        lineFormat.SetTrimming(Gdiplus::StringTrimmingEllipsisCharacter);
+        const Gdiplus::RectF layout{0.0f, 0.0f, static_cast<Gdiplus::REAL>(contentMaxWidth), 4000.0f};
+        Gdiplus::RectF titleBounds{};
+        Gdiplus::RectF bodyBounds{};
+        if (!content.title.empty()) {
+            const Gdiplus::StringFormat *titleFormat = content.multiline ? &wrapFormat : &lineFormat;
+            if (graphics.MeasureString(content.title.c_str(), static_cast<INT>(content.title.size()),
+                                       titleFont.get(), layout, titleFormat, &titleBounds) != Gdiplus::Ok) {
+                ok = false;
+            }
+        }
+        if (ok && bodyFont != nullptr && !content.body.empty()) {
+            if (graphics.MeasureString(content.body.c_str(), static_cast<INT>(content.body.size()),
+                                       bodyFont.get(), layout, &lineFormat, &bodyBounds) != Gdiplus::Ok) {
+                ok = false;
+            }
+        }
+        // Width is driven by BOTH text lines: sizing on the preview only truncated the subtitle,
+        // which is exactly what the old 220..420 card did when the preview happened to be short.
+        const int textWidth = static_cast<int>(std::ceil(std::max(titleBounds.Width, bodyBounds.Width)));
+        width = std::clamp(textWidth + paddingX * 2 + border * 2 + 2, minWidth, maxWidth);
+        height = paddingY * 2 + border * 2 + std::max(1, static_cast<int>(std::ceil(titleBounds.Height)));
+        if (bodyBounds.Height > 0.0f) {
+            height += static_cast<int>(std::ceil(bodyBounds.Height)) + scaleForDpi(2, dpi);
+        }
+    }
+    ReleaseDC(nullptr, screenDc);
+    return ok;
+}
+
+bool drawHud(const LayeredSurface &surface, const HudContent &content, UINT dpi, int width, int height) {
+    Gdiplus::Graphics graphics(surface.dc);
+    graphics.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
+    graphics.SetPixelOffsetMode(Gdiplus::PixelOffsetModeHalf);
+    graphics.SetTextRenderingHint(Gdiplus::TextRenderingHintAntiAlias);
+    const Gdiplus::REAL borderWidth = static_cast<Gdiplus::REAL>(scaleForDpi(kHudBorderWidth, dpi));
+    const Gdiplus::REAL radius = static_cast<Gdiplus::REAL>(scaleForDpi(kHudCornerRadius, dpi));
+    const Gdiplus::RectF card{borderWidth / 2.0f, borderWidth / 2.0f,
+                              static_cast<Gdiplus::REAL>(width) - borderWidth,
+                              static_cast<Gdiplus::REAL>(height) - borderWidth};
+    Gdiplus::GraphicsPath shape;
+    addRoundedRect(shape, card, radius);
+    // #1C1C20 at 92 % (ui-spec statusHud.bg / bgAlpha).
+    Gdiplus::SolidBrush background(Gdiplus::Color(235, 28, 28, 32));
+    graphics.FillPath(&background, &shape);
+    // 1 px #FFFFFF at 14 % (ui-spec statusHud.border / borderAlpha).
+    Gdiplus::Pen borderPen(Gdiplus::Color(36, 255, 255, 255), borderWidth);
+    graphics.DrawPath(&borderPen, &shape);
+
+    const int paddingX = scaleForDpi(kHudPaddingX, dpi);
+    const int paddingY = scaleForDpi(kHudPaddingY, dpi);
+    const int contentWidth = std::max(1, width - paddingX * 2);
+    const Gdiplus::REAL contentLeft = static_cast<Gdiplus::REAL>(paddingX);
+    const Gdiplus::REAL contentTop = static_cast<Gdiplus::REAL>(paddingY);
+    auto titleFont = makeUiFont(static_cast<Gdiplus::REAL>(scaleForDpi(kHudTitlePx, dpi)), Gdiplus::FontStyleBold);
+    auto bodyFont = makeUiFont(static_cast<Gdiplus::REAL>(scaleForDpi(kHudSubtitlePx, dpi)), Gdiplus::FontStyleRegular);
+    if (titleFont == nullptr) return false;
+    Gdiplus::StringFormat wrapFormat;
+    wrapFormat.SetFormatFlags(Gdiplus::StringFormatFlagsLineLimit);
+    wrapFormat.SetTrimming(Gdiplus::StringTrimmingEllipsisCharacter);
+    Gdiplus::StringFormat lineFormat;
+    lineFormat.SetFormatFlags(Gdiplus::StringFormatFlagsNoWrap | Gdiplus::StringFormatFlagsNoClip);
+    lineFormat.SetTrimming(Gdiplus::StringTrimmingEllipsisCharacter);
+    const Gdiplus::StringFormat *titleFormat = content.multiline ? &wrapFormat : &lineFormat;
+    Gdiplus::RectF titleLayout{contentLeft, contentTop, static_cast<Gdiplus::REAL>(contentWidth),
+                               static_cast<Gdiplus::REAL>(height) - contentTop};
+    Gdiplus::RectF titleBounds{};
+    graphics.MeasureString(content.title.c_str(), static_cast<INT>(content.title.size()), titleFont.get(),
+                           titleLayout, titleFormat, &titleBounds);
+    Gdiplus::SolidBrush titleBrush(content.accent);
+    graphics.DrawString(content.title.c_str(), static_cast<INT>(content.title.size()), titleFont.get(),
+                        titleLayout, titleFormat, &titleBrush);
+    if (bodyFont != nullptr && !content.body.empty()) {
+        const Gdiplus::REAL bodyTop = contentTop + titleBounds.Height + 2.0f;
+        Gdiplus::RectF bodyLayout{contentLeft, bodyTop, static_cast<Gdiplus::REAL>(contentWidth),
+                                  static_cast<Gdiplus::REAL>(height) - bodyTop};
+        Gdiplus::SolidBrush bodyBrush(Gdiplus::Color(255, 190, 190, 198));
+        graphics.DrawString(content.body.c_str(), static_cast<INT>(content.body.size()), bodyFont.get(),
+                            bodyLayout, &lineFormat, &bodyBrush);
+    }
+    return true;
+}
+
+void updatePreviewWindow() {
+    if (gHudWindow == nullptr) return;
+    std::string state;
+    std::wstring preview;
+    std::wstring lastError;
+    std::string triggerSource;
+    bool regularHudEnabled = true;
+    {
+        std::lock_guard<std::mutex> lock(gStateMutex);
+        state = gState;
+        preview = gPreview;
+        lastError = gLastError;
+        triggerSource = gTriggerSource;
+        regularHudEnabled = gHudEnabled;
+    }
+    HudContent content = buildHudContent(state, preview, lastError, triggerSource, regularHudEnabled, errorVisible());
+    if (content.show) {
+        const std::wstring targetTitle = foregroundTargetTitle();
+        if (!targetTitle.empty()) {
+            content.body = content.body.empty() ? (L"输入到：" + targetTitle) : (content.body + L" · 输入到：" + targetTitle);
+        }
+    }
+    if (!content.show) {
+        if (IsWindowVisible(gHudWindow)) ShowWindow(gHudWindow, SW_HIDE);
+        gHudVisible = false;
+        gHudRenderKey.clear();
+        return;
+    }
+    const UINT dpi = windowDpi(gHudWindow);
+    int width = 0;
+    int height = 0;
+    if (!measureHud(content, dpi, width, height)) return;
+    const CaretAnchor anchor = caretAnchorPoint();
+    int x = anchor.fromCaret ? anchor.nextLine.x : anchor.nextLine.x + 16;
+    int y = anchor.fromCaret ? anchor.nextLine.y : anchor.nextLine.y + 20;
+    RECT candidate{x, y, x + width, y + height};
+    const RECT work = monitorWorkAreaForRect(candidate);
+    if (x + width > work.right - 8) x = work.right - width - 8;
+    if (x < work.left + 8) x = work.left + 8;
+    if (anchor.fromCaret) {
+        if (y + height > work.bottom - 8) y = anchor.lineTop - height - 4;
+    } else if (y + height > work.bottom - 8) {
+        y = anchor.nextLine.y - height - 14;
+    }
+    if (y < work.top + 8) y = work.top + 8;
+    if (y + height > work.bottom - 8) y = work.bottom - height - 8;
+    // Re-render only when the visible text, geometry or DPI actually changed. The HUD timer ticks
+    // every 300 ms so the card can follow the caret; a full GDI+ rebuild was wasted work.
+    const std::wstring renderKey = content.title + L'\x1f' + content.body + L'\x1f'
+        + std::to_wstring(x) + L'\x1f' + std::to_wstring(y) + L'\x1f'
+        + std::to_wstring(width) + L'\x1f' + std::to_wstring(height) + L'\x1f' + std::to_wstring(dpi);
+    if (gHudVisible && renderKey == gHudRenderKey) return;
+    LayeredSurface surface;
+    if (!surface.create(width, height)) return;
+    if (!drawHud(surface, content, dpi, width, height)) return;
+    if (!gHudVisible) {
+        ShowWindow(gHudWindow, SW_SHOWNOACTIVATE);
+        gHudVisible = true;
+    }
+    presentLayeredWindow(gHudWindow, surface.dc, x, y, width, height);
+    gHudRenderKey = renderKey;
 }
 
 std::wstring executableDirectory() {
@@ -473,18 +1439,23 @@ std::wstring configDirectory() {
 }
 
 void startHelper(const std::wstring &directory) {
+    // A helper that already serves the control pipe is reused: the tray, the TSF service and the
+    // Start Menu shortcut all race at logon, and a blind spawn stacked duplicate Node processes.
+    if (WaitNamedPipeW(kPipeName, 50) != FALSE) return;
     const std::wstring node = directory + L"\\node.exe";
     const std::wstring entry = directory + L"\\app\\lib\\ime\\helper\\entry.js";
     const std::wstring recorder = directory + L"\\wasapi-recorder.exe";
     SetEnvironmentVariableW(L"DSH_SPEECH_IME_RECORDER", recorder.c_str());
     SetEnvironmentVariableW(L"DSH_SPEECH_IME_SOCKET", kPipeName);
-    const std::wstring command = L"\"" + node + L"\" \"" + entry + L"\" serve --socket \"" + kPipeName + L"\"";
+    std::wstring command = L"\"" + node + L"\" \"" + entry + L"\" serve --socket \"" + kPipeName + L"\"";
     STARTUPINFOW startup{};
     startup.cb = sizeof(startup);
     gHelperProcess = {};
     gHelperStartedAt = 0;
-    if (CreateProcessW(nullptr, const_cast<wchar_t *>(command.c_str()), nullptr, nullptr, FALSE,
-                       CREATE_NO_WINDOW, nullptr, directory.c_str(), &startup, &gHelperProcess) != 0) {
+    // CreateProcessW may write into the command line, so it needs a mutable buffer. Casting the
+    // const literal pointer away was undefined behaviour and is gone for good.
+    if (CreateProcessW(nullptr, command.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr,
+                       directory.c_str(), &startup, &gHelperProcess) != 0) {
         CloseHandle(gHelperProcess.hThread);
         gHelperStartedAt = GetTickCount64();
     }
@@ -520,10 +1491,9 @@ void superviseHelper() {
     }
 }
 
-
-// Open the shared IME web settings page. commandSettingsWeb() reuses the server the
-// running helper already exposes and opens it in the default browser, so this path
-// needs no PowerShell dialog and no visible console window.
+// Open the shared IME web settings page. commandSettingsWeb() reuses the server the running
+// helper already exposes and opens it in the default browser, so this path needs no PowerShell
+// dialog and shows no console window (CREATE_NO_WINDOW keeps the node.exe console hidden).
 void openSettingsPage(const std::wstring &directory) {
     const std::wstring node = directory + L"\\node.exe";
     const std::wstring entry = directory + L"\\app\\lib\\ime\\helper\\entry.js";
@@ -532,12 +1502,12 @@ void openSettingsPage(const std::wstring &directory) {
         MessageBoxW(gWindow, L"找不到语音输入设置页的 helper。", L"DSH 语音输入", MB_OK | MB_ICONERROR);
         return;
     }
-    const std::wstring command = L"\"" + node + L"\" \"" + entry + L"\" settings-web";
+    std::wstring command = L"\"" + node + L"\" \"" + entry + L"\" settings-web";
     STARTUPINFOW startup{};
     startup.cb = sizeof(startup);
     PROCESS_INFORMATION process{};
-    if (CreateProcessW(nullptr, const_cast<wchar_t *>(command.c_str()), nullptr, nullptr, FALSE,
-                       CREATE_NO_WINDOW, nullptr, directory.c_str(), &startup, &process) == 0) {
+    if (CreateProcessW(nullptr, command.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr,
+                       directory.c_str(), &startup, &process) == 0) {
         MessageBoxW(gWindow, L"无法启动语音输入设置页。", L"DSH 语音输入", MB_OK | MB_ICONERROR);
         return;
     }
@@ -545,345 +1515,7 @@ void openSettingsPage(const std::wstring &directory) {
     CloseHandle(process.hProcess);
 }
 
-const wchar_t *kPreviewClass = L"DshSpeechImePreview";
-
-std::wstring compactWindowTitle(const std::wstring &value) {
-    std::wstring out;
-    out.reserve(value.size());
-    bool lastSpace = false;
-    for (const wchar_t ch : value) {
-        if (ch == L'\r' || ch == L'\n' || ch == L'\t' || ch == L' ') {
-            if (!out.empty() && !lastSpace) {
-                out.push_back(L' ');
-                lastSpace = true;
-            }
-        } else {
-            out.push_back(ch);
-            lastSpace = false;
-        }
-    }
-    while (!out.empty() && out.back() == L' ') out.pop_back();
-    constexpr size_t kMaxTitle = 42;
-    if (out.size() > kMaxTitle) {
-        out.resize(kMaxTitle);
-        out += L"…";
-    }
-    return out;
-}
-
-std::wstring foregroundTargetTitle() {
-    const HWND foreground = GetForegroundWindow();
-    if (foreground == nullptr || foreground == gPreviewWindow || foreground == gMicWindow) return {};
-    wchar_t buffer[256]{};
-    const int length = GetWindowTextW(foreground, buffer, 256);
-    if (length <= 0) return {};
-    return compactWindowTitle(std::wstring(buffer, static_cast<size_t>(length)));
-}
-
-struct CaretAnchor {
-    POINT nextLine{};
-    int lineTop = 0;
-    bool fromCaret = false;
-};
-
-bool rectFromUiaTextPattern(IUIAutomationElement *element, RECT &out) {
-    if (element == nullptr) return false;
-    IUIAutomationTextPattern *pattern = nullptr;
-    HRESULT hr = element->GetCurrentPatternAs(UIA_TextPatternId, IID_IUIAutomationTextPattern,
-                                              reinterpret_cast<void **>(&pattern));
-    if (FAILED(hr) || pattern == nullptr) return false;
-    bool found = false;
-    IUIAutomationTextRangeArray *selection = nullptr;
-    hr = pattern->GetSelection(&selection);
-    if (SUCCEEDED(hr) && selection != nullptr) {
-        int count = 0;
-        selection->get_Length(&count);
-        for (int index = 0; index < count && !found; ++index) {
-            IUIAutomationTextRange *range = nullptr;
-            if (SUCCEEDED(selection->GetElement(index, &range)) && range != nullptr) {
-                SAFEARRAY *rects = nullptr;
-                if (SUCCEEDED(range->GetBoundingRectangles(&rects)) && rects != nullptr) {
-                    double *data = nullptr;
-                    if (SUCCEEDED(SafeArrayAccessData(rects, reinterpret_cast<void **>(&data))) && data != nullptr) {
-                        long lower = 0;
-                        long upper = -1;
-                        if (SUCCEEDED(SafeArrayGetLBound(rects, 1, &lower))
-                            && SUCCEEDED(SafeArrayGetUBound(rects, 1, &upper))) {
-                            for (long i = lower; i + 3 <= upper; i += 4) {
-                                const double left = data[i];
-                                const double top = data[i + 1];
-                                const double width = data[i + 2];
-                                const double height = data[i + 3];
-                                if (!std::isfinite(left) || !std::isfinite(top) || !std::isfinite(width)
-                                    || !std::isfinite(height) || height <= 0.5 || width < -0.5
-                                    || std::fabs(left) > 100000.0 || std::fabs(top) > 100000.0) {
-                                    continue;
-                                }
-                                RECT candidate{};
-                                candidate.left = static_cast<LONG>(std::lround(left));
-                                candidate.top = static_cast<LONG>(std::lround(top));
-                                candidate.right = candidate.left + std::max<LONG>(0, static_cast<LONG>(std::lround(width)));
-                                candidate.bottom = candidate.top + std::max<LONG>(1, static_cast<LONG>(std::lround(height)));
-                                out = candidate;
-                                found = true;
-                                break;
-                            }
-                        }
-                        SafeArrayUnaccessData(rects);
-                    }
-                    SafeArrayDestroy(rects);
-                }
-                range->Release();
-            }
-        }
-        selection->Release();
-    }
-    pattern->Release();
-    return found;
-}
-
-bool getUiaCaretRect(RECT &out) {
-    if (gUia == nullptr) {
-        if (FAILED(CoCreateInstance(CLSID_CUIAutomation, nullptr, CLSCTX_INPROC_SERVER,
-                                    IID_IUIAutomation, reinterpret_cast<void **>(&gUia)))
-            || gUia == nullptr) {
-            return false;
-        }
-    }
-    IUIAutomationElement *focused = nullptr;
-    if (FAILED(gUia->GetFocusedElement(&focused)) || focused == nullptr) return false;
-    const bool found = rectFromUiaTextPattern(focused, out);
-    focused->Release();
-    return found;
-}
-
-CaretAnchor caretAnchorPoint() {
-    const HWND foreground = GetForegroundWindow();
-    if (foreground != nullptr) {
-        DWORD processId = 0;
-        const DWORD threadId = GetWindowThreadProcessId(foreground, &processId);
-        GUITHREADINFO info{};
-        info.cbSize = sizeof(info);
-        if (threadId != 0 && GetGUIThreadInfo(threadId, &info) && info.hwndCaret != nullptr
-            && (info.rcCaret.right > info.rcCaret.left || info.rcCaret.bottom > info.rcCaret.top)) {
-            POINT bottom{info.rcCaret.left, info.rcCaret.bottom};
-            POINT top{info.rcCaret.left, info.rcCaret.top};
-            if (ClientToScreen(info.hwndCaret, &bottom)) {
-                if (!ClientToScreen(info.hwndCaret, &top)) top.y = bottom.y;
-                CaretAnchor anchor;
-                anchor.nextLine = bottom;
-                anchor.lineTop = top.y;
-                anchor.fromCaret = true;
-                return anchor;
-            }
-        }
-        if (foreground != gPreviewWindow && foreground != gMicWindow) {
-            RECT uiaRect{};
-            if (getUiaCaretRect(uiaRect) && uiaRect.bottom > uiaRect.top) {
-                CaretAnchor anchor;
-                anchor.nextLine = {uiaRect.left, uiaRect.bottom};
-                anchor.lineTop = uiaRect.top;
-                anchor.fromCaret = true;
-                return anchor;
-            }
-        }
-    }
-    POINT cursor{};
-    GetCursorPos(&cursor);
-    CaretAnchor anchor;
-    anchor.nextLine = cursor;
-    anchor.lineTop = cursor.y;
-    anchor.fromCaret = false;
-    return anchor;
-}
-
-void updatePreviewWindow();
-
-LRESULT CALLBACK previewWindowProc(HWND window, UINT message, WPARAM wParam, LPARAM lParam) {
-    if (message == WM_PAINT) {
-        PAINTSTRUCT ps{};
-        HDC hdc = BeginPaint(window, &ps);
-        RECT rc{};
-        GetClientRect(window, &rc);
-        HBRUSH background = CreateSolidBrush(RGB(28, 28, 32));
-        FillRect(hdc, &rc, background);
-        DeleteObject(background);
-        HFONT mainFont = CreateFontW(-19, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
-                                     OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
-                                     DEFAULT_PITCH | FF_DONTCARE, L"Microsoft YaHei UI");
-        HFONT smallFont = CreateFontW(-14, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
-                                      OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
-                                      DEFAULT_PITCH | FF_DONTCARE, L"Microsoft YaHei UI");
-        SetBkMode(hdc, TRANSPARENT);
-        const UINT mainFormat = (gHudPreview ? DT_WORDBREAK : DT_SINGLELINE) | DT_LEFT | DT_NOPREFIX | DT_EDITCONTROL;
-        const int contentLeft = 14;
-        const int contentRight = static_cast<int>(rc.right) - 14;
-        RECT mainCalc{contentLeft, 12, contentRight, 1000};
-        HGDIOBJ old = SelectObject(hdc, mainFont);
-        DrawTextW(hdc, gHudMain.c_str(), -1, &mainCalc, mainFormat | DT_CALCRECT);
-        const int mainHeight = std::max(1, static_cast<int>(mainCalc.bottom - mainCalc.top));
-        SetTextColor(hdc, gHudMainColor);
-        RECT mainRect{contentLeft, 12, contentRight, 12 + mainHeight + 2};
-        DrawTextW(hdc, gHudMain.c_str(), -1, &mainRect, mainFormat);
-        int y = 12 + mainHeight + 6;
-        SelectObject(hdc, smallFont);
-        SetTextColor(hdc, RGB(190, 190, 198));
-        if (!gHudTarget.empty()) {
-            RECT targetRect{contentLeft, y, contentRight, y + 20};
-            DrawTextW(hdc, gHudTarget.c_str(), -1, &targetRect, DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
-            y += 20;
-        }
-        if (!gHudDetail.empty()) {
-            RECT detailRect{contentLeft, y, contentRight, y + 20};
-            DrawTextW(hdc, gHudDetail.c_str(), -1, &detailRect, DT_LEFT | DT_SINGLELINE | DT_NOPREFIX);
-        }
-        SelectObject(hdc, old);
-        DeleteObject(mainFont);
-        DeleteObject(smallFont);
-        EndPaint(window, &ps);
-        return 0;
-    }
-    if (message == WM_TIMER && wParam == 1) {
-        if (IsWindowVisible(window)) updatePreviewWindow();
-        return 0;
-    }
-    if (message == WM_ERASEBKGND) return 1;
-    return DefWindowProcW(window, message, wParam, lParam);
-}
-
-void updatePreviewWindow() {
-    std::string state;
-    std::wstring preview;
-    std::string triggerMode;
-    {
-        std::lock_guard<std::mutex> lock(gStateMutex);
-        state = gState;
-        preview = gPreview;
-        triggerMode = gTriggerMode;
-    }
-    bool show = false;
-    bool isPreview = false;
-    std::wstring mainText;
-    std::wstring detail;
-    std::wstring title;
-    COLORREF mainColor = RGB(245, 245, 245);
-    if (state == "preview" && !preview.empty()) {
-            show = true;
-            isPreview = true;
-            mainText = preview;
-            detail = L"Enter 上屏 · Esc 取消";
-            title = L"DSH 语音输入 — 预览";
-    } else if (state == "recording") {
-            show = true;
-            mainText = L"● 录音中…";
-            detail = triggerMode == "toggle" ? L"再按一次结束 · Esc 取消" : L"松开结束 · Esc 取消";
-            title = L"DSH 语音输入 — 录音中";
-            mainColor = RGB(255, 190, 180);
-    } else if (state == "transcribing") {
-            show = true;
-            mainText = L"… 识别中";
-            detail = L"正在把语音转换为文字…";
-            title = L"DSH 语音输入 — 识别中";
-            mainColor = RGB(255, 225, 160);
-    } else if (state == "preparing" || state == "loading") {
-            show = true;
-            mainText = L"… 准备中";
-            detail = L"正在加载语音模型…";
-            title = L"DSH 语音输入 — 准备中";
-            mainColor = RGB(210, 220, 255);
-    }
-    const std::wstring targetTitle = show ? foregroundTargetTitle() : std::wstring();
-    const std::wstring targetText = targetTitle.empty() ? std::wstring() : (L"输入到：" + targetTitle);
-    if (gPreviewWindow == nullptr) {
-        WNDCLASSW previewClass{};
-        previewClass.lpfnWndProc = previewWindowProc;
-        previewClass.hInstance = GetModuleHandleW(nullptr);
-        previewClass.lpszClassName = kPreviewClass;
-        previewClass.hCursor = LoadCursorW(nullptr, IDC_ARROW);
-        RegisterClassW(&previewClass);
-        gPreviewWindow = CreateWindowExW(WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TRANSPARENT,
-                                         kPreviewClass, L"", WS_POPUP, 0, 0, 10, 10,
-                                         nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
-        if (gPreviewWindow != nullptr) SetTimer(gPreviewWindow, 1, 300, nullptr);
-    }
-    if (gPreviewWindow == nullptr) return;
-    if (!show) {
-        if (IsWindowVisible(gPreviewWindow)) ShowWindow(gPreviewWindow, SW_HIDE);
-        if (!gHudWindowTitle.empty()) {
-            gHudWindowTitle.clear();
-            SetWindowTextW(gPreviewWindow, L"");
-        }
-        return;
-    }
-    gHudMain = mainText;
-    gHudTarget = targetText;
-    gHudDetail = detail;
-    gHudPreview = isPreview;
-    gHudMainColor = mainColor;
-    const std::wstring windowTitle = targetText.empty() ? title : (title + L" — " + targetText);
-    if (gHudWindowTitle != windowTitle) {
-        gHudWindowTitle = windowTitle;
-        SetWindowTextW(gPreviewWindow, windowTitle.c_str());
-    }
-    HDC hdc = GetDC(gPreviewWindow);
-    HFONT mainFont = CreateFontW(-19, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
-                                 OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
-                                 DEFAULT_PITCH | FF_DONTCARE, L"Microsoft YaHei UI");
-    HFONT smallFont = CreateFontW(-14, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
-                                  OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
-                                  DEFAULT_PITCH | FF_DONTCARE, L"Microsoft YaHei UI");
-    const UINT mainFormat = (isPreview ? DT_WORDBREAK : DT_SINGLELINE) | DT_LEFT | DT_NOPREFIX | DT_EDITCONTROL;
-    HGDIOBJ old = SelectObject(hdc, mainFont);
-    RECT measure{0, 0, isPreview ? 432 : 4096, 0};
-    DrawTextW(hdc, mainText.c_str(), -1, &measure, mainFormat | DT_CALCRECT);
-    const int mainWidth = std::max(1, static_cast<int>(measure.right - measure.left));
-    SelectObject(hdc, smallFont);
-    RECT targetMeasure{0, 0, 4096, 0};
-    DrawTextW(hdc, targetText.c_str(), -1, &targetMeasure, DT_LEFT | DT_SINGLELINE | DT_CALCRECT | DT_NOPREFIX);
-    RECT detailMeasure{0, 0, 4096, 0};
-    DrawTextW(hdc, detail.c_str(), -1, &detailMeasure, DT_LEFT | DT_SINGLELINE | DT_CALCRECT | DT_NOPREFIX);
-    const int smallWidth = std::max(static_cast<int>(targetMeasure.right - targetMeasure.left), static_cast<int>(detailMeasure.right - detailMeasure.left));
-    const int width = isPreview
-        ? std::min(480, std::max(260, mainWidth + 28))
-        : std::min(520, std::max(240, std::max(mainWidth, smallWidth) + 28));
-    SelectObject(hdc, mainFont);
-    RECT wrapped{0, 0, width - 28, 0};
-    DrawTextW(hdc, mainText.c_str(), -1, &wrapped, mainFormat | DT_CALCRECT);
-    const int mainHeight = std::max(1, static_cast<int>(wrapped.bottom - wrapped.top));
-    SelectObject(hdc, old);
-    DeleteObject(mainFont);
-    DeleteObject(smallFont);
-    ReleaseDC(gPreviewWindow, hdc);
-    int height = 12 + mainHeight + 8;
-    if (!targetText.empty() || !detail.empty()) height += 6;
-    if (!targetText.empty()) height += 20;
-    if (!detail.empty()) height += 20;
-    const CaretAnchor anchor = caretAnchorPoint();
-    int x = anchor.fromCaret ? anchor.nextLine.x : anchor.nextLine.x + 16;
-    int y = anchor.fromCaret ? anchor.nextLine.y : anchor.nextLine.y + 20;
-    HMONITOR monitor = MonitorFromPoint(anchor.nextLine, MONITOR_DEFAULTTONEAREST);
-    MONITORINFO monitorInfo{};
-    monitorInfo.cbSize = sizeof(monitorInfo);
-    RECT work{0, 0, GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)};
-    if (monitor != nullptr && GetMonitorInfoW(monitor, &monitorInfo)) work = monitorInfo.rcWork;
-    if (x + width > work.right - 8) x = work.right - width - 8;
-    if (x < work.left + 8) x = work.left + 8;
-    if (anchor.fromCaret) {
-        if (y + height > work.bottom - 8) y = anchor.lineTop - height - 4;
-    } else if (y + height > work.bottom - 8) {
-        y = anchor.nextLine.y - height - 14;
-    }
-    if (y < work.top + 8) y = work.top + 8;
-    if (y + height > work.bottom - 8) y = work.bottom - height - 8;
-    SetWindowPos(gPreviewWindow, HWND_TOPMOST, x, y, width, height,
-                 SWP_NOACTIVATE | SWP_SHOWWINDOW);
-    InvalidateRect(gPreviewWindow, nullptr, TRUE);
-    UpdateWindow(gPreviewWindow);
-}
-const wchar_t *kMicWindowClass = L"DshSpeechImeMicFloat";
-
-HICON micWindowIcon() {
-    const std::string state = currentState();
+HICON trayIconForState(const std::string &state) {
     int id = IDI_APP_ICON;
     if (state == "recording") id = IDI_APP_ICON_RECORDING;
     else if (state == "preview") id = IDI_APP_ICON_PREVIEW;
@@ -891,8 +1523,67 @@ HICON micWindowIcon() {
     return LoadIconW(GetModuleHandleW(nullptr), MAKEINTRESOURCEW(id));
 }
 
-void updateMicWindow() {
-    if (gMicWindow != nullptr) InvalidateRect(gMicWindow, nullptr, TRUE);
+void copyTip(const wchar_t *text) {
+    const size_t capacity = sizeof(gTray.szTip) / sizeof(gTray.szTip[0]);
+    std::wcsncpy(gTray.szTip, text, capacity - 1);
+    gTray.szTip[capacity - 1] = L'\0';
+}
+
+std::wstring trayTooltip() {
+    std::wstring label = L"DSH 语音输入";
+    if (!helperConnected()) return label + L" — 助手未连接";
+    if (errorVisible()) {
+        const std::wstring error = currentLastError();
+        return error.empty() ? (label + L" — 语音输入失败")
+                             : (label + L" — " + truncateLabel(error, kTooltipSummaryChars));
+    }
+    const std::string state = currentState();
+    if (state == "preview") {
+        const std::wstring preview = currentPreview();
+        return preview.empty() ? (label + L" — 预览")
+                               : (label + L" — " + truncateLabel(preview, kTooltipSummaryChars));
+    }
+    if (state == "recording") return label + L" — 录音中";
+    if (state == "transcribing") return label + L" — 识别中";
+    if (state == "preparing" || state == "loading") return label + L" — 准备中";
+    return label;
+}
+
+// Every Shell_NotifyIconW call happens here, on the UI thread. The pipe reader thread used to
+// call it directly, which deadlocked the tray against Explorer's message loop.
+void addTrayIcon() {
+    if (gWindow == nullptr) return;
+    gTray.cbSize = sizeof(gTray);
+    gTray.hWnd = gWindow;
+    gTray.uID = 1;
+    gTray.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
+    gTray.uCallbackMessage = kTrayMessage;
+    gTray.hIcon = trayIconForState(currentState());
+    copyTip(L"DSH 语音输入");
+    Shell_NotifyIconW(NIM_ADD, &gTray);
+}
+
+void refreshTray() {
+    if (gWindow == nullptr) return;
+    gTray.cbSize = sizeof(gTray);
+    gTray.hWnd = gWindow;
+    gTray.uID = 1;
+    gTray.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
+    gTray.uCallbackMessage = kTrayMessage;
+    gTray.hIcon = trayIconForState(currentState());
+    copyTip(trayTooltip().c_str());
+    Shell_NotifyIconW(NIM_MODIFY, &gTray);
+}
+
+std::wstring statusLabel() {
+    if (!helperConnected()) return L"助手未连接";
+    if (errorVisible()) return L"语音输入失败";
+    const std::string state = currentState();
+    if (state == "recording") return L"录音中";
+    if (state == "transcribing") return L"识别中";
+    if (state == "preparing" || state == "loading") return L"准备中";
+    if (state == "preview") return L"预览";
+    return L"待机";
 }
 
 constexpr UINT kMenuSettings = 1;
@@ -904,12 +1595,12 @@ constexpr UINT kMenuConfirm = 11;
 
 void toggleMicWindowVisibility() {
     if (gMicWindow == nullptr) return;
-    if (IsWindowVisible(gMicWindow) == TRUE) {
+    if (IsWindowVisible(gMicWindow) != FALSE) {
         ShowWindow(gMicWindow, SW_HIDE);
     } else {
         ShowWindow(gMicWindow, SW_SHOWNOACTIVATE);
-        SetWindowPos(gMicWindow, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
-        InvalidateRect(gMicWindow, nullptr, TRUE);
+        gMicRenderKey.clear();
+        updateMicWindow();
     }
 }
 
@@ -929,139 +1620,210 @@ void runMenuChoice(int choice) {
     }
 }
 
-void showPopupMenu(HWND owner, bool fromFloatingButton) {
+// One menu for the tray and the floating microphone, in the order and with the exact labels the
+// shared spec defines (ime/shared/ui-spec.json menu + plan 3.3).
+void showPopupMenu(HWND owner) {
     HMENU menu = CreatePopupMenu();
     if (menu == nullptr) return;
-    if (fromFloatingButton) {
-        const std::string state = currentState();
-        if (state == "recording") {
-            AppendMenuW(menu, MF_STRING, kMenuCancel, L"取消录音");
-            AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-        } else if (state == "preview") {
-            AppendMenuW(menu, MF_STRING, kMenuConfirm, L"确认上屏");
-            AppendMenuW(menu, MF_STRING, kMenuCancel, L"取消预览");
-            AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-        }
+    const std::string state = currentState();
+    const std::wstring engine = currentProviderName();
+    AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, (L"状态：" + statusLabel()).c_str());
+    if (!engine.empty()) AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, (L"引擎：" + engine).c_str());
+    // Only a still-live error is worth showing: the row used to resurrect an error that had
+    // already expired, which made the menu look like the last attempt failed right now.
+    const std::wstring lastError = errorVisible() ? currentLastError() : std::wstring();
+    if (!lastError.empty()) {
+        AppendMenuW(menu, MF_STRING | MF_GRAYED, 0,
+                    (L"最近错误：" + truncateLabel(lastError, kTooltipSummaryChars)).c_str());
     }
-    const bool micVisible = gMicWindow != nullptr && IsWindowVisible(gMicWindow) == TRUE;
-    AppendMenuW(menu, MF_STRING, kMenuSettings, L"设置...");
+    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+    if (state == "recording") {
+        AppendMenuW(menu, MF_STRING, kMenuCancel, L"取消录音");
+        AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+    } else if (state == "preview") {
+        AppendMenuW(menu, MF_STRING, kMenuConfirm, L"确认上屏");
+        AppendMenuW(menu, MF_STRING, kMenuCancel, L"取消预览");
+        AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+    }
+    AppendMenuW(menu, MF_STRING, kMenuSettings, L"打开设置…");
+    const bool micVisible = gMicWindow != nullptr && IsWindowVisible(gMicWindow) != FALSE;
     AppendMenuW(menu, MF_STRING, kMenuToggleMic, micVisible ? L"隐藏麦克风悬浮窗" : L"显示麦克风悬浮窗");
     AppendMenuW(menu, MF_STRING, kMenuOpenConfig, L"打开配置目录");
+    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(menu, MF_STRING, kMenuExit, L"退出");
     POINT point{};
     GetCursorPos(&point);
-    if (!fromFloatingButton) SetForegroundWindow(owner);
+    SetForegroundWindow(owner);
     const int choice = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, point.x, point.y, 0, owner, nullptr);
     DestroyMenu(menu);
+    // Documented Win32 workaround: the owner must process a posted message after the menu
+    // returns, otherwise the menu can stay on screen when the user clicks elsewhere.
+    if (owner != nullptr) PostMessageW(owner, WM_NULL, 0, 0);
     if (choice != 0) runMenuChoice(choice);
 }
+
 LRESULT CALLBACK micWindowProc(HWND window, UINT message, WPARAM wParam, LPARAM lParam) {
     switch (message) {
-    case WM_MOUSEACTIVATE:
-        return MA_NOACTIVATE;
-    case WM_LBUTTONDOWN: {
-        SetCapture(window);
-        GetCursorPos(&gMicDragStart);
-        RECT rect{};
-        GetWindowRect(window, &rect);
-        gMicDragWindowStart = {rect.left, rect.top};
-        gMicDragging = false;
-        return 0;
-    }
-    case WM_MOUSEMOVE:
-        if (GetCapture() == window) {
-            POINT point{};
-            GetCursorPos(&point);
-            const int dx = point.x - gMicDragStart.x;
-            const int dy = point.y - gMicDragStart.y;
-            if (!gMicDragging && (dx > 4 || dx < -4 || dy > 4 || dy < -4)) gMicDragging = true;
-            if (gMicDragging) {
-                SetWindowPos(window, HWND_TOPMOST, gMicDragWindowStart.x + dx, gMicDragWindowStart.y + dy, 0, 0,
-                             SWP_NOSIZE | SWP_NOACTIVATE);
+        case WM_MOUSEACTIVATE:
+            return MA_NOACTIVATE;
+        case WM_MOUSEMOVE: {
+            if (!gMicHover) {
+                gMicHover = true;
+                updateMicWindow();
             }
+            TRACKMOUSEEVENT tracking{};
+            tracking.cbSize = sizeof(tracking);
+            tracking.dwFlags = TME_LEAVE;
+            tracking.hwndTrack = window;
+            TrackMouseEvent(&tracking);
+            if (GetCapture() == window) {
+                POINT point{};
+                GetCursorPos(&point);
+                const int threshold = std::max(1, scaleForDpi(kMicDragThresholdPx, windowDpi(window)));
+                const int dx = point.x - gMicDragStart.x;
+                const int dy = point.y - gMicDragStart.y;
+                if (!gMicDragging && (std::abs(dx) > threshold || std::abs(dy) > threshold)) gMicDragging = true;
+                if (gMicDragging) {
+                    RECT rect{};
+                    if (GetWindowRect(window, &rect) != FALSE) {
+                        const int width = static_cast<int>(rect.right - rect.left);
+                        const int height = static_cast<int>(rect.bottom - rect.top);
+                        const int left = gMicDragWindowStart.x + dx;
+                        const int top = gMicDragWindowStart.y + dy;
+                        RECT candidate{left, top, left + width, top + height};
+                        const RECT work = monitorWorkAreaForRect(candidate);
+                        const POINT clamped = clampTopLeft(left, top, width, height, work);
+                        SetWindowPos(window, HWND_TOPMOST, clamped.x, clamped.y, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE);
+                    }
+                }
+            }
+            return 0;
         }
-        return 0;
-    case WM_LBUTTONUP: {
-        const bool dragged = gMicDragging;
-        if (GetCapture() == window) ReleaseCapture();
-        gMicDragging = false;
-        if (!dragged) writePipeLine("{\"type\":\"toggle-dictation\"}");
-        return 0;
-    }
-    case WM_RBUTTONUP:
-        showPopupMenu(window, true);
-        return 0;
-    case WM_CAPTURECHANGED:
-        gMicDragging = false;
-        return 0;
-    case WM_PAINT: {
-        PAINTSTRUCT ps{};
-        HDC hdc = BeginPaint(window, &ps);
-        RECT rect{};
-        GetClientRect(window, &rect);
-        HBRUSH background = CreateSolidBrush(RGB(31, 111, 235));
-        FillRect(hdc, &rect, background);
-        DeleteObject(background);
-        HICON icon = micWindowIcon();
-        if (icon != nullptr) DrawIconEx(hdc, 0, 0, icon, rect.right, rect.bottom, 0, nullptr, DI_NORMAL);
-        EndPaint(window, &ps);
-        return 0;
-    }
-    case WM_ERASEBKGND:
-        return 1;
+        case WM_MOUSELEAVE:
+            if (gMicHover) {
+                gMicHover = false;
+                updateMicWindow();
+            }
+            return 0;
+        case WM_LBUTTONDOWN: {
+            SetCapture(window);
+            GetCursorPos(&gMicDragStart);
+            RECT rect{};
+            GetWindowRect(window, &rect);
+            gMicDragWindowStart = POINT{rect.left, rect.top};
+            gMicDragging = false;
+            return 0;
+        }
+        case WM_LBUTTONUP: {
+            const bool dragged = gMicDragging;
+            if (GetCapture() == window) ReleaseCapture();
+            gMicDragging = false;
+            if (dragged) {
+                RECT rect{};
+                if (GetWindowRect(window, &rect) != FALSE) {
+                    writePipeLine("{\"type\":\"set-mic-position\",\"x\":" + std::to_string(rect.left)
+                                  + ",\"y\":" + std::to_string(rect.top) + "}");
+                }
+            } else if (helperConnected()) {
+                // A disconnected button must not queue a trigger: the helper would replay it when
+                // the next connection comes up.
+                writePipeLine("{\"type\":\"toggle-dictation\"}");
+            }
+            return 0;
+        }
+        case WM_RBUTTONUP:
+            showPopupMenu(window);
+            return 0;
+        case WM_CAPTURECHANGED:
+            gMicDragging = false;
+            return 0;
+        case WM_DPICHANGED: {
+            const RECT *suggested = reinterpret_cast<const RECT *>(lParam);
+            if (suggested != nullptr) {
+                const int width = static_cast<int>(suggested->right - suggested->left);
+                const int height = static_cast<int>(suggested->bottom - suggested->top);
+                const RECT work = monitorWorkAreaForRect(*suggested);
+                const POINT clamped = clampTopLeft(suggested->left, suggested->top, width, height, work);
+                SetWindowPos(window, HWND_TOPMOST, clamped.x, clamped.y, width, height, SWP_NOACTIVATE);
+            }
+            gMicRenderKey.clear();
+            updateMicWindow();
+            return 0;
+        }
+        case WM_ERASEBKGND:
+            return 1;
+        default:
+            break;
     }
     return DefWindowProcW(window, message, wParam, lParam);
-}
-
-void applyMicWindowSize(int size) {
-    if (size < kMicSizeMin) size = kMicSizeMin;
-    else if (size > kMicSizeMax) size = kMicSizeMax;
-    if (gMicWindow == nullptr) {
-        gMicWindowSize = size;
-        return;
-    }
-    if (size == gMicWindowSize) return;
-    RECT rect{};
-    if (GetWindowRect(gMicWindow, &rect) == 0) return;
-    const int oldWidth = rect.right - rect.left;
-    const int oldHeight = rect.bottom - rect.top;
-    const int x = rect.left + (oldWidth - size) / 2;
-    const int y = rect.top + (oldHeight - size) / 2;
-    gMicWindowSize = size;
-    HRGN region = CreateRoundRectRgn(0, 0, size + 1, size + 1, size * 41 / 100, size * 41 / 100);
-    if (region != nullptr) SetWindowRgn(gMicWindow, region, TRUE);
-    SetWindowPos(gMicWindow, HWND_TOPMOST, x, y, size, size, SWP_NOACTIVATE);
-    InvalidateRect(gMicWindow, nullptr, TRUE);
 }
 
 void createMicWindow(HINSTANCE instance) {
     WNDCLASSW windowClass{};
     windowClass.lpfnWndProc = micWindowProc;
     windowClass.hInstance = instance;
-    windowClass.lpszClassName = kMicWindowClass;
+    windowClass.lpszClassName = kMicClass;
     windowClass.hCursor = LoadCursorW(nullptr, IDC_HAND);
     RegisterClassW(&windowClass);
     RECT workArea{};
     SystemParametersInfoW(SPI_GETWORKAREA, 0, &workArea, 0);
-    const int size = gMicWindowSize;
-    const int x = workArea.right - size - 24;
-    const int y = workArea.bottom - size - 24;
-    gMicWindow = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, kMicWindowClass,
-                                 L"DSH 语音输入 — 悬浮麦克风", WS_POPUP, x, y, size, size,
-                                 nullptr, nullptr, instance, nullptr);
+    const int size = gMicLogicalSize;
+    const int x = static_cast<int>(workArea.right - size - kMicEdgeMargin);
+    const int y = static_cast<int>(workArea.bottom - size - kMicEdgeMargin);
+    gMicWindow = CreateWindowExW(WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+                                 kMicClass, L"DSH 语音输入 — 悬浮麦克风", WS_POPUP,
+                                 x, y, size, size, nullptr, nullptr, instance, nullptr);
     if (gMicWindow == nullptr) return;
-    HRGN region = CreateRoundRectRgn(0, 0, size + 1, size + 1, size * 41 / 100, size * 41 / 100);
-    if (region != nullptr) SetWindowRgn(gMicWindow, region, TRUE);
+    // The physical size and the 24 logical px edge margin both need the monitor DPI, which is
+    // only known once the handle exists. applyMicPosition(false, ...) recomputes both and clamps
+    // the default bottom-right anchor inside the work area.
+    applyMicPosition(false, 0, 0);
     ShowWindow(gMicWindow, SW_SHOWNOACTIVATE);
+    updateMicWindow();
+}
+
+LRESULT CALLBACK hudWindowProc(HWND window, UINT message, WPARAM wParam, LPARAM lParam) {
+    if (message == WM_TIMER && wParam == kHudTimerId) {
+        // Repaint on a timer so the card can follow the caret and the 5 s error window expires
+        // even when no helper event arrives.
+        updatePreviewWindow();
+        updateMicWindow();
+        return 0;
+    }
+    if (message == WM_ERASEBKGND) return 1;
+    return DefWindowProcW(window, message, wParam, lParam);
+}
+
+void createHudWindow(HINSTANCE instance) {
+    WNDCLASSW windowClass{};
+    windowClass.lpfnWndProc = hudWindowProc;
+    windowClass.hInstance = instance;
+    windowClass.lpszClassName = kHudClass;
+    windowClass.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+    RegisterClassW(&windowClass);
+    // WS_EX_LAYERED + WS_EX_TRANSPARENT is what makes the card genuinely click-through; the old
+    // window only had WS_EX_TRANSPARENT, so clicks were swallowed without being painted through.
+    gHudWindow = CreateWindowExW(WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST | WS_EX_NOACTIVATE
+                                     | WS_EX_TOOLWINDOW,
+                                 kHudClass, L"DSH 语音输入 — 状态", WS_POPUP, 0, 0, 10, 10,
+                                 nullptr, nullptr, instance, nullptr);
+    if (gHudWindow != nullptr) SetTimer(gHudWindow, kHudTimerId, kHudTickMs, nullptr);
 }
 
 LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lParam) {
+    if (gTaskbarCreatedMessage != 0 && message == gTaskbarCreatedMessage) {
+        // Explorer restarted (crash, logoff/logon, or a shell reload): every notification icon
+        // must be added again or the tray entry silently disappears for the rest of the session.
+        addTrayIcon();
+        refreshTray();
+        return 0;
+    }
     if (message == WM_TIMER && wParam == kHelperWatchdogTimerId) {
         superviseHelper();
         return 0;
     }
     if (message == kCommitMessage) {
-        std::wstring *text = reinterpret_cast<std::wstring *>(lParam);
+        auto *text = reinterpret_cast<std::wstring *>(lParam);
         if (text != nullptr) {
             sendUnicodeText(*text);
             delete text;
@@ -1069,27 +1831,38 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
         return 0;
     }
     if (message == kMicSizeMessage) {
-        applyMicWindowSize(static_cast<int>(wParam));
+        gMicLogicalSize = std::clamp(static_cast<int>(wParam), kMicSizeMin, kMicSizeMax);
+        applyMicWindowMetrics();
+        return 0;
+    }
+    if (message == kMicPositionMessage) {
+        auto *placement = reinterpret_cast<MicPlacement *>(lParam);
+        if (placement != nullptr) {
+            applyMicPosition(placement->hasValue, placement->x, placement->y);
+            delete placement;
+        }
         return 0;
     }
     if (message == kStateMessage || message == kPreviewMessage) {
+        refreshTray();
         updatePreviewWindow();
         updateMicWindow();
         return 0;
     }
     if (message == kTrayMessage) {
-        if (lParam == WM_RBUTTONUP) {
-            showPopupMenu(window, false);
-        }
+        const UINT event = LOWORD(lParam);
+        if (event == WM_RBUTTONUP || event == WM_CONTEXTMENU) showPopupMenu(window);
         return 0;
     }
+    if (message == WM_QUERYENDSESSION) return TRUE;
     if (message == WM_DESTROY) {
         gRunning = false;
         KillTimer(window, kHelperWatchdogTimerId);
         Shell_NotifyIconW(NIM_DELETE, &gTray);
-        if (gPreviewWindow != nullptr) {
-            DestroyWindow(gPreviewWindow);
-            gPreviewWindow = nullptr;
+        if (gHudWindow != nullptr) {
+            KillTimer(gHudWindow, kHudTimerId);
+            DestroyWindow(gHudWindow);
+            gHudWindow = nullptr;
         }
         if (gMicWindow != nullptr) {
             DestroyWindow(gMicWindow);
@@ -1103,13 +1876,25 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
 
 } // namespace
 
-int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
+int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR commandLine, int) {
+    // The Start Menu shortcut and the TSF "open settings" path call us with --open-settings.
+    // Handle it before the single-instance mutex and before any window, so it neither flashes a
+    // console nor counts as a second tray instance.
+    if (commandLine != nullptr && std::wcsstr(commandLine, L"--open-settings") != nullptr) {
+        openSettingsPage(executableDirectory());
+        return 0;
+    }
+    enablePerMonitorDpi();
+
     HANDLE singleInstance = CreateMutexW(nullptr, TRUE, L"Local\\DshSpeechImeTray");
     if (singleInstance != nullptr && GetLastError() == ERROR_ALREADY_EXISTS) {
         CloseHandle(singleInstance);
         return 0;
     }
-    const bool comInitialized = SUCCEEDED(CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED));
+    Gdiplus::GdiplusStartupInput gdiplusInput;
+    gGdiplusReady = Gdiplus::GdiplusStartup(&gGdiplusToken, &gdiplusInput, nullptr) == Gdiplus::Ok;
+
+    gTaskbarCreatedMessage = RegisterWindowMessageW(kTaskbarCreatedName);
     const std::wstring directory = executableDirectory();
     gConfigDirectory = configDirectory();
     startHelper(directory);
@@ -1124,48 +1909,80 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
     windowClass.lpszClassName = L"DshSpeechImeTray";
     windowClass.hIcon = LoadIconW(instance, MAKEINTRESOURCEW(IDI_APP_ICON));
     RegisterClassW(&windowClass);
-    gWindow = CreateWindowW(windowClass.lpszClassName, L"DSH Speech Input", 0, 0, 0, 0, 0, nullptr, nullptr, instance, nullptr);
-    if (gWindow != nullptr) SetTimer(gWindow, kHelperWatchdogTimerId, kHelperWatchdogTickMs, nullptr);
-
-    gTray.cbSize = sizeof(gTray);
-    gTray.hWnd = gWindow;
-    gTray.uID = 1;
-    gTray.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
-    gTray.uCallbackMessage = kTrayMessage;
-    gTray.hIcon = LoadIconW(instance, MAKEINTRESOURCEW(IDI_APP_ICON));
-    copyTip(L"DSH 语音输入");
-    Shell_NotifyIconW(NIM_ADD, &gTray);
-
-    createMicWindow(instance);
-    if (comInitialized) {
-        // Warm UIA accessibility once per tray start so Chromium/Electron exposes its text
-        // selection range by the time the first recording HUD appears.
-        RECT warmup{};
-        (void)getUiaCaretRect(warmup);
+    gWindow = CreateWindowW(windowClass.lpszClassName, L"DSH Speech Input", 0, 0, 0, 0, 0,
+                            nullptr, nullptr, instance, nullptr);
+    if (gWindow != nullptr) {
+        SetTimer(gWindow, kHelperWatchdogTimerId, kHelperWatchdogTickMs, nullptr);
+        addTrayIcon();
     }
+    createMicWindow(instance);
+    createHudWindow(instance);
+    refreshTray();
 
     gKeyboardHook = SetWindowsHookExW(WH_KEYBOARD_LL, keyboardHook, instance, 0);
     std::thread writer(pipeWriter);
     std::thread reader(pipeReader);
+    gReaderThread = reinterpret_cast<HANDLE>(reader.native_handle());
+    std::thread uia(uiaWorker);
+
     MSG msg{};
     while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
         TranslateMessage(&msg);
         DispatchMessageW(&msg);
     }
+
+    // 1. Ask the helper to shut down on its own terms. The control protocol message is
+    //    {"type":"shutdown"}: it lets node dispose the recorder, flush settings and close the
+    //    backend, then give it up to 2 s before falling back to TerminateProcess. This write is
+    //    deliberately synchronous on its own connection: the queue writer has already been
+    //    told to stop, and a queued line would be dropped exactly when it matters most.
+    {
+        HANDLE shutdownPipe = CreateFileW(kPipeName, GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, 0, nullptr);
+        if (shutdownPipe != INVALID_HANDLE_VALUE) {
+            writePipeHandle(shutdownPipe, "{\"type\":\"shutdown\"}");
+            CloseHandle(shutdownPipe);
+        }
+    }
+    if (gHelperProcess.hProcess != nullptr) {
+        if (WaitForSingleObject(gHelperProcess.hProcess, 2000) != WAIT_OBJECT_0) {
+            TerminateProcess(gHelperProcess.hProcess, 0);
+            WaitForSingleObject(gHelperProcess.hProcess, 500);
+        }
+        CloseHandle(gHelperProcess.hProcess);
+        gHelperProcess = {};
+    }
+    // 2. Stop the hook and the writer, then unblock the reader that is parked in ReadFile.
+    //    Without CancelSynchronousIo the join below could hang for ever on a live pipe.
+    if (gKeyboardHook != nullptr) {
+        UnhookWindowsHookEx(gKeyboardHook);
+        gKeyboardHook = nullptr;
+    }
     gRunning = false;
     gQueueReady.notify_all();
-    if (gKeyboardHook != nullptr) UnhookWindowsHookEx(gKeyboardHook);
-    if (gHelperProcess.hProcess != nullptr) {
-        TerminateProcess(gHelperProcess.hProcess, 0);
-        CloseHandle(gHelperProcess.hProcess);
-    }
+    if (gReaderThread != nullptr) CancelSynchronousIo(gReaderThread);
     reader.join();
     writer.join();
-    if (gUia != nullptr) {
-        gUia->Release();
-        gUia = nullptr;
+    // 3. Stop the UIA worker and release GDI+.
+    {
+        std::lock_guard<std::mutex> lock(gUiaRequestMutex);
+        gUiaStop = true;
     }
-    if (comInitialized) CoUninitialize();
+    gUiaRequestReady.notify_all();
+    uia.join();
+    if (gHudWindow != nullptr) {
+        DestroyWindow(gHudWindow);
+        gHudWindow = nullptr;
+    }
+    if (gMicWindow != nullptr) {
+        DestroyWindow(gMicWindow);
+        gMicWindow = nullptr;
+    }
+    if (gWindow != nullptr && IsWindow(gWindow)) DestroyWindow(gWindow);
+    gWindow = nullptr;
+    if (gGdiplusReady) {
+        Gdiplus::GdiplusShutdown(gGdiplusToken);
+        gGdiplusReady = false;
+    }
     if (singleInstance != nullptr) CloseHandle(singleInstance);
     return 0;
 }

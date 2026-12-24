@@ -1,4 +1,4 @@
-/* Remote settings page. Served only on loopback with a per-process token. */
+/* Unified DSH Voice IME & Remote settings page. Served strictly on 127.0.0.1. */
 const token = new URLSearchParams(location.search).get('token') ?? ''
 
 const KEY_LABELS = {
@@ -107,6 +107,8 @@ let imePending = null
 let imeDirty = false
 let imeHotkeyRecording = false
 let imeHotkeyListener = null
+let prepPollTimer = null
+let lockConfirmName = null
 
 function el(tag, props = {}, ...children) {
   const node = document.createElement(tag)
@@ -147,14 +149,15 @@ function clone(value) {
 }
 
 async function api(path, options = {}) {
-  const headers = { ...(options.headers ?? {}), 'x-dsh-settings-token': token }
+  const headers = { ...(options.headers ?? {}) }
+  if (token.length > 0) headers['x-dsh-settings-token'] = token
   if (options.body !== undefined) headers['content-type'] = 'application/json'
-  const response = await fetch(path, { ...options, headers })
+  const response = await fetch(path, { ...options, headers, credentials: 'same-origin' })
   let data = null
   try {
     data = await response.json()
   } catch {
-    // A non-JSON error is still useful as a status code below.
+    // Non-JSON responses still surface their HTTP status below.
   }
   if (!response.ok) throw new Error(data?.error ?? `HTTP ${response.status}`)
   return data
@@ -215,7 +218,43 @@ function accessLabel(access) {
   }
 }
 
+function phaseLabel(phase) {
+  switch (phase) {
+    case 'ready':
+      return '已就绪'
+    case 'standby':
+      return '已就绪（待机）'
+    case 'checking':
+      return '检查中…'
+    case 'downloading':
+      return '下载中…'
+    case 'loading':
+      return '加载 / 编译中…'
+    case 'waking':
+      return '唤醒中…'
+    case 'cancelling':
+      return '取消中…'
+    case 'failed':
+      return '准备失败'
+    case 'unprepared':
+    default:
+      return '未准备'
+  }
+}
+
+function isPreparingPhase(phase) {
+  return phase === 'checking' || phase === 'downloading' || phase === 'loading' || phase === 'waking' || phase === 'cancelling'
+}
+
+function formatBytes(bytes) {
+  if (typeof bytes !== 'number' || !Number.isFinite(bytes) || bytes <= 0) return ''
+  if (bytes >= 1e9) return `${(bytes / 1e9).toFixed(1)} GB`
+  if (bytes >= 1e6) return `${(bytes / 1e6).toFixed(0)} MB`
+  return `${Math.round(bytes / 1024)} KB`
+}
+
 function renderAccessPanel(target, title, access) {
+  if (target === null) return
   target.replaceChildren()
   const head = el(
     'div',
@@ -257,6 +296,33 @@ function renderAccessPanel(target, title, access) {
     }
     target.append(block)
   }
+}
+
+function renderSystemDiagnostics() {
+  const envBox = qs('env-diagnostics')
+  if (envBox !== null) {
+    envBox.replaceChildren()
+    const diag = imeView?.diagnostics
+    const recorders = diag?.recorders ?? {}
+    const foundRecorders = Object.entries(recorders).filter(([, value]) => typeof value === 'string' && value.length > 0)
+    const recorderReady = diag == null ? 'unknown' : (foundRecorders.length > 0 ? 'ready' : 'needs')
+    envBox.append(el(
+      'div',
+      { class: 'access-head' },
+      el('strong', {}, '本地录音与共享引擎环境'),
+      el('span', { class: `badge ${recorderReady}` }, recorderReady === 'ready' ? '就绪' : recorderReady === 'needs' ? '缺少录音工具' : '未检测'),
+    ))
+    if (diag) {
+      const recSummary = foundRecorders.length > 0
+        ? foundRecorders.map(([k, v]) => `${k} (${v})`).join('；')
+        : '未检测到录音后端（Linux 需要 pw-record/parecord/arecord，Windows 需要 wasapi-recorder.exe，macOS 需通过输入法应用启动）'
+      envBox.append(el('p', { class: 'hint small' }, `平台：${diag.platform} · 共享数据目录：${diag.dataRoot}`))
+      envBox.append(el('p', { class: 'hint small' }, `录音后端：${recSummary}`))
+    } else {
+      envBox.append(el('p', { class: 'hint small' }, '仅遥控器独立模式运行，未连接本地输入法诊断。'))
+    }
+  }
+  renderAccessPanel(qs('system-keyboard-access'), '全局热键 / 辅助功能与按键注入权限', state?.keyboardAccess ?? { state: 'unknown' })
 }
 
 function renderMap() {
@@ -347,14 +413,11 @@ function renderMap() {
         y: box.cy + 3,
         'font-size': box.label.length > 4 ? 7 : 9,
         'font-weight': 700,
-        fill: keyColor(box.key),
+        fill: box.key === 'voice' ? white : ink,
         'text-anchor': 'middle',
         style: 'pointer-events:none; user-select:none',
       }, box.label))
     }
-  }
-  function keyColor(key) {
-    return key === 'voice' ? white : ink
   }
   addCircle('power', BOTTOM.left, BOTTOM.cy, BOTTOM.r)
   rootSvg.append(svg('rect', {
@@ -580,7 +643,7 @@ function actionEditor(key, binding, action) {
     wrap.append(el('div', { class: 'row' },
       el('button', {
         type: 'button',
-        class: capturing ? 'primary' : 'outline',
+        class: capturing ? 'outline active' : 'outline',
         onclick: () => {
           if (capturing) {
             stopShortcutCapture()
@@ -735,6 +798,7 @@ function renderDetails() {
     `${status.lastActionError ? ` · 最近动作失败：${status.lastActionError}` : ''}`
   renderAccessPanel(qs('remote-access'), '遥控器访问权限', state.access ?? { state: 'unknown' })
   renderAccessPanel(qs('keyboard-access'), '快捷键 / 媒体键注入权限', state.keyboardAccess ?? { state: 'unknown' })
+  renderSystemDiagnostics()
   renderMap()
   renderInspector()
 }
@@ -831,24 +895,160 @@ async function refresh() {
     state.access = next.access
     state.keyboardAccess = next.keyboardAccess
     state.status = next.status
+    if (imeView !== null) {
+      const refreshedIme = await api('/api/ime-settings').catch(() => null)
+      if (refreshedIme !== null) {
+        imeView = refreshedIme
+        if (!imeDirty) imePending = clone(imeView.settings)
+      }
+    }
     render()
+    renderImeSettings()
   } catch (error) {
     notice = error instanceof Error ? error.message : String(error)
     updateSaveState()
   }
 }
 
+function selectedProviderObject() {
+  const providers = imeView?.providers ?? []
+  const wanted = imePending?.providerId || imeView?.selectedProviderId || null
+  if (wanted) {
+    const found = providers.find(item => item.id === wanted)
+    if (found) return found
+  }
+  return providers[0] ?? null
+}
+
+function schedulePrepPoll(shouldPoll) {
+  if (shouldPoll && prepPollTimer === null) {
+    prepPollTimer = setInterval(() => {
+      void (async () => {
+        try {
+          const refreshed = await api('/api/ime-settings')
+          imeView = refreshed
+          renderImeSettings()
+        } catch {
+          // ignore transient poll failures
+        }
+      })()
+    }, 1500)
+  } else if (!shouldPoll && prepPollTimer !== null) {
+    clearInterval(prepPollTimer)
+    prepPollTimer = null
+  }
+}
+
+function renderMicPreview(sizePx) {
+  const preview = qs('ime-mic-preview')
+  if (preview === null) return
+  const spec = imeView?.uiSpec?.floatingMic
+  const bg = spec?.states?.idle?.bg ?? '#1F6FEB'
+  const ratio = spec?.cornerRadiusRatio ?? 0.28
+  const clamped = Math.max(20, Math.min(64, Number(sizePx) || 30))
+  preview.style.width = `${clamped}px`
+  preview.style.height = `${clamped}px`
+  preview.style.borderRadius = `${Math.round(clamped * ratio)}px`
+  preview.style.background = bg
+}
+
+function renderLocks() {
+  const list = qs('ime-locks-list')
+  const count = qs('ime-locks-count')
+  if (list === null || count === null) return
+  const locks = imeView?.locks ?? []
+  count.textContent = String(locks.length)
+  list.replaceChildren()
+  if (locks.length === 0) {
+    list.append(el('p', { class: 'hint small' }, '当前没有活动或遗留的准备锁。'))
+    return
+  }
+  for (const lock of locks) {
+    const row = el('div', { class: 'lock-item' })
+    const meta = el('div', { class: 'lock-meta' },
+      el('strong', { class: 'mono' }, lock.name),
+      el('span', { class: `badge ${lock.stale ? 'needs' : 'ready'}` }, lock.stale ? '已僵死' : '持有者存活'),
+      el('span', { class: 'hint small' }, `PID ${lock.owner?.pid ?? '未知'}${lock.purpose ? ` · ${lock.purpose}` : ''}`),
+    )
+    row.append(meta)
+    if (lockConfirmName === lock.name) {
+      const input = el('input', {
+        type: 'text',
+        class: 'mono lock-confirm-input',
+        placeholder: `再次输入 ${lock.name} 确认删除`,
+      })
+      const confirmBtn = el('button', {
+        type: 'button',
+        class: 'outline small',
+        onclick: async () => {
+          if (input.value.trim() !== lock.name) {
+            notice = `请输入完整锁名「${lock.name}」后再确认删除。`
+            updateSaveState()
+            return
+          }
+          try {
+            const res = await api('/api/locks/clear', {
+              method: 'POST',
+              body: JSON.stringify({ name: lock.name, confirmed: true, confirmName: input.value.trim() }),
+            })
+            lockConfirmName = null
+            imeView.locks = res.locks ?? []
+            notice = res.removed ? `已清除准备锁 ${lock.name}。` : `准备锁 ${lock.name} 已不存在。`
+            renderLocks()
+            updateSaveState()
+          } catch (error) {
+            notice = error instanceof Error ? error.message : String(error)
+            updateSaveState()
+          }
+        },
+      }, '确认删除')
+      const cancelBtn = el('button', {
+        type: 'button',
+        class: 'outline small',
+        onclick: () => {
+          lockConfirmName = null
+          renderLocks()
+        },
+      }, '取消')
+      row.append(el('div', { class: 'row' }, input, confirmBtn, cancelBtn))
+    } else {
+      row.append(el('button', {
+        type: 'button',
+        class: 'outline small',
+        onclick: () => {
+          lockConfirmName = lock.name
+          renderLocks()
+        },
+      }, '清除锁…'))
+    }
+    list.append(row)
+  }
+}
+
 function renderImeSettings() {
   const card = qs('ime-settings-card')
+  const imePill = qs('ime-status-pill')
   if (card === null || imeView === null || imePending === null) {
     if (card !== null) card.hidden = true
+    if (imePill !== null) imePill.textContent = '仅遥控器模式'
+    schedulePrepPoll(false)
+    renderSystemDiagnostics()
     return
   }
   card.hidden = false
+  const unavailable = qs('ime-unavailable-banner')
+  if (unavailable !== null) {
+    unavailable.hidden = !imeView.unavailableError
+    unavailable.textContent = imeView.unavailableError ?? ''
+  }
+
   const provider = qs('ime-provider')
-  provider.replaceChildren(el('option', { value: '' }, '默认（CPU 可见引擎）'))
+  provider.replaceChildren(el('option', { value: '' }, '默认（自动选择可见 CPU 引擎）'))
   for (const item of imeView.providers ?? []) {
-    provider.append(el('option', { value: item.id }, item.name))
+    const dev = item.device ? `[${String(item.device).toUpperCase()}] ` : ''
+    const phase = item.preparation?.phase ? ` · ${phaseLabel(item.preparation.phase)}` : ''
+    const mem = item.expectedMemoryBytes ? ` (${formatBytes(item.expectedMemoryBytes)})` : ''
+    provider.append(el('option', { value: item.id }, `${dev}${item.name}${mem}${phase}`))
   }
   if (imePending.providerId !== null && imePending.providerId !== '' &&
       !(imeView.providers ?? []).some(item => item.id === imePending.providerId)) {
@@ -858,7 +1058,105 @@ function renderImeSettings() {
   provider.onchange = () => {
     imePending.providerId = provider.value === '' ? null : provider.value
     markImeDirty()
+    renderImeSettings()
   }
+
+  const currentProvider = selectedProviderObject()
+  const prep = currentProvider?.preparation ?? null
+  const phase = prep?.phase ?? 'unprepared'
+  const preparing = isPreparingPhase(phase)
+  schedulePrepPoll(preparing)
+
+  if (imePill !== null) {
+    imePill.textContent = currentProvider
+      ? `${currentProvider.name} · ${phaseLabel(phase)}`
+      : '语音引擎就绪'
+  }
+  const prepBox = qs('ime-prep-box')
+  if (prepBox !== null) {
+    prepBox.hidden = currentProvider === null
+    const prepStatus = qs('ime-prep-status')
+    const prepDetail = qs('ime-prep-detail')
+    const track = qs('ime-prep-progress-track')
+    const bar = qs('ime-prep-progress-bar')
+    if (prepStatus !== null) prepStatus.textContent = `当前模型状态：${phaseLabel(phase)}`
+    const dl = prep?.download
+    if (prepDetail !== null) {
+      if (prep?.message) prepDetail.textContent = prep.message
+      else if (dl && typeof dl.receivedBytes === 'number' && typeof dl.totalBytes === 'number' && dl.totalBytes > 0) {
+        const pct = Math.min(100, Math.round((dl.receivedBytes / dl.totalBytes) * 100))
+        prepDetail.textContent = `${formatBytes(dl.receivedBytes)} / ${formatBytes(dl.totalBytes)} (${pct}%)`
+      } else if (prep?.step) {
+        prepDetail.textContent = `步骤：${prep.step}`
+      } else {
+        prepDetail.textContent = ''
+      }
+    }
+    if (track !== null && bar !== null) {
+      if (dl && typeof dl.receivedBytes === 'number' && typeof dl.totalBytes === 'number' && dl.totalBytes > 0) {
+        const pct = Math.min(100, Math.round((dl.receivedBytes / dl.totalBytes) * 100))
+        track.hidden = false
+        bar.style.width = `${pct}%`
+      } else {
+        track.hidden = true
+      }
+    }
+  }
+  const prepareBtn = qs('ime-prepare-btn')
+  const cancelBtn = qs('ime-cancel-prepare-btn')
+  if (prepareBtn !== null) {
+    prepareBtn.disabled = saving || preparing
+    prepareBtn.textContent = preparing ? '准备中…' : (phase === 'ready' || phase === 'standby' ? '重新检查 / 准备' : '立即准备')
+    prepareBtn.onclick = async () => {
+      try {
+        const targetId = imePending.providerId || currentProvider?.id
+        const res = await api('/api/prepare', {
+          method: 'POST',
+          body: JSON.stringify(targetId ? { providerId: targetId } : {}),
+        })
+        if (res.ime) imeView = res.ime
+        notice = '已开始准备语音模型…'
+        renderImeSettings()
+        updateSaveState()
+      } catch (error) {
+        notice = error instanceof Error ? error.message : String(error)
+        updateSaveState()
+      }
+    }
+  }
+  if (cancelBtn !== null) {
+    cancelBtn.hidden = !preparing
+    cancelBtn.onclick = async () => {
+      try {
+        const res = await api('/api/cancel-prepare', { method: 'POST', body: '{}' })
+        if (res.ime) imeView = res.ime
+        notice = '已请求取消准备。'
+        renderImeSettings()
+        updateSaveState()
+      } catch (error) {
+        notice = error instanceof Error ? error.message : String(error)
+        updateSaveState()
+      }
+    }
+  }
+  renderLocks()
+
+  const micSelect = qs('ime-microphone')
+  if (micSelect !== null) {
+    micSelect.replaceChildren(el('option', { value: '' }, '系统默认麦克风'))
+    for (const dev of imeView.microphones ?? []) {
+      micSelect.append(el('option', { value: dev.id }, `${dev.label}${dev.isDefault ? '（默认）' : ''}`))
+    }
+    if (imePending.microphone && !(imeView.microphones ?? []).some(dev => dev.id === imePending.microphone)) {
+      micSelect.append(el('option', { value: imePending.microphone }, `${imePending.microphone}（已保存）`))
+    }
+    micSelect.value = imePending.microphone ?? ''
+    micSelect.onchange = () => {
+      imePending.microphone = micSelect.value === '' ? null : micSelect.value
+      markImeDirty()
+    }
+  }
+
   const language = qs('ime-language')
   if (!Array.from(language.options).some(option => option.value === imePending.language)) {
     language.append(el('option', { value: imePending.language }, imePending.language))
@@ -868,6 +1166,7 @@ function renderImeSettings() {
     imePending.language = language.value
     markImeDirty()
   }
+
   const hotkey = qs('ime-hotkey')
   hotkey.value = imePending.hotkey
   hotkey.oninput = () => {
@@ -884,21 +1183,67 @@ function renderImeSettings() {
     }
   }
   updateImeHotkeyMeta()
+
   const triggerMode = qs('ime-trigger-mode')
   triggerMode.value = imePending.triggerMode
   triggerMode.onchange = () => {
     imePending.triggerMode = triggerMode.value
     markImeDirty()
   }
+
+  const maxRec = qs('ime-max-recording-seconds')
+  if (maxRec !== null) {
+    maxRec.value = imePending.maxRecordingSeconds === null || imePending.maxRecordingSeconds === undefined
+      ? ''
+      : String(imePending.maxRecordingSeconds)
+    maxRec.oninput = () => {
+      const trimmed = maxRec.value.trim()
+      if (trimmed === '') {
+        imePending.maxRecordingSeconds = null
+      } else {
+        const parsed = Number(trimmed)
+        if (Number.isFinite(parsed) && parsed > 0) imePending.maxRecordingSeconds = parsed
+      }
+      markImeDirty()
+    }
+  }
+
   const floatingMicSize = qs('ime-floating-mic-size')
   const floatingMicSizeValue = qs('ime-floating-mic-size-value')
   floatingMicSize.value = String(imePending.floatingMicSize ?? 30)
   floatingMicSizeValue.textContent = `${floatingMicSize.value} px`
+  renderMicPreview(floatingMicSize.value)
   floatingMicSize.oninput = () => {
     imePending.floatingMicSize = Number(floatingMicSize.value)
     floatingMicSizeValue.textContent = `${floatingMicSize.value} px`
+    renderMicPreview(floatingMicSize.value)
     markImeDirty()
   }
+
+  const hudEnabled = qs('ime-hud-enabled')
+  if (hudEnabled !== null) {
+    hudEnabled.checked = imePending.hudEnabled !== false
+    hudEnabled.onchange = () => {
+      imePending.hudEnabled = hudEnabled.checked
+      markImeDirty()
+    }
+  }
+
+  const resetPos = qs('ime-reset-mic-pos')
+  if (resetPos !== null) {
+    resetPos.onclick = async () => {
+      try {
+        imeView = await api('/api/reset-mic-position', { method: 'POST', body: '{}' })
+        if (imePending !== null) imePending.floatingMicPosition = null
+        notice = '悬浮窗位置已重置到屏幕右下角。'
+        updateSaveState()
+      } catch (error) {
+        notice = error instanceof Error ? error.message : String(error)
+        updateSaveState()
+      }
+    }
+  }
+
   const autoCommit = qs('ime-auto-commit')
   autoCommit.checked = imePending.autoCommit
   autoCommit.onchange = () => {
@@ -923,13 +1268,8 @@ function renderImeSettings() {
     imePending.hotwords = hotwords.value.split('\n').map(term => term.trim()).filter(term => term.length > 0)
     markImeDirty()
   }
-  const hotwordsModels = qs('ime-hotwords-models')
-  hotwordsModels.value = (imePending.hotwordsModels ?? []).join(', ')
-  hotwordsModels.oninput = () => {
-    imePending.hotwordsModels = hotwordsModels.value.split(',').map(term => term.trim()).filter(term => term.length > 0)
-    markImeDirty()
-  }
   qs('ime-config-path').textContent = imeView.path ? `配置文件：${imeView.path}` : ''
+  renderSystemDiagnostics()
   updateSaveState()
 }
 
@@ -946,7 +1286,6 @@ async function loadImeSettings() {
     imeDirty = false
     renderImeSettings()
   } catch {
-    // The remote-only standalone page from older builds has no basic settings endpoint.
     imeView = null
     imePending = null
     renderImeSettings()
@@ -968,6 +1307,8 @@ async function load() {
 qs('save').onclick = () => { void save() }
 qs('refresh').onclick = () => { void refresh() }
 qs('refresh-access').onclick = () => { void refresh() }
+const refreshDiag = qs('refresh-diagnostics')
+if (refreshDiag !== null) refreshDiag.onclick = () => { void refresh() }
 qs('enabled-toggle').onchange = event => {
   pending.enabled = event.target.checked
   if (!pending.enabled) stopShortcutCapture()

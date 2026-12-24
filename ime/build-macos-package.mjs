@@ -12,12 +12,14 @@
  * piece that cannot be synthesised from one architecture). Node modules for the
  * other architecture must also be present if it is to run there.
  */
-import { cp, mkdir, readFile, readdir, realpath, rm, writeFile } from 'node:fs/promises'
+import { cp, mkdir, mkdtemp, readdir, realpath, rm, writeFile } from 'node:fs/promises'
 import { existsSync } from 'node:fs'
 import { execFileSync, spawnSync } from 'node:child_process'
-import { dirname, join, resolve, relative } from 'node:path'
+import { tmpdir } from 'node:os'
+import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { normalizeTreeModes } from './scripts/package-modes.mjs'
+import { cleanImelib, copyPackageClosure, stageCommonImePayload } from './scripts/package-common.mjs'
 
 const scriptDirectory = dirname(fileURLToPath(import.meta.url))
 const repoRoot = resolve(scriptDirectory, '..')
@@ -60,59 +62,15 @@ function run(command, argv, options = {}) {
   execFileSync(command, argv, { cwd: repoRoot, stdio: 'inherit', ...options })
 }
 
-async function resolvePackageDirectory(name, fromDirectory) {
-  let directory = fromDirectory
-  for (;;) {
-    const candidate = join(directory, 'node_modules', name)
-    if (existsSync(candidate)) return await realpath(candidate)
-    const parent = dirname(directory)
-    if (parent === directory) throw new Error(`cannot resolve runtime package ${name} from ${fromDirectory}`)
-    directory = parent
-  }
-}
-
-async function copyPackageClosure(targetDirectory, names) {
-  const target = join(targetDirectory, 'node_modules')
-  const seen = new Set()
-  const missing = []
-  const visit = async (name, fromDirectory, optional) => {
-    if (seen.has(name)) return
-    let source
-    try {
-      source = await resolvePackageDirectory(name, fromDirectory)
-    } catch (error) {
-      if (optional) {
-        missing.push(name)
-        return
-      }
-      throw error
-    }
-    seen.add(name)
-    const destination = join(target, ...name.split('/'))
-    await mkdir(dirname(destination), { recursive: true })
-    await cp(source, destination, {
-      recursive: true,
-      dereference: true,
-      filter: (path) => !relative(source, path).split('/').includes('node_modules'),
-    })
-    const manifest = JSON.parse(await readFile(join(source, 'package.json'), 'utf8'))
-    for (const dependency of Object.keys(manifest.dependencies ?? {})) {
-      await visit(dependency, source, false)
-    }
-    for (const dependency of Object.keys(manifest.optionalDependencies ?? {})) {
-      await visit(dependency, source, true)
-    }
-  }
-  for (const name of names) await visit(name, repoRoot, false)
-  return { packages: [...seen].sort(), missing }
-}
-
 const appBundle = join(output, 'DSH Speech IME.app')
 const contents = join(appBundle, 'Contents')
 const appDirectory = join(contents, 'Resources', 'app')
 const mainBinary = join(contents, 'MacOS', 'DSH Speech IME')
 
-if (!skipBuild) run('pnpm', ['build:ime'])
+if (!skipBuild) {
+  await cleanImelib(repoRoot)
+  run('pnpm', ['build:ime'])
+}
 await rm(appBundle, { recursive: true, force: true })
 await mkdir(join(contents, 'MacOS'), { recursive: true })
 await mkdir(appDirectory, { recursive: true })
@@ -121,24 +79,48 @@ const swiftSources = (await readdir(join(repoRoot, 'ime', 'macos', 'Sources')))
   .filter(name => name.endsWith('.swift'))
   .sort()
   .map(name => join(repoRoot, 'ime', 'macos', 'Sources', name))
-const swiftArchFlags = arch === 'universal'
-  ? ['-arch', 'x86_64', '-arch', 'arm64']
-  : ['-target', `${arch === 'x64' ? 'x86_64' : 'arm64'}-apple-macos11.0`]
-run('xcrun', [
-  'swiftc',
-  '-swift-version', '5',
-  '-O',
-  ...swiftArchFlags,
-  ...swiftSources,
-  '-o', mainBinary,
+const swiftFrameworks = [
   '-framework', 'InputMethodKit',
   '-framework', 'AppKit',
   '-framework', 'Foundation',
   '-framework', 'AVFoundation',
+  '-framework', 'CoreAudio',
   '-framework', 'ApplicationServices',
   '-framework', 'CoreGraphics',
   '-framework', 'CoreBluetooth',
-], { env: { ...process.env, MACOSX_DEPLOYMENT_TARGET: '11.0' } })
+]
+const swiftEnvironment = { ...process.env, MACOSX_DEPLOYMENT_TARGET: '11.0' }
+const swiftSlices = {
+  x64: 'x86_64-apple-macos11.0',
+  arm64: 'arm64-apple-macos11.0',
+}
+function compileSwiftSlice(target, binary) {
+  run('xcrun', [
+    'swiftc',
+    '-swift-version', '5',
+    '-O',
+    '-target', target,
+    ...swiftSources,
+    '-o', binary,
+    ...swiftFrameworks,
+  ], { env: swiftEnvironment })
+}
+if (arch === 'universal') {
+  // swiftc cannot emit a fat binary from one invocation, so compile each slice
+  // with an explicit -target and merge them with lipo.
+  const scratch = await mkdtemp(join(tmpdir(), 'dsh-macos-ime-'))
+  try {
+    const x64 = join(scratch, 'DSH Speech IME-x86_64')
+    const arm64 = join(scratch, 'DSH Speech IME-arm64')
+    compileSwiftSlice(swiftSlices.x64, x64)
+    compileSwiftSlice(swiftSlices.arm64, arm64)
+    run('xcrun', ['lipo', '-create', '-output', mainBinary, x64, arm64])
+  } finally {
+    await rm(scratch, { recursive: true, force: true })
+  }
+} else {
+  compileSwiftSlice(arch === 'x64' ? swiftSlices.x64 : swiftSlices.arm64, mainBinary)
+}
 
 run(process.execPath, [join(repoRoot, 'ime', 'scripts', 'build-darwin-helper.mjs'), ...helperBuildArgs])
 
@@ -174,43 +156,10 @@ for (const expected of [
     throw new Error(`macOS input source icon is not the expected 22x16 pt 8-bit alpha TIFF: missing ${expected}`)
   }
 }
-await cp(join(repoRoot, 'ime', 'dist', 'imelib'), join(appDirectory, 'lib'), { recursive: true, dereference: true })
-await cp(
-  join(repoRoot, 'ime', 'remote', 'host', 'platform', 'darwin', 'profiles'),
-  join(appDirectory, 'lib', 'ime', 'remote', 'host', 'platform', 'darwin', 'profiles'),
-  { recursive: true, dereference: true },
-)
-await cp(join(repoRoot, 'ime', 'settings-web'), join(appDirectory, 'ime', 'settings-web'), { recursive: true, dereference: true })
-await cp(join(repoRoot, 'runtime'), join(appDirectory, 'runtime'), { recursive: true, dereference: true })
-// Compiled src/runtime/assets.js resolves ../../runtime/assets.json, which lands at
-// app/lib/runtime/assets.json in the installed layout (not app/runtime/assets.json).
-await mkdir(join(appDirectory, 'lib', 'runtime'), { recursive: true })
-await cp(join(repoRoot, 'runtime', 'assets.json'), join(appDirectory, 'lib', 'runtime', 'assets.json'))
-await cp(join(repoRoot, 'package.json'), join(appDirectory, 'package.json'))
-for (const doc of ['LICENSE', 'NOTICE', 'THIRD_PARTY_NOTICES.md', 'README.md']) {
-  if (existsSync(join(repoRoot, doc))) await cp(join(repoRoot, doc), join(appDirectory, doc))
-}
-for (const required of [
-  'lib/src/engine/backend-entry.js',
-  'lib/src/engine/backend.js',
-  'lib/src/engine/provider-factory.js',
-  'lib/src/engine/standalone-subprocess.js',
-  'lib/src/gpu/provider.js',
-  'lib/src/gpu/server.js',
-  'lib/src/gpu/registry.js',
-  'lib/src/gpu/run.js',
-  'lib/src/mimo/provider.js',
-  'lib/src/mimo/server.js',
-  'lib/src/worker/entry.js',
-  'lib/ime/helper/entry.js',
-  'lib/ime/remote/host/platform/darwin/profiles/bluetooth-logging.mobileconfig',
-  'lib/runtime/assets.json',
-  'runtime/assets.json',
-]) {
-  if (!existsSync(join(appDirectory, required))) {
-    throw new Error(`incomplete macOS IME payload: missing app/${required}`)
-  }
-}
+await stageCommonImePayload(appDirectory, repoRoot, {
+  includeDarwinProfiles: true,
+  extraRequiredLibFiles: ['ime/remote/host/platform/darwin/profiles/bluetooth-logging.mobileconfig'],
+})
 
 let nodeRuntime
 if (arch === 'universal') {
@@ -236,7 +185,7 @@ if (arch === 'universal') {
   nodeRuntime = resolvedNode
 }
 
-const closure = await copyPackageClosure(appDirectory, ['@deepseek-ai/schemastery', 'zod', 'onnxruntime-web', 'sherpa-onnx-node', 'tokenizers'])
+const closure = await copyPackageClosure(appDirectory, repoRoot)
 const remoteHelper = join(repoRoot, 'build', 'darwin', 'g9n9n-helper')
 if (!existsSync(remoteHelper)) {
   throw new Error(`the macOS remote helper was not built at ${remoteHelper}`)
@@ -253,7 +202,19 @@ const signIdentity = configuredIdentity !== undefined && configuredIdentity.leng
 const bundleIdentifier = execFileSync('plutil', [
   '-extract', 'CFBundleIdentifier', 'raw', '-o', '-', join(contents, 'Info.plist'),
 ], { encoding: 'utf8' }).trim()
-const signArgs = ['--force', '--deep', '--sign', signIdentity]
+// Sign every nested executable before the bundle itself: the bundle seal
+// records the child signatures, so signing children afterwards breaks it.
+const nestedBinaries = [
+  join(appDirectory, 'build', 'darwin', 'g9n9n-helper'),
+  ...(arch === 'universal'
+    ? [join(appDirectory, 'node-x64'), join(appDirectory, 'node-arm64')]
+    : [join(appDirectory, 'node')]),
+]
+for (const binary of nestedBinaries) {
+  if (!existsSync(binary)) continue
+  run('codesign', ['--force', '--sign', signIdentity, binary])
+}
+const signArgs = ['--force', '--sign', signIdentity]
 if (signIdentity === '-') {
   // An ad-hoc signature otherwise gets a cdhash-only designated requirement,
   // which changes on every rebuild and invalidates Accessibility (and other
@@ -263,7 +224,7 @@ if (signIdentity === '-') {
 }
 signArgs.push(appBundle)
 run('codesign', signArgs)
-run('codesign', ['--verify', '--deep', '--strict', appBundle])
+run('codesign', ['--verify', '--strict', '--verbose=2', appBundle])
 if (signIdentity === '-') {
   const expected = `designated => identifier "${bundleIdentifier}"`
   const inspection = spawnSync('codesign', ['-d', '-r-', appBundle], { encoding: 'utf8' })
@@ -292,8 +253,11 @@ await writeFile(join(output, 'manifest.json'), `${JSON.stringify({
     'Contents/Resources/zh-Hans.lproj/InfoPlist.strings',
     'Contents/Resources/zh_CN.lproj/InfoPlist.strings',
     'Contents/Resources/en.lproj/InfoPlist.strings',
-    'Contents/Resources/app/node',
+    ...(arch === 'universal'
+      ? ['Contents/Resources/app/node-x64', 'Contents/Resources/app/node-arm64']
+      : ['Contents/Resources/app/node']),
     'Contents/Resources/app/lib/ime/helper/entry.js',
+    'Contents/Resources/app/ime/shared/ui-spec.json',
     'Contents/Resources/app/ime/settings-web/index.html',
     'Contents/Resources/app/runtime/assets.json',
     'Contents/Resources/app/build/darwin/g9n9n-helper',

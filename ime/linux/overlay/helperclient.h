@@ -32,6 +32,9 @@ public:
     void sendCommand(const QJsonObject &message);
     void shutdown();
 
+    /** True while the reader connection to the helper is live. */
+    bool isConnected() const { return readerConnected_; }
+
     void setMessageHandler(MessageHandler handler) { messageHandler_ = std::move(handler); }
     void setDisconnectedHandler(DisconnectedHandler handler) { disconnectedHandler_ = std::move(handler); }
 

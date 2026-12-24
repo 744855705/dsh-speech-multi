@@ -188,8 +188,9 @@ export async function ensureCrispBinary(input: CrispBuildInput): Promise<string>
   if (!supportsCrispSourceBuild(input.backend)) {
     throw new Error(`speech-multi cannot build CrispASR for the ${input.backend} backend; set mimoBinary to a compatible runtime`)
   }
-  const runtime = join(mimoRuntimeDirectory(config), `crispasr${hostProfile(config).executableSuffix}`)
-  if (existsSync(runtime)) {
+  const platform = hostProfile(config)
+  const runtime = join(mimoRuntimeDirectory(config), `crispasr${platform.executableSuffix}`)
+  if (existsSync(runtime) && await isUsableBinary(runtime, platform)) {
     notifyRuntimeAvailable()
     return runtime
   }
@@ -205,7 +206,7 @@ export async function ensureCrispBinary(input: CrispBuildInput): Promise<string>
     },
   })
   try {
-    if (existsSync(runtime)) {
+    if (existsSync(runtime) && await isUsableBinary(runtime, platform)) {
       notifyRuntimeAvailable()
       return runtime
     }
@@ -455,7 +456,24 @@ async function installRuntime(input: CrispBuildInput, build: string, binary: str
     throw error
   }
   if (hadRuntime) await rm(previous, { recursive: true, force: true })
+  await discardOldCrispWork(input.config)
   return join(runtime, name)
+}
+
+/** Remove source/build trees belonging to older CrispASR versions after a successful install. */
+async function discardOldCrispWork(config: Config): Promise<void> {
+  const work = mimoWorkDirectory(config)
+  const currentSource = `source-${CRISPASR_VERSION}`
+  const currentBuildPrefix = `build-${CRISPASR_VERSION}-`
+  const entries = await readdir(work, { withFileTypes: true }).catch(() => [])
+  for (const entry of entries) {
+    if (!entry.isDirectory()) continue
+    const oldSource = entry.name.startsWith('source-') && entry.name !== currentSource
+    const oldBuild = entry.name.startsWith('build-') && !entry.name.startsWith(currentBuildPrefix)
+    if (oldSource || oldBuild) {
+      await rm(join(work, entry.name), { recursive: true, force: true }).catch(() => undefined)
+    }
+  }
 }
 
 /**

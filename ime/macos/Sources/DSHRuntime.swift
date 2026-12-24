@@ -32,12 +32,21 @@ final class DSHRuntime: NSObject {
 
     private let stateLock = NSLock()
     private var stateValue = "idle"
+    private var connectedValue = false
     private var pendingPreviewValue: String?
     private var lastErrorValue: String?
     private var hotKeyValue = DSHHotKey.fallback
     private var floatingMicSizeValue = 30
+    private var floatingMicPositionValue: (x: Int, y: Int)?
+    private var hudEnabledValue = true
+    private var preserveErrorValue = false
     private var triggerModeValue = "hold"
+    private var triggerSourceValue = "hold-key"
+    private var providerNameValue = ""
+    private var providerReadyValue = true
     private var accessibilityPromptedThisLaunch = false
+    /// Deadline of the temporary `error` face of the floating microphone.
+    private var errorStateUntil: Date?
 
     private let fileManager = FileManager.default
 
@@ -48,7 +57,7 @@ final class DSHRuntime: NSObject {
     var state: String {
         stateLock.lock()
         defer { stateLock.unlock() }
-        return stateValue
+        return connectedValue ? stateValue : "disconnected"
     }
 
     var pendingPreview: String? {
@@ -75,6 +84,24 @@ final class DSHRuntime: NSObject {
         return triggerModeValue
     }
 
+    var triggerSource: String {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return triggerSourceValue
+    }
+
+    var floatingMicSize: Int {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return floatingMicSizeValue
+    }
+
+    var floatingMicPosition: (x: Int, y: Int)? {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return floatingMicPositionValue
+    }
+
     var floatingMicVisible: Bool {
         floatingMic?.isVisible ?? false
     }
@@ -83,28 +110,55 @@ final class DSHRuntime: NSObject {
         hotKeyTap?.installed ?? false
     }
 
+    /// Recording hint driven by the helper's `triggerSource`: holding the hotkey
+    /// and the microphone click end the same recording differently.
+    var recordingHint: String {
+        triggerSource == "hold-key"
+            ? "松开快捷键结束 · Esc 取消"
+            : "再次点击或按键结束 · Esc 取消"
+    }
+
     var stateLabel: String {
         switch state {
         case "recording": return "录音中"
         case "transcribing": return "识别中"
         case "preview": return "等待确认"
         case "preparing", "loading": return "准备中"
-        default: return "空闲"
+        case "disconnected": return "未连接"
+        // "待机" matches the Linux/Windows menu and ui-spec.json floatingMic.idle.
+        default: return "待机"
         }
     }
 
-    private var appSupportDirectory: URL {
-        if let override = ProcessInfo.processInfo.environment["DSH_SPEECH_IME_APP_SUPPORT"]?.trimmingCharacters(in: .whitespacesAndNewlines),
+    // MARK: - Paths
+
+    /// Base directory that `dsh-speech-ime` is appended to. Mirrors
+    /// `ime/helper/settings.ts` exactly: explicit App Support override first,
+    /// then XDG_CONFIG_HOME, then ~/Library/Application Support.
+    private var applicationSupportBase: URL {
+        let environment = ProcessInfo.processInfo.environment
+        if let override = environment["DSH_SPEECH_IME_APP_SUPPORT"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines),
            !override.isEmpty {
             return URL(fileURLWithPath: override, isDirectory: true)
         }
-        let base = fileManager.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
-            ?? URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent("Library/Application Support")
-        return base.appendingPathComponent("dsh-speech-ime", isDirectory: true)
+        if let xdg = environment["XDG_CONFIG_HOME"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines),
+           !xdg.isEmpty {
+            return URL(fileURLWithPath: xdg, isDirectory: true)
+        }
+        return fileManager.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+            ?? URL(fileURLWithPath: NSHomeDirectory())
+                .appendingPathComponent("Library/Application Support", isDirectory: true)
+    }
+
+    private var appSupportDirectory: URL {
+        applicationSupportBase.appendingPathComponent("dsh-speech-ime", isDirectory: true)
     }
 
     private var socketPath: String {
-        if let override = ProcessInfo.processInfo.environment["DSH_SPEECH_IME_SOCKET"]?.trimmingCharacters(in: .whitespacesAndNewlines),
+        if let override = ProcessInfo.processInfo.environment["DSH_SPEECH_IME_SOCKET"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines),
            !override.isEmpty {
             return override
         }
@@ -112,7 +166,8 @@ final class DSHRuntime: NSObject {
     }
 
     private var appDirectory: URL? {
-        if let override = ProcessInfo.processInfo.environment["DSH_SPEECH_IME_RESOURCES"]?.trimmingCharacters(in: .whitespacesAndNewlines),
+        if let override = ProcessInfo.processInfo.environment["DSH_SPEECH_IME_RESOURCES"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines),
            !override.isEmpty {
             return URL(fileURLWithPath: override, isDirectory: true)
         }
@@ -136,6 +191,8 @@ final class DSHRuntime: NSObject {
         appDirectory?.appendingPathComponent("lib/ime/helper/entry.js")
     }
 
+    // MARK: - Lifecycle
+
     /// Start the native UI and the shared helper connection. Called once from the
     /// IMK entry point on the main thread.
     func startServer() {
@@ -152,6 +209,7 @@ final class DSHRuntime: NSObject {
         statusBar = DSHStatusBar(runtime: self)
         floatingMic = DSHFloatingMic(runtime: self, size: floatingMicSizeValue)
         hud = DSHHud()
+        hud?.setEnabled(hudEnabledValue)
         hotKeyTap = DSHHotKeyTap(runtime: self)
         _ = hotKeyTap?.install()
         refreshUI()
@@ -178,18 +236,27 @@ final class DSHRuntime: NSObject {
 
     /// Stop the helper and the native UI when the IMK server exits.
     func stop() {
-        stopping = true
         watchdog?.cancel()
         watchdog = nil
         hotKeyTap?.uninstall()
         hotKeyTap = nil
+        // Ask the helper to exit gracefully first; it also closes the sockets.
+        if let process = helperProcess, process.isRunning {
+            let message: [String: Any] = ["type": "shutdown"]
+            if writer?.send(message) != true, client?.send(message) != true {
+                // No connection: nothing to ask, fall through to terminate.
+            }
+            let deadline = Date().addingTimeInterval(1.5)
+            while process.isRunning, Date() < deadline {
+                Thread.sleep(forTimeInterval: 0.02)
+            }
+            if process.isRunning { process.terminate() }
+        }
+        stopping = true
         client?.close()
         client = nil
         writer?.close()
         writer = nil
-        if let process = helperProcess, process.isRunning {
-            process.terminate()
-        }
         helperProcess = nil
         helperLog?.closeFile()
         helperLog = nil
@@ -219,6 +286,8 @@ final class DSHRuntime: NSObject {
         return activeController?.caretRect()
     }
 
+    // MARK: - Control socket
+
     @discardableResult
     func sendTrigger(_ action: String) -> Bool {
         if stopping { return false }
@@ -233,6 +302,8 @@ final class DSHRuntime: NSObject {
         if writer?.send(message) == true { return true }
         return client?.send(message) == true
     }
+
+    // MARK: - Settings and permissions
 
     func openSettings() {
         guard let app = appDirectory, let node = nodeExecutable(in: app), let entry = helperEntry else {
@@ -317,6 +388,7 @@ final class DSHRuntime: NSObject {
         default:
             break
         }
+        // Cached: the plist read happens on a background queue, never here.
         if let conflict = hotKey.systemShortcutConflict() {
             warnings.append("热键 \(hotKey.label) 被 macOS「\(conflict.name)」占用")
         }
@@ -365,8 +437,14 @@ final class DSHRuntime: NSObject {
         openSystemSettings("x-apple.systempreferences:com.apple.preference.security?Privacy_Bluetooth")
     }
 
+    /// macOS 13 moved keyboard settings into a System Settings extension; macOS
+    /// 11–12 only understands the legacy pane URL.
     func openKeyboardShortcutsSettings() {
-        openSystemSettings("x-apple.systempreferences:com.apple.Keyboard-Settings.extension")
+        if #available(macOS 13.0, *) {
+            openSystemSettings("x-apple.systempreferences:com.apple.Keyboard-Settings.extension")
+        } else {
+            openSystemSettings("x-apple.systempreferences:com.apple.preference.keyboard?Shortcuts")
+        }
     }
 
     private func openSystemSettings(_ value: String) {
@@ -377,6 +455,10 @@ final class DSHRuntime: NSObject {
 
     private func helperEnvironment() -> [String: String] {
         var environment = ProcessInfo.processInfo.environment
+        // The Node helper resolves DSH_SPEECH_IME_APP_SUPPORT first and appends
+        // `dsh-speech-ime`, so pin it to the same base this process resolved:
+        // Swift and Node then agree whether XDG_CONFIG_HOME or the override wins.
+        environment["DSH_SPEECH_IME_APP_SUPPORT"] = applicationSupportBase.path
         environment["DSH_SPEECH_IME_SOCKET"] = socketPath
         let executable = Bundle.main.executablePath ?? CommandLine.arguments[0]
         environment["DSH_SPEECH_IME_RECORDER"] = executable
@@ -385,8 +467,16 @@ final class DSHRuntime: NSObject {
         return environment
     }
 
+    // MARK: - Helper supervision
+
     private func watchdogTick() {
         if stopping { return }
+        // A revoked Accessibility or Input Monitoring grant must drop the tap
+        // immediately instead of silently keeping a dead event monitor.
+        if hotKeyTap?.installed == true, !AXIsProcessTrusted() || !CGPreflightListenEventAccess() {
+            hotKeyTap?.uninstall()
+            refreshUI()
+        }
         if !(hotKeyTap?.installed ?? false), AXIsProcessTrusted(), CGPreflightListenEventAccess() {
             _ = hotKeyTap?.install()
             if hotKeyTap?.installed == true { refreshUI() }
@@ -515,8 +605,10 @@ final class DSHRuntime: NSObject {
         if stopping { return }
         healthySince = nil
         stateLock.lock()
+        connectedValue = false
         stateValue = "idle"
         pendingPreviewValue = nil
+        providerReadyValue = false
         stateLock.unlock()
         refreshUI()
     }
@@ -524,6 +616,14 @@ final class DSHRuntime: NSObject {
     private func openLogFile() {
         if helperLog != nil { return }
         let path = appSupportDirectory.appendingPathComponent("helper.log").path
+        // Keep the log bounded: rotate one previous file once it passes 1 MB.
+        if let attributes = try? fileManager.attributesOfItem(atPath: path),
+           let size = attributes[.size] as? NSNumber,
+           size.intValue > 1_048_576 {
+            let backup = appSupportDirectory.appendingPathComponent("helper.log.1").path
+            try? fileManager.removeItem(atPath: backup)
+            try? fileManager.moveItem(atPath: path, toPath: backup)
+        }
         if !fileManager.fileExists(atPath: path) {
             fileManager.createFile(atPath: path, contents: nil)
         }
@@ -532,13 +632,24 @@ final class DSHRuntime: NSObject {
         helperLog = handle
     }
 
+    // MARK: - Helper events
+
     private func handle(event: [String: Any]) {
         let type = event["type"] as? String ?? ""
         if type == "hello" || type == "settings" {
+            if let provider = event["providerName"] as? String {
+                stateLock.lock()
+                providerNameValue = provider
+                providerReadyValue = true
+                stateLock.unlock()
+            }
             if let settings = event["settings"] as? [String: Any] {
                 applySettings(settings)
             }
             if type == "hello", let value = event["state"] as? String {
+                stateLock.lock()
+                connectedValue = true
+                stateLock.unlock()
                 setState(value)
             } else {
                 refreshUI()
@@ -547,6 +658,19 @@ final class DSHRuntime: NSObject {
         }
         switch type {
         case "state":
+            if let provider = event["providerName"] as? String {
+                stateLock.lock()
+                providerNameValue = provider
+                stateLock.unlock()
+            }
+            if let source = event["triggerSource"] as? String {
+                stateLock.lock()
+                triggerSourceValue = source
+                stateLock.unlock()
+            }
+            stateLock.lock()
+            preserveErrorValue = (event["preserveError"] as? Bool) ?? false
+            stateLock.unlock()
             if let value = event["state"] as? String {
                 setState(value)
             }
@@ -567,8 +691,10 @@ final class DSHRuntime: NSObject {
             }
         case "error":
             if let message = event["message"] as? String {
-                reportError(message)
+                reportError(message, expiresMs: (event["expiresMs"] as? NSNumber)?.intValue)
             }
+        case "shutdown":
+            break
         default:
             break
         }
@@ -587,6 +713,11 @@ final class DSHRuntime: NSObject {
             stateLock.lock()
             hotKeyValue = parsed
             stateLock.unlock()
+            // Probe the new chord off the main thread and repaint when the
+            // cached conflict answer changes.
+            parsed.refreshSystemShortcutConflict { [weak self] in
+                self?.refreshUI()
+            }
         } else if let text = settings["hotkey"] as? String,
                   let parsed = DSHHotKey.parse(text) {
             stateLock.lock()
@@ -605,22 +736,68 @@ final class DSHRuntime: NSObject {
             triggerModeValue = mode
             stateLock.unlock()
         }
+        if let source = settings["triggerSource"] as? String {
+            stateLock.lock()
+            triggerSourceValue = source
+            stateLock.unlock()
+        }
+        if let enabled = settings["hudEnabled"] as? Bool {
+            stateLock.lock()
+            hudEnabledValue = enabled
+            stateLock.unlock()
+            hud?.setEnabled(enabled)
+        }
+        if settings.keys.contains("floatingMicPosition") {
+            let position = Self.parsePosition(settings["floatingMicPosition"])
+            stateLock.lock()
+            floatingMicPositionValue = position
+            stateLock.unlock()
+            floatingMic?.applyStoredPosition(position)
+        }
+    }
+
+    private static func parsePosition(_ value: Any?) -> (x: Int, y: Int)? {
+        guard let dictionary = value as? [String: Any],
+              let x = (dictionary["x"] as? NSNumber)?.intValue,
+              let y = (dictionary["y"] as? NSNumber)?.intValue else {
+            return nil
+        }
+        return (x: x, y: y)
     }
 
     private func setState(_ value: String) {
+        // A real state supersedes the transient 5 s error face immediately; a
+        // stale error must not hide a recording that just started.
+        if value == "recording" || value == "preview" || value == "transcribing" {
+            errorStateUntil = nil
+        }
         stateLock.lock()
         stateValue = value
         if value == "idle" { pendingPreviewValue = nil }
+        if value == "preparing" || value == "loading" {
+            providerReadyValue = false
+        } else if value == "recording" || value == "preview" || value == "transcribing" {
+            providerReadyValue = true
+        }
         stateLock.unlock()
         refreshUI()
     }
 
-    private func reportError(_ message: String) {
+    private func reportError(_ message: String, expiresMs: Int?) {
         stateLock.lock()
         lastErrorValue = message
         stateLock.unlock()
         NSLog("DSH Speech IME: helper error: %@", message)
-        hud?.showError(message)
+        let duration = expiresMs.map { TimeInterval($0) / 1_000 }
+        hud?.showError(message, duration: duration)
+        // The floating mic has its own transient error face; without it the
+        // six-state palette in ui-spec.json could never be reached.
+        let seconds = duration ?? 5
+        errorStateUntil = Date().addingTimeInterval(seconds)
+        floatingMic?.setState("error")
+        DispatchQueue.main.asyncAfter(deadline: .now() + seconds) { [weak self] in
+            self?.refreshUI()
+        }
         refreshUI()
     }
 
@@ -630,10 +807,19 @@ final class DSHRuntime: NSObject {
             controller.commit(text)
             return
         }
-        if !DSHInjector.injectText(text) {
-            reportError("无法上屏：请授予辅助功能权限，或选择 DSH 语音输入法作为当前输入源")
+        // The injection may finish after this call returns; report the failure
+        // through the completion so the error surface still works.
+        let accepted = DSHInjector.injectText(text) { [weak self] succeeded in
+            if !succeeded {
+                self?.reportError("无法上屏：请授予辅助功能权限，或选择 DSH 语音输入法作为当前输入源", expiresMs: 5_000)
+            }
+        }
+        if !accepted {
+            reportError("无法上屏：请授予辅助功能权限，或选择 DSH 语音输入法作为当前输入源", expiresMs: 5_000)
         }
     }
+
+    // MARK: - UI
 
     private func refreshUI() {
         if !Thread.isMainThread {
@@ -643,29 +829,50 @@ final class DSHRuntime: NSObject {
             return
         }
         statusBar?.update()
-        floatingMic?.setState(state)
+        let current = state
+        if let until = errorStateUntil, Date() < until {
+            floatingMic?.setState("error")
+        } else {
+            errorStateUntil = nil
+            floatingMic?.setState(current)
+        }
         let preview = pendingPreview
         let message: String
         let hint: String
-        switch state {
+        switch current {
         case "recording":
             message = "● 录音中…"
-            hint = triggerMode == "toggle" ? "再按一次结束 · Esc 取消" : "松开结束 · Esc 取消"
+            hint = recordingHint
         case "transcribing":
             message = "… 识别中"
-            hint = ""
+            hint = "正在调用本地语音引擎"
         case "preparing", "loading":
-            message = "… 准备中"
-            hint = ""
+            // ui-spec.json statusHud.states.preparing.title
+            message = "… 准备模型中"
+            hint = "正在检查或下载模型资源"
         case "preview":
-            message = (preview ?? "").isEmpty ? "… 等待确认" : (preview ?? "")
-            hint = "Enter 上屏 · Esc 取消"
+            message = (preview ?? "").isEmpty ? "识别结果预览" : (preview ?? "")
+            hint = "Enter/点击 确认上屏 · Esc 取消"
         default:
             message = ""
             hint = ""
         }
-        hud?.update(message: message, hint: hint)
+        stateLock.lock()
+        let preserveError = preserveErrorValue
+        stateLock.unlock()
+        hud?.update(state: current, message: message, hint: hint, preserveError: preserveError)
+        // IMK fallback: without the global event tap the only surface is the
+        // active client's marked text, so drive it from here (M-07).
+        if !globalUIReady {
+            if current == "preview", let preview = preview, !preview.isEmpty {
+                activeController?.showPreview(preview)
+            } else {
+                activeController?.showState(current)
+            }
+        }
     }
+
+    // MARK: - Menu
 
     func menuItem(_ title: String, _ action: Selector) -> NSMenuItem {
         let item = NSMenuItem(title: title, action: action, keyEquivalent: "")
@@ -710,6 +917,9 @@ final class DSHRuntime: NSObject {
         menu.addItem(permissionStatusItem("辅助功能：\(AXIsProcessTrusted() ? "已授权" : "未授权")"))
         menu.addItem(permissionStatusItem("输入监控：\(CGPreflightListenEventAccess() ? "已授权" : "未授权")"))
         menu.addItem(permissionStatusItem("蓝牙：\(bluetoothPermissionLabel())"))
+        // Refresh the cached conflict in the background; the submenu shows the
+        // previous answer and updates on the next open.
+        hotKey.refreshSystemShortcutConflict { [weak self] in self?.refreshUI() }
         if let conflict = hotKey.systemShortcutConflict() {
             menu.addItem(permissionStatusItem("热键冲突：macOS「\(conflict.name)」"))
             menu.addItem(menuItem("打开键盘快捷键设置…", #selector(openKeyboardShortcutsSettingsFromMenu)))
@@ -726,15 +936,34 @@ final class DSHRuntime: NSObject {
         return root
     }
 
-    func buildActionMenu(includeStatus: Bool) -> NSMenu {
-        let menu = NSMenu(title: "DSH 语音输入")
+    var engineLabel: String {
+        stateLock.lock()
+        let name = providerNameValue
+        let ready = providerReadyValue
+        stateLock.unlock()
+        let display = name.isEmpty ? "未连接" : name
+        return ready ? display : "\(display)（未准备）"
+    }
+
+    /// The single menu builder shared by the menu-bar item, the floating mic's
+    /// context menu and the IMK controller menu (M-10). Item order and labels
+    /// follow ime/shared/ui-spec.json and the plan's section 3.3.
+    func buildUnifiedMenu(into menu: NSMenu, includeStatus: Bool = true) {
+        menu.removeAllItems()
         menu.autoenablesItems = false
         if includeStatus {
             let statusItem = NSMenuItem(title: "状态：\(stateLabel)", action: nil, keyEquivalent: "")
             statusItem.isEnabled = false
             menu.addItem(statusItem)
+            let engineItem = NSMenuItem(title: "引擎：\(engineLabel)", action: nil, keyEquivalent: "")
+            engineItem.isEnabled = false
+            menu.addItem(engineItem)
             if let error = lastError, !error.isEmpty {
-                let detail = NSMenuItem(title: "最近错误：\(error)", action: nil, keyEquivalent: "")
+                let detail = NSMenuItem(
+                    title: "最近错误：\(String(error.prefix(40)))",
+                    action: nil,
+                    keyEquivalent: ""
+                )
                 detail.isEnabled = false
                 menu.addItem(detail)
             }
@@ -756,7 +985,7 @@ final class DSHRuntime: NSObject {
         if current == "recording" || current == "preview" {
             menu.addItem(.separator())
         }
-        menu.addItem(menuItem("设置…", #selector(openSettingsFromMenu)))
+        menu.addItem(menuItem("打开设置…", #selector(openSettingsFromMenu)))
         menu.addItem(menuItem(
             floatingMicVisible ? "隐藏麦克风悬浮窗" : "显示麦克风悬浮窗",
             #selector(toggleFloatingMicVisibility)
@@ -765,7 +994,6 @@ final class DSHRuntime: NSObject {
         menu.addItem(buildPermissionMenu())
         menu.addItem(.separator())
         menu.addItem(menuItem("退出", #selector(quitFromMenu)))
-        return menu
     }
 
     @objc func cancelCurrent() {

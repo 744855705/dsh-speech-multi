@@ -1176,8 +1176,13 @@ describe('runtime layout', () => {
     const nested = join(root, 'gpu', `build-${llamaVersion()}-hip`, 'bin', 'Release')
     await mkdir(nested, { recursive: true })
     const binary = join(nested, `llama-server${currentPlatform().executableSuffix}`)
-    // A minimal ELF header: the check is the format now, not the size.
-    await writeFile(binary, Buffer.from([0x7f, 0x45, 0x4c, 0x46, 0x02, 0x01, 0x01, 0x00]), { mode: 0o755 })
+    // A minimal platform-appropriate executable header: the check is the format now, not the size.
+    const header = process.platform === 'darwin'
+      ? Buffer.from([0xcf, 0xfa, 0xed, 0xfe, 0x0c, 0x00, 0x00, 0x01])
+      : process.platform === 'win32'
+        ? Buffer.from([0x4d, 0x5a, 0x90, 0x00, 0x03, 0x00, 0x00, 0x00])
+        : Buffer.from([0x7f, 0x45, 0x4c, 0x46, 0x02, 0x01, 0x01, 0x00])
+    await writeFile(binary, header, { mode: 0o755 })
 
     expect(findRuntimeSync(config, 'hip', 'server')).toBe(binary)
     expect(await resolveRuntime(config, 'hip', 'server')).toBe(binary)
@@ -1613,8 +1618,8 @@ describe('android host', () => {
     // Process handling and file layout are inherited unchanged.
     expect(profile.executableSuffix).toBe(LINUX.executableSuffix)
     // And the driver quirk is added only here.
-    expect(profile.serverTuning()).toEqual({ ubatch: 128, warmup: false, mmprojOffload: false })
-    expect(LINUX.serverTuning()).toEqual({})
+    expect(profile.serverTuning()).toEqual({ ubatch: 128, warmup: false, mmprojOffload: false, parallel: 2 })
+    expect(LINUX.serverTuning()).toEqual({ parallel: 2 })
   })
 
   it('puts the runtime and the Android library directories on the search path', () => {
@@ -1642,7 +1647,12 @@ describe('supplied runtime', () => {
     const root = await mkdtemp(join(tmpdir(), 'supplied-'))
     created.push(root)
     const binary = join(root, 'wrapper')
-    await writeFile(binary, Buffer.from([0x7f, 0x45, 0x4c, 0x46]), { mode: 0o755 })
+    const header = process.platform === 'darwin'
+      ? Buffer.from([0xcf, 0xfa, 0xed, 0xfe, 0x0c, 0x00, 0x00, 0x01])
+      : process.platform === 'win32'
+        ? Buffer.from([0x4d, 0x5a, 0x90, 0x00])
+        : Buffer.from([0x7f, 0x45, 0x4c, 0x46])
+    await writeFile(binary, header, { mode: 0o755 })
     const config = Config({ dataRoot: join(root, 'data'), gpuBinary: binary })
     expect(runtimeCandidates(config, 'vulkan', 'server')[0]).toBe(binary)
     expect(await resolveRuntime(config, 'vulkan', 'server')).toBe(binary)
@@ -1656,7 +1666,12 @@ describe('supplied runtime', () => {
     const bin = join(root, 'bin')
     await mkdir(bin, { recursive: true })
     const server = join(bin, `llama-server${currentPlatform().executableSuffix}`)
-    await writeFile(server, Buffer.from([0x7f, 0x45, 0x4c, 0x46]), { mode: 0o755 })
+    const header = process.platform === 'darwin'
+      ? Buffer.from([0xcf, 0xfa, 0xed, 0xfe, 0x0c, 0x00, 0x00, 0x01])
+      : process.platform === 'win32'
+        ? Buffer.from([0x4d, 0x5a, 0x90, 0x00])
+        : Buffer.from([0x7f, 0x45, 0x4c, 0x46])
+    await writeFile(server, header, { mode: 0o755 })
     const config = Config({ dataRoot: join(root, 'data'), gpuRuntimeDir: root })
     expect(await resolveRuntime(config, 'vulkan', 'server')).toBe(server)
   })
@@ -1692,10 +1707,12 @@ describe('device capabilities gating', () => {
 })
 
 describe('server tuning', () => {
-  it('adds no arguments on a platform that needs none', () => {
-    expect(currentPlatform('linux').serverTuning()).toEqual({})
-    expect(currentPlatform('win32').serverTuning()).toEqual({})
-    expect(currentPlatform('darwin').serverTuning()).toEqual({})
+  it('names the slot count instead of inheriting the server default', () => {
+    // Four slots is llama.cpp's default for a shared endpoint; a local dictation has one speaker.
+    expect(currentPlatform('darwin').serverTuning()).toEqual({ parallel: 1 })
+    for (const id of ['linux', 'win32'] as const) {
+      expect(currentPlatform(id).serverTuning()).toEqual({ parallel: 2 })
+    }
   })
 
   it('adds the Adreno arguments only on Android', () => {
@@ -1704,10 +1721,7 @@ describe('server tuning', () => {
     expect(tuning.warmup).toBe(false)
     // Loading the audio tower onto the device faults this driver before the model is usable.
     expect(tuning.mmprojOffload).toBe(false)
-    // Everywhere else the command line gains nothing at all.
-    for (const id of ['linux', 'darwin', 'win32'] as const) {
-      expect(currentPlatform(id).serverTuning()).toEqual({})
-    }
+    expect(tuning.parallel).toBe(2)
   })
 })
 

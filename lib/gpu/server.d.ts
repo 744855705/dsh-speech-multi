@@ -38,6 +38,17 @@ export declare function audioPrompt(marker: string, hotwords: readonly string[])
  * @returns a free loopback port, as the operating system allocates it.
  */
 export declare function freePort(): Promise<number>;
+/**
+ * Wait until the server reports itself healthy, cancelling immediately if `signal` aborts.
+ *
+ * The listener accepts connections well before the weights are on the device: `/health` answers 503
+ * while the model loads, so a plain TCP probe would hand a request to a server that cannot serve it.
+ * @param port - port to probe.
+ * @param deadline - epoch milliseconds after which the wait fails.
+ * @param signal - optional caller cancellation.
+ * @returns true when the server answered 200 before the deadline.
+ */
+export declare function waitServerReady(port: number, deadline: number, signal?: AbortSignal | undefined): Promise<boolean>;
 /** One resident model server. */
 export declare class LlamaServer {
     private readonly options;

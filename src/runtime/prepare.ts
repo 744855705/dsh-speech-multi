@@ -131,6 +131,7 @@ export async function fetchArchive(input: Omit<PrepareInput, 'model'>, archive: 
     }
     return cached
   }
+  if (await verifyFile(cached, record)) return cached
   const slices: string[] = []
   for (const part of record.parts) {
     const slice = join(cacheDir, part.name)
@@ -171,9 +172,7 @@ export async function ensureModel(input: PrepareInput): Promise<string> {
     const record = assetFor(input.manifest, input.model.archive)
     const cached = archiveCache(input.dataRoot, input.model)
     await mkdir(join(input.dataRoot, '.cache'), { recursive: true })
-    if (!(await isInstalled(cached, input.model.family))) {
-      await fetchArchive(input, input.model.archive, record)
-    }
+    await fetchArchive(input, input.model.archive, record)
     input.signal.throwIfAborted()
     await rm(root, { recursive: true, force: true })
     try {

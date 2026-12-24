@@ -209,8 +209,20 @@ export function resolveVisibleProviders(config: Config, options: VisibilityOptio
   const xasrProviders: ResolvedProvider[] = []
   const onnxProviders: ResolvedProvider[] = []
 
+  const profile = hostProfile(config, platform)
+  let gpuProbed = false
+  let cachedRawGpu: GpuDevice | undefined
+  const detectOnce = (): GpuDevice | undefined => {
+    if (!gpuProbed) {
+      gpuProbed = true
+      cachedRawGpu = options.detect !== undefined
+        ? options.detect(config)
+        : detectGpu(config.gpuBackend, profile, config.gpuDeviceClass)
+    }
+    return cachedRawGpu
+  }
+
   if (config.gpuEnabled) {
-    const profile = hostProfile(config, platform)
     if (profile.runtimeSource === 'build' && profile.runtimePreference === 'build-first') {
       const backend = config.gpuBackend ?? 'opencl'
       const pending = { backend, name: 'pending', vramBytes: 0 } as const
@@ -219,8 +231,13 @@ export function resolveVisibleProviders(config: Config, options: VisibilityOptio
         gpuProviders.push({ descriptor, device: pending })
       }
     } else {
-      const device = gpuDevice(config, options, logger)
-      if (device !== undefined) {
+      const detected = detectOnce()
+      if (detected === undefined) {
+        logger.info('speech-multi gpu: no usable discrete GPU found, registering only the CPU decoders')
+      } else {
+        const device = config.gpuVramOverrideBytes === undefined
+          ? detected
+          : { ...detected, vramBytes: config.gpuVramOverrideBytes }
         const runnable = runnableGpuModels(device.vramBytes, device.capabilities)
         if (runnable.length === 0) {
           logger.warn(`speech-multi found ${device.name} with ${(device.vramBytes / 1e9).toFixed(1)} GB, too small for any GPU model`)
@@ -240,8 +257,7 @@ export function resolveVisibleProviders(config: Config, options: VisibilityOptio
   }
 
   if (config.mimoEnabled) {
-    const profile = hostProfile(config, platform)
-    const detected = options.detect !== undefined ? options.detect(config) : detectGpu(config.gpuBackend, profile, config.gpuDeviceClass)
+    const detected = detectOnce()
     if (detected === undefined) {
       logger.info('speech-multi mimo: no usable GPU found, hiding MiMo providers')
     } else {
@@ -282,8 +298,7 @@ export function resolveVisibleProviders(config: Config, options: VisibilityOptio
 
   const visibleXasr = xasrDescriptors().filter((descriptor) => !descriptor.hidden)
   if (visibleXasr.length > 0) {
-    const profile = hostProfile(config, platform)
-    const detected = options.detect !== undefined ? options.detect(config) : detectGpu(config.gpuBackend, profile, config.gpuDeviceClass)
+    const detected = detectOnce()
     let gpuRunnable: readonly XasrModelSpec[] = []
     let device: GpuDevice | undefined
     if (detected === undefined) {

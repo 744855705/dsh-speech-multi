@@ -298,10 +298,11 @@ hotword fields) are mirrored to `<dataRoot>/config.json` on activation. The plug
 writer. The engine reads it directly; the IME reads it read-only and keeps its own settings in
 `$XDG_CONFIG_HOME/dsh-speech-ime/config.json` (`%APPDATA%\dsh-speech-ime\config.json` on Windows).
 The IME's settings cover provider, language, trigger key/mode, auto-commit vs preview, hotwords and
-microphone. `ime-helper settings-ui` opens a kdialog/zenity dialog for those settings and for the
-preparation locks. The optional remote control has its own local web settings page
-(`dsh-speech-ime-helper settings-web`), opened from the fcitx5 addon settings page, the installed
-desktop entry, or the Windows settings dialog; see `ime/README.md`.
+microphone. `ime-helper settings-web` opens the unified local Web settings center shared by the
+three platforms: model preparation and preparation-lock management, the microphone picker, hotkey
+recording, HUD/floating-mic appearance, position reset and a standalone permission/diagnostics
+card, with the optional G9N9N remote as a collapsed card. It is opened from the fcitx5 addon
+settings page, each native menu, or the installed desktop entry; see `ime/README.md`.
 
 `releaseBaseUrl` points at the repository's own release; the shipped value is the project's
 `models-v1` URL. Each asset record's `release` field selects another tag in the same repository
@@ -365,6 +366,24 @@ behaviour with no disk write, so removing the plugin restores whatever was selec
   guarded by a single-instance lock and local socket (Unix socket on Linux and macOS, named pipe on Windows).
   There is no global daemon. Closing the plugin or the IME does not stop a backend another client
   still holds.
+- **Three-platform visual contract**: `ime/shared/ui-spec.json` is the single source of truth
+  shipped inside every installer payload: the 28%-corner rounded-square floating microphone in six
+  states (`idle` `#1F6FEB`, `recording` `#CF222E`, `busy` `#6E7781`, `preview` `#1A7F37`, `error`
+  `#D97706`, `disconnected` `#57606A`), the dark status HUD card (`#1C1C20` at 92%, 10 px radius,
+  five states, 5 s error window) and the unified menu copy. macOS (AppKit/CoreGraphics), Linux
+  (Qt6) and Windows (GDI+) render from that table, and `ime/helper/ui-spec.ts` mirrors it for the
+  helper and the Web settings page.
+- **Unified local Web settings center**: one loopback page (`ime/settings-web/`, opened with
+  `dsh-speech-ime-helper settings-web`) serves all three platforms from the same native menus and
+  desktop entries: model preparation and preparation-lock management, the microphone picker,
+  hotkey recording with per-platform validation, auto-commit/preview and VAD options, HUD and
+  floating-microphone appearance, position reset, and a standalone permission/diagnostics card;
+  the optional G9N9N remote is a collapsed card on the same page. Saving applies immediately to a
+  running helper.
+- **Shared VRAM ledger**: GPU residency is per `(dataRoot, providerId)` and recorded in
+  `<dataRoot>/gpu/vram-ledger.json`, including each live model's measured footprint; entries from
+  dead processes are pruned, and the plugin and the IME pre-check against the same ledger, so one
+  client cannot oversubscribe the card and a switch releases the old hold before the new one.
 - **Preparation**: provider preparation still performs its own downloads and builds. Shared
   runtimes, model archives and VAD assets are guarded by files in `<dataRoot>/locks/`; a second
   preparer waits and is told that preparation is in progress. A lock whose owner process is gone is
@@ -379,8 +398,10 @@ behaviour with no disk write, so removing the plugin restores whatever was selec
   and `floatingMicSize` live sizing as Windows. It starts when the fcitx5 input method activates or
   from its desktop entry (no login autostart), stays running when switching input methods, and
   exits only from 退出; its watchdog restarts the Node helper with 2/4/8/15 s backoff. The overlay
-  needs `qt6-base` and `layer-shell-qt` and does not draw a caret-following HUD (Wayland has no
-  global caret API; status/preview stay in the fcitx5 preedit/candidate panel and notifications).
+  needs `qt6-base` and `layer-shell-qt`. It draws the same dark status/preview/error HUD as the
+  other platforms (`OverlayHudWindow`, `#1C1C20` at 92%): on Wayland it anchors above the floating
+  button or bottom-centre, on X11 near the pointer/caret, while the fcitx5 preedit keeps the inline
+  status and notifications stay a fallback.
   A lightweight Node helper (`ime/helper/`, built into `lib/ime/helper/entry.js`) reuses the engine
   client logic and records through `pw-record`, `parecord` or `arecord` at 16 kHz mono PCM16. The
   Web settings page is `dsh-speech-ime-helper settings-web`; build the payload with
@@ -409,14 +430,15 @@ behaviour with no disk write, so removing the plugin restores whatever was selec
   manually or switches to the DSH input method, whose TSF `Activate` starts the tray on demand;
   switching away keeps it running until **退出**. The global hotkey still works without
   switching input methods, leaving Microsoft Pinyin and other input methods unchanged. A small
-  topmost, no-activate floating microphone button (30 px logical,
-  system-DPI scaled) starts/stops local recording by left click (`toggle-dictation` server
-  message; independent of the hold/toggle hotkey setting), confirms a preview on left click, and
-  can be dragged or hidden from the tray menu. Its size is adjustable in the Web settings page's
-  语音输入设置 card (floatingMicSize, 20–64 px, default 30; stored in the IME config and applied
-  live to the tray). Right click opens a popup menu (取消录音 while
-  recording; 确认上屏/取消预览 while previewing; 设置..., 隐藏/显示麦克风悬浮窗, 打开配置目录, 退出). Its
-  blue/red/grey/green icons show idle/recording/busy/preview. The installer sets
+  topmost, no-activate floating microphone button (30 px logical, system-DPI scaled, GDI+ 28%
+  rounded square with the six-state palette from `ime/shared/ui-spec.json`) starts/stops local
+  recording by left click (`toggle-dictation` server message; independent of the hold/toggle hotkey
+  setting), confirms a preview on left click, and can be dragged or hidden from the tray menu. Its
+  size is adjustable in the Web settings page's 语音输入设置 card (floatingMicSize, 20–64 px,
+  default 30; stored in the IME config and applied live to the tray). Right click opens a popup menu
+  (取消录音 while recording; 确认上屏/取消预览 while previewing; 打开设置…, 隐藏/显示麦克风悬浮窗,
+  打开配置目录, 退出). The six-state colours show idle/recording/busy/preview/error/disconnected.
+  The installer sets
   `CloseApplications=no`/`RestartApplications=no`, stops only input-method-owned processes under
   `{app}`, and registers a per-build content-hashed TSF DLL (`dsh-speech-ime-tsf-<hash>.dll`) that
   is never overwritten on upgrade (`onlyifdoesntexist`), so upgrading never asks to close
@@ -430,15 +452,18 @@ behaviour with no disk write, so removing the plugin restores whatever was selec
   talks to the same Node IME helper over its control socket. The app process carries the IMK
   controller plus the macOS desktop surfaces: a global `CGEventTap` hotkey (with IMK fallback
   that releases on modifier polling or a second press and helper-side queued release),
-  menu-bar and floating microphone controls, a caret-following HUD, CGEvent Unicode text fallback
-  and a 1 s helper watchdog with 2/4/8/15 s backoff. Committed text uses `insertText` while an
+  menu-bar and CoreGraphics 28%-rounded-square floating microphone controls, the unified dark
+  caret-following HUD (`#1C1C20` card with async, timeout-bounded Accessibility lookups), CGEvent
+  Unicode text fallback and a 1 s helper watchdog with 2/4/8/15 s backoff. The recorder supports
+  `--list-devices`/`--device` with streaming WAV output. Committed text uses `insertText` while an
   IMK client is active and falls back to CGEvent injection otherwise. The helper's single
   instance is decided by the OS socket binding, not a file lock. The bundle executable also
   implements `--record` (AVAudioEngine → 16 kHz mono PCM16 WAV), `--inject-key`/`--inject-media`/
   `--inject-text` (CGEvent) and `--access` (Accessibility probe), and the Node helper's macOS
   branches call those modes. Build a staged `.app` on macOS with
   `node ime/build-macos-package.mjs`; it defaults to the host architecture (Intel x86_64 on an
-  Intel Mac) and supports `--universal` when both Node runtimes are supplied. The macOS remote
+  Intel Mac) and supports `--universal`, which compiles both `-target` slices and merges them with
+  `xcrun lipo -create`, when both Node runtimes are supplied. The macOS remote
   layer follows the latest address ↔ CoreBluetooth UUID identity binding and per-frame/report
   source filtering from the DSH remote plugin. The app and remote helper were compiled, signed
   and exercised locally on this Mac; installing the input source, TCC grants, real dictation and

@@ -27,7 +27,7 @@ the Unix domain socket), not by a lock file.
 | `Sources/DSHFloatingMic.swift` | Non-activating floating microphone button: drag, click, right-click menu, state icons and live size changes. |
 | `Sources/DSHHud.swift` | Click-through HUD anchored below the focused caret line: multi-strategy Accessibility caret lookup (enhanced app AX tree, zero-length/single-character bounds), the active IMK client's caret rectangle, then the focused element frame, with a pointer fallback; shows state, preview and the target application. |
 | `Sources/DSHControlClient.swift` | Newline-delimited JSON client for the helper's Unix socket; the runtime uses one reader connection and one write-only (`writer`) connection. |
-| `Sources/DSHRecorder.swift` | Local microphone recording via AVAudioEngine + AVAudioConverter to 16 kHz mono PCM16 WAV. |
+| `Sources/DSHRecorder.swift` | Local microphone recording via AVAudioEngine + AVAudioConverter to 16 kHz mono PCM16 WAV, streamed to disk with the header finalized on stop; `--list-devices` prints the CoreAudio input devices as JSON and `--device <uid>` binds a chosen microphone. |
 | `Sources/DSHInjector.swift` | CGEvent hotkey/media-key and Unicode text injection and the Accessibility (`AXIsProcessTrusted`) probe. |
 | `Sources/DSHHotKey.swift` | Hotkey expression used by the IMK fallback path plus CGEvent modifier matching. |
 
@@ -50,7 +50,8 @@ node ime/build-macos-package.mjs
 node ime/build-macos-package.mjs --arch x64
 node ime/build-macos-package.mjs --arch arm64
 
-# Universal Swift slices. Both architectures' Node runtimes must be supplied:
+# Universal Swift slices: each slice is compiled with an explicit -target and the main
+# binary is merged with `xcrun lipo -create`. Both architectures' Node runtimes must be supplied:
 DSH_SPEECH_IME_NODE_X64=/path/to/x64/node \
 DSH_SPEECH_IME_NODE_ARM64=/path/to/arm64/node \
 node ime/build-macos-package.mjs --universal
@@ -87,7 +88,8 @@ ime/dist/macos/
 ```
 
 It runs `pnpm build:ime`, compiles the Swift sources with
-`swiftc -swift-version 5`, builds `g9n9n-helper` via
+`swiftc -swift-version 5` (universal mode compiles both `-target` slices and merges them with
+`xcrun lipo -create`), builds `g9n9n-helper` via
 `ime/scripts/build-darwin-helper.mjs`, copies the settings page and runtime
 assets, verifies the packaged engine/helper/profile files, and signs the app.
 `DSH_SPEECH_MACOS_SIGN_IDENTITY` selects a Developer ID identity when present;
@@ -147,22 +149,32 @@ subsequent updates no longer require re-granting.
   the global tap is unavailable). Enter confirms and Esc cancels; the floating
   button's click confirms a preview instead of toggling dictation.
 - The floating microphone is shown at the lower-right of the primary screen
-  24 px inside the work area. It is borderless, non-activating, draggable,
-  state-coloured and hidden/shown from the status-bar menu. Its size is read
-  from `floatingMicSize` in the IME config and applied live.
+  24 px inside the work area. It is a CoreGraphics-drawn rounded square (corner radius 28% of its
+  side, white microphone glyph, white circular state badge) whose six-state palette comes from
+  `ime/shared/ui-spec.json` (`idle` `#1F6FEB`, `recording` `#CF222E`, `busy` `#6E7781`, `preview`
+  `#1A7F37`, `error` `#D97706`, `disconnected` `#57606A`); it is borderless, non-activating,
+  draggable, clamped to the screen work area and hidden/shown from the status-bar menu. Its size
+  is read from `floatingMicSize` in the IME config and applied live.
 - The menu-bar item carries the state tooltip and the common menu: 取消录音 / 确认上屏 /
-  取消预览 when applicable, 设置…, 隐藏/显示麦克风悬浮窗, 打开配置目录 and 退出.
+  取消预览 when applicable, 打开设置…, 隐藏麦克风悬浮窗 / 显示麦克风悬浮窗, 打开配置目录 and 退出.
   Switching input sources does not stop the app; 退出 ends it.
-- The settings page is the same local Web page served by the helper. The IMK
-  input-method menu opens it via `node lib/ime/helper/entry.js settings-web`
-  (`打开语音输入设置…`), and the status-bar menu has `设置…`.
-- The HUD follows the focused caret through `AXUIElement`/`AXBoundsForRange`,
+- The settings page is the unified local Web settings center served by the helper: model
+  preparation and preparation-lock management, the microphone picker, hotkey recording,
+  HUD/floating-microphone appearance, position reset, a standalone permission/diagnostics card
+  and the optional G9N9N remote. The IMK input-method menu opens it via
+  `node lib/ime/helper/entry.js settings-web` (`打开语音输入设置…`), and the status-bar menu has
+  `打开设置…`.
+- The HUD paints the unified dark card from `ime/shared/ui-spec.json` (`#1C1C20` at 92%, 10 px
+  rounded corners, a 1 px white border, accent-coloured title) and follows the focused caret
+  through `AXUIElement`/`AXBoundsForRange`,
   enables Chromium/Electron accessibility when needed, falls back to the active
   IMK client (lazily queried only when Accessibility fails) via
   `attributesForCharacterIndex:0 lineHeightRectangle:` (current selection when
   there is no inline session), `selectedRange()` + `firstRectForCharacterRange`,
   or the focused element frame, and uses the pointer only when none is
-  available. Zero-height/zero-origin/off-screen rectangles such as Chromium's
+  available. Every Accessibility query is bounded by `AXUIElementSetMessagingTimeout` and runs
+  off the main thread, so a busy target app cannot stall the event tap.
+  Zero-height/zero-origin/off-screen rectangles such as Chromium's
   contenteditable `AXBoundsForRange` result fall through to the next source
   instead of being clamped to the screen corner. The HUD's left edge aligns
   with the caret and its top edge sits on the line below (flips above when there

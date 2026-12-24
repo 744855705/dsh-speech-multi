@@ -152,7 +152,15 @@ describe('macOS basic settings endpoint', () => {
       expect(await readImeSettings(env)).toMatchObject({ hotkey: 'Ctrl+Shift+Space', autoCommit: false, language: 'zh' })
       expect(events.find(event => event.type === 'settings')).toEqual({
         type: 'settings',
-        settings: { hotkey: 'Ctrl+Shift+Space', triggerMode: 'toggle', autoCommit: false, language: 'zh', floatingMicSize: 30 },
+        settings: {
+          hotkey: 'Ctrl+Shift+Space',
+          triggerMode: 'toggle',
+          autoCommit: false,
+          language: 'zh',
+          floatingMicSize: 30,
+          hudEnabled: true,
+          floatingMicPosition: null,
+        },
       })
     } finally {
       await session.dispose()

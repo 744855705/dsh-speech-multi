@@ -1,29 +1,42 @@
 /**
- * Local HTTP settings page for the IME remote control.
+ * Local HTTP settings center for the DSH Voice Input Method (IME) and optional remote control.
  *
- * The page is served on loopback only and reaches the same controller object the
- * live helper owns, so changing a key or selecting a remote takes effect without
- * restarting the input method. A standalone `settings-serve` process serves the
- * same page when no helper is running; it never opens device links.
+ * Served strictly on 127.0.0.1. Browsers authenticate via a single-use `?code=` exchange that sets
+ * an `HttpOnly; SameSite=Strict` session cookie and redirects to `/` (stripping secrets from the
+ * address bar and browser history), while programmatic callers and tests may also pass the
+ * `x-dsh-settings-token` header or `?token=` query parameter.
  */
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http'
-import { randomBytes } from 'node:crypto'
+import { randomBytes, timingSafeEqual } from 'node:crypto'
 import { existsSync } from 'node:fs'
 import { chmod, readFile, unlink } from 'node:fs/promises'
 import { spawn } from 'node:child_process'
 import { dirname, join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { fileURLToPath } from 'node:url'
+import { HOTWORD_CONFIG_LIMIT } from '../../src/hotwords.ts'
+import { clearPrepareLock, listPrepareLocks } from '../../src/engine/prepare-lock.ts'
 import { writeJsonState } from '../../src/engine/state-file.ts'
 import type { RemoteController } from '../remote/controller.ts'
 import { parseChord } from '../remote/actions/chord.ts'
 import { profilePath } from '../remote/host/platform/darwin/profile.ts'
 import { darwinSystemHotkeyConflict, readDarwinSymbolicHotkeys } from './darwin-hotkey-conflict.ts'
-import { darwinHotkeySpec } from './hotkey-spec.ts'
-import { FLOATING_MIC_SIZE_MAX, FLOATING_MIC_SIZE_MIN, imeConfigPath, type ImeSettings } from './settings.ts'
+import { platformHotkeySpec } from './hotkey-spec.ts'
+import { listAudioInputDevices, type AudioInputDevice } from './recorder.ts'
+import {
+  FLOATING_MIC_SIZE_MAX,
+  FLOATING_MIC_SIZE_MIN,
+  imeConfigPath,
+  type FloatingMicPosition,
+  type ImeSettings,
+} from './settings.ts'
+import type { ImeProviderStatus } from './session.ts'
+import { loadImeUiSpec } from './ui-spec.ts'
 
 export const SETTINGS_WEB_APP = 'dsh-speech-ime-settings'
 const MAX_BODY_BYTES = 1_000_000
+const SESSION_COOKIE_NAME = 'dsh_settings_session'
+const LAUNCH_CODE_TTL_MS = 60_000
 
 /** Runtime record used by the page launcher to find a running server. */
 export interface SettingsWebRuntime {
@@ -34,18 +47,42 @@ export interface SettingsWebRuntime {
   readonly startedAt: string
 }
 
-/** Basic IME settings exposed beside the remote page. */
+/** Basic IME settings and engine management hooks exposed by the settings center. */
 export interface SettingsWebImeSettings {
   /** Path shown in the page; defaults to the effective IME config path. */
   readonly path?: string | undefined
+  /** Shared engine data root, used for preparation lock inspection/clearing. */
+  readonly dataRoot?: string | undefined
   read(): Promise<ImeSettings>
   providers(): readonly { readonly id: string; readonly name: string }[]
   /** Persist the merged settings, reload the live helper when one exists, and return the effective value. */
   save(settings: ImeSettings): Promise<ImeSettings>
+  /** Detailed provider list including preparation state and memory footprint. */
+  readonly providerStatuses?: (() => Promise<readonly ImeProviderStatus[]>) | undefined
+  readonly selectedProviderId?: (() => string | undefined) | undefined
+  readonly unavailableError?: (() => string | undefined) | undefined
+  readonly prepare?: ((providerId?: string) => Promise<void>) | undefined
+  readonly cancelPrepare?: (() => Promise<void>) | undefined
+  readonly resetMicPosition?: (() => Promise<ImeSettings>) | undefined
+  readonly microphones?: (() => Promise<readonly AudioInputDevice[]>) | undefined
+  readonly diagnostics?: (() => Promise<unknown>) | undefined
 }
 
 function fieldError(field: string, message: string): never {
   throw new Error(`invalid IME setting ${field}: ${message}`)
+}
+
+function parseFloatingMicPosition(value: unknown): FloatingMicPosition | null {
+  if (value === null) return null
+  if (typeof value !== 'object' || Array.isArray(value)) {
+    fieldError('floatingMicPosition', 'expected { x, y } or null')
+  }
+  const record = value as Record<string, unknown>
+  if (typeof record.x !== 'number' || !Number.isFinite(record.x)
+      || typeof record.y !== 'number' || !Number.isFinite(record.y)) {
+    fieldError('floatingMicPosition', 'expected finite x and y numbers')
+  }
+  return { x: Math.round(record.x), y: Math.round(record.y) }
 }
 
 /**
@@ -54,6 +91,7 @@ function fieldError(field: string, message: string): never {
  * @param value - untrusted request body.
  * @param current - settings currently stored.
  * @param providers - visible provider ids, when the caller knows them.
+ * @param platform - host platform for hotkey validation.
  * @returns a complete validated settings object.
  */
 export function normalizeImeSettingsUpdate(
@@ -93,8 +131,8 @@ export function normalizeImeSettingsUpdate(
     const trimmed = record.hotkey.trim()
     if (trimmed.length === 0 || trimmed.length > 120) fieldError('hotkey', 'expected 1–120 characters')
     if (parseChord(trimmed) === null) fieldError('hotkey', 'expected a shortcut such as Ctrl+Alt+Space')
-    if (platform === 'darwin' && darwinHotkeySpec(trimmed) === null) {
-      fieldError('hotkey', 'expected a macOS keyboard shortcut such as Ctrl+Alt+Space')
+    if (platformHotkeySpec(trimmed, platform) === null) {
+      fieldError('hotkey', `expected a keyboard shortcut supported on ${platform} such as Ctrl+Alt+Space`)
     }
     hotkey = trimmed
   }
@@ -105,12 +143,21 @@ export function normalizeImeSettingsUpdate(
   }
   let floatingMicSize = current.floatingMicSize
   if ('floatingMicSize' in record) {
-    const value = record.floatingMicSize
-    if (typeof value !== 'number' || !Number.isFinite(value) || !Number.isInteger(value)
-        || value < FLOATING_MIC_SIZE_MIN || value > FLOATING_MIC_SIZE_MAX) {
+    const size = record.floatingMicSize
+    if (typeof size !== 'number' || !Number.isFinite(size) || !Number.isInteger(size)
+        || size < FLOATING_MIC_SIZE_MIN || size > FLOATING_MIC_SIZE_MAX) {
       fieldError('floatingMicSize', `expected an integer between ${FLOATING_MIC_SIZE_MIN} and ${FLOATING_MIC_SIZE_MAX}`)
     }
-    floatingMicSize = value
+    floatingMicSize = size
+  }
+  let hudEnabled = current.hudEnabled
+  if ('hudEnabled' in record) {
+    if (typeof record.hudEnabled !== 'boolean') fieldError('hudEnabled', 'expected a boolean')
+    hudEnabled = record.hudEnabled
+  }
+  let floatingMicPosition = current.floatingMicPosition
+  if ('floatingMicPosition' in record) {
+    floatingMicPosition = parseFloatingMicPosition(record.floatingMicPosition)
   }
   let hotwordsEnabled = current.hotwordsEnabled
   if ('hotwordsEnabled' in record) {
@@ -130,7 +177,7 @@ export function normalizeImeSettingsUpdate(
       if (typeof item !== 'string') fieldError(field, 'expected only strings')
       return item.trim()
     }).filter(term => term.length > 0)
-    if (terms.length > 200) fieldError(field, 'too many entries')
+    if (terms.length > HOTWORD_CONFIG_LIMIT) fieldError(field, `too many entries (max ${HOTWORD_CONFIG_LIMIT})`)
     return terms
   }
   const hotwords = stringList('hotwords', current.hotwords)
@@ -157,6 +204,8 @@ export function normalizeImeSettingsUpdate(
     hotkey,
     autoCommit,
     floatingMicSize,
+    hudEnabled,
+    floatingMicPosition,
     hotwordsEnabled,
     hotwords,
     hotwordsModels,
@@ -234,7 +283,7 @@ export interface SettingsWebServerOptions {
   readonly idleMs?: number | undefined
   readonly host?: string | undefined
   readonly platform?: NodeJS.Platform | undefined
-  /** Basic IME settings; omitted by standalone remote-only tests. */
+  /** Basic IME settings and engine management hooks; omitted by standalone remote-only tests. */
   readonly imeSettings?: SettingsWebImeSettings | undefined
 }
 
@@ -244,6 +293,8 @@ export interface SettingsWebServer {
   readonly port: number
   readonly token: string
   readonly closed: Promise<void>
+  /** Issue a single-use browser launch URL (`/?code=...`) that exchanges for an HttpOnly cookie. */
+  createLaunchUrl(): string
   close(): Promise<void>
 }
 
@@ -257,15 +308,38 @@ function json(res: ServerResponse, status: number, value: unknown): void {
   res.end(body)
 }
 
+function safeEqual(given: string | null, expected: string): boolean {
+  if (given === null) return false
+  const left = Buffer.from(given)
+  const right = Buffer.from(expected)
+  return left.length === right.length && timingSafeEqual(left, right)
+}
+
+function cookieValue(req: IncomingMessage, name: string): string | null {
+  const header = req.headers.cookie
+  if (typeof header !== 'string' || header.length === 0) return null
+  for (const part of header.split(';')) {
+    const eq = part.indexOf('=')
+    if (eq <= 0) continue
+    if (part.slice(0, eq).trim() === name) return part.slice(eq + 1).trim()
+  }
+  return null
+}
+
 function tokenOf(req: IncomingMessage, url: URL): string | null {
   const header = req.headers['x-dsh-settings-token']
   if (typeof header === 'string' && header.length > 0) return header
   const query = url.searchParams.get('token')
-  return query === null || query.length === 0 ? null : query
+  if (query !== null && query.length > 0) return query
+  return cookieValue(req, SESSION_COOKIE_NAME)
 }
 
 function authorized(req: IncomingMessage, url: URL, token: string): boolean {
-  return tokenOf(req, url) === token
+  return safeEqual(tokenOf(req, url), token)
+}
+
+function sessionCookieHeader(token: string): string {
+  return `${SESSION_COOKIE_NAME}=${token}; HttpOnly; SameSite=Strict; Path=/`
 }
 
 async function readBody(req: IncomingMessage): Promise<string> {
@@ -280,9 +354,26 @@ async function readBody(req: IncomingMessage): Promise<string> {
   return Buffer.concat(chunks).toString('utf8')
 }
 
+async function readLocksPayload(dataRoot: string | undefined): Promise<readonly unknown[]> {
+  if (dataRoot === undefined) return []
+  const locks = await listPrepareLocks(dataRoot).catch(() => [])
+  return locks.map((lock) => ({
+    name: lock.name,
+    path: lock.path,
+    owner: lock.owner === undefined ? undefined : {
+      pid: lock.owner.pid,
+      host: lock.owner.host,
+      startedAt: lock.owner.startedAt,
+      purpose: lock.owner.purpose,
+    },
+    stale: lock.stale,
+    purpose: lock.purpose,
+  }))
+}
+
 /**
- * Start serving the remote settings page.
- * @param options - controller and loopback/port policy.
+ * Start serving the unified IME and remote settings center.
+ * @param options - controller, IME settings hooks, and loopback/port policy.
  * @returns the server handle; the process may stay alive while it is listening.
  */
 export async function startSettingsWebServer(options: SettingsWebServerOptions): Promise<SettingsWebServer> {
@@ -296,10 +387,29 @@ export async function startSettingsWebServer(options: SettingsWebServerOptions):
     '/style.css': await readAsset(join(root, 'style.css'), 'text/css; charset=utf-8'),
   }
   const token = randomBytes(24).toString('hex')
+  const launchCodes = new Map<string, number>()
   let lastActivity = Date.now()
   let server: Server
   let port = 0
   let closing: Promise<void> | undefined
+
+  const issueLaunchCode = (): string => {
+    const now = Date.now()
+    for (const [code, expiresAt] of launchCodes) {
+      if (expiresAt <= now) launchCodes.delete(code)
+    }
+    const code = randomBytes(18).toString('hex')
+    launchCodes.set(code, now + LAUNCH_CODE_TTL_MS)
+    return code
+  }
+
+  const consumeLaunchCode = (code: string | null): boolean => {
+    if (code === null || code.length === 0) return false
+    const expiresAt = launchCodes.get(code)
+    if (expiresAt === undefined) return false
+    launchCodes.delete(code)
+    return expiresAt > Date.now()
+  }
 
   const close = async (): Promise<void> => {
     if (closing !== undefined) return await closing
@@ -318,6 +428,35 @@ export async function startSettingsWebServer(options: SettingsWebServerOptions):
     return await closing
   }
 
+  const buildImeView = async (): Promise<unknown> => {
+    const ime = options.imeSettings
+    if (ime === undefined) return null
+    const settings = await ime.read()
+    const [detailedProviders, microphones, locks, diagnostics] = await Promise.all([
+      ime.providerStatuses?.().catch(() => undefined),
+      ime.microphones !== undefined
+        ? ime.microphones().catch(() => [])
+        : listAudioInputDevices(environment, platform).catch(() => []),
+      readLocksPayload(ime.dataRoot),
+      ime.diagnostics?.().catch(() => undefined),
+    ])
+    return {
+      settings,
+      providers: detailedProviders ?? ime.providers(),
+      selectedProviderId: ime.selectedProviderId?.() ?? settings.providerId,
+      unavailableError: ime.unavailableError?.() ?? null,
+      microphones,
+      locks,
+      diagnostics: diagnostics ?? null,
+      uiSpec: loadImeUiSpec(),
+      path: ime.path ?? imeConfigPath(environment, undefined, platform),
+      platform,
+      hotkeyConflict: platform === 'darwin'
+        ? darwinSystemHotkeyConflict(settings.hotkey, readDarwinSymbolicHotkeys(environment))
+        : null,
+    }
+  }
+
   const handle = async (req: IncomingMessage, res: ServerResponse): Promise<void> => {
     lastActivity = Date.now()
     const url = new URL(req.url ?? '/', 'http://127.0.0.1')
@@ -325,14 +464,46 @@ export async function startSettingsWebServer(options: SettingsWebServerOptions):
       json(res, 200, { ok: true, app: SETTINGS_WEB_APP })
       return
     }
+    if (req.method === 'POST' && url.pathname === '/api/launch-code') {
+      if (!authorized(req, url, token)) {
+        json(res, 401, { error: 'missing settings token' })
+        return
+      }
+      const code = issueLaunchCode()
+      json(res, 200, { code, url: `http://127.0.0.1:${port}/?code=${code}` })
+      return
+    }
     const asset = req.method === 'GET' ? assets[url.pathname] : undefined
     if (asset !== undefined) {
       if (url.pathname === '/' || url.pathname === '/index.html') {
+        const launchCode = url.searchParams.get('code')
+        if (launchCode !== null) {
+          if (!consumeLaunchCode(launchCode)) {
+            res.writeHead(403, { 'content-type': 'text/plain; charset=utf-8', 'cache-control': 'no-store' })
+            res.end('Launch link expired. Re-open settings from the IME menu.\n')
+            return
+          }
+          res.writeHead(302, {
+            location: '/',
+            'set-cookie': sessionCookieHeader(token),
+            'cache-control': 'no-store',
+          })
+          res.end()
+          return
+        }
         if (!authorized(req, url, token)) {
           res.writeHead(403, { 'content-type': 'text/plain; charset=utf-8', 'cache-control': 'no-store' })
           res.end('Open this page through the IME settings launcher.\n')
           return
         }
+        res.writeHead(200, {
+          'content-type': asset.type,
+          'cache-control': 'no-store',
+          'x-content-type-options': 'nosniff',
+          'set-cookie': sessionCookieHeader(token),
+        })
+        res.end(asset.body)
+        return
       }
       res.writeHead(200, {
         'content-type': asset.type,
@@ -344,6 +515,16 @@ export async function startSettingsWebServer(options: SettingsWebServerOptions):
     }
     if (url.pathname === '/g9n9n-remote/bluetooth-logging.mobileconfig'
         && (req.method === 'GET' || req.method === 'HEAD')) {
+      if (platform !== 'darwin') {
+        res.writeHead(404, { 'content-type': 'text/plain; charset=utf-8', 'cache-control': 'no-store' })
+        res.end('this configuration profile is only available on macOS')
+        return
+      }
+      if (!authorized(req, url, token)) {
+        res.writeHead(401, { 'content-type': 'text/plain; charset=utf-8', 'cache-control': 'no-store' })
+        res.end('missing settings authorization')
+        return
+      }
       try {
         const body = await readFile(profilePath())
         res.writeHead(200, {
@@ -388,7 +569,7 @@ export async function startSettingsWebServer(options: SettingsWebServerOptions):
         json(res, 401, { error: 'missing settings token' })
         return
       }
-      json(res, 200, await options.controller.describe())
+      json(res, 200, await options.controller.describe({ fresh: true }))
       return
     }
     if (url.pathname === '/api/ime-settings' && options.imeSettings !== undefined) {
@@ -396,20 +577,8 @@ export async function startSettingsWebServer(options: SettingsWebServerOptions):
         json(res, 401, { error: 'missing settings token' })
         return
       }
-      const view = async (): Promise<unknown> => {
-        const settings = await options.imeSettings?.read()
-        return {
-          settings,
-          providers: options.imeSettings?.providers() ?? [],
-          path: options.imeSettings?.path ?? imeConfigPath(environment, undefined, platform),
-          platform,
-          hotkeyConflict: platform === 'darwin' && settings !== undefined
-            ? darwinSystemHotkeyConflict(settings.hotkey, readDarwinSymbolicHotkeys(environment))
-            : null,
-        }
-      }
       if (req.method === 'GET') {
-        json(res, 200, await view())
+        json(res, 200, await buildImeView())
         return
       }
       if (req.method === 'POST') {
@@ -422,12 +591,103 @@ export async function startSettingsWebServer(options: SettingsWebServerOptions):
           const current = await options.imeSettings.read()
           const next = normalizeImeSettingsUpdate(value, current, options.imeSettings.providers(), platform)
           await options.imeSettings.save(next)
-          json(res, 200, await view())
+          json(res, 200, await buildImeView())
         } catch (error) {
           json(res, 400, { error: error instanceof Error ? error.message : String(error) })
         }
         return
       }
+    }
+    if (url.pathname === '/api/prepare' && req.method === 'POST' && options.imeSettings !== undefined) {
+      if (!authorized(req, url, token)) {
+        json(res, 401, { error: 'missing settings token' })
+        return
+      }
+      if (options.imeSettings.prepare === undefined) {
+        json(res, 501, { error: 'model preparation is unavailable in this mode' })
+        return
+      }
+      try {
+        const raw = await readBody(req)
+        const parsed = raw.trim().length > 0 ? JSON.parse(raw) as Record<string, unknown> : {}
+        const providerId = typeof parsed.providerId === 'string' && parsed.providerId.trim().length > 0
+          ? parsed.providerId.trim()
+          : undefined
+        await options.imeSettings.prepare(providerId)
+        json(res, 200, { ok: true, ime: await buildImeView() })
+      } catch (error) {
+        json(res, 400, { error: error instanceof Error ? error.message : String(error) })
+      }
+      return
+    }
+    if (url.pathname === '/api/cancel-prepare' && req.method === 'POST' && options.imeSettings !== undefined) {
+      if (!authorized(req, url, token)) {
+        json(res, 401, { error: 'missing settings token' })
+        return
+      }
+      if (options.imeSettings.cancelPrepare === undefined) {
+        json(res, 501, { error: 'preparation cancellation is unavailable in this mode' })
+        return
+      }
+      try {
+        await options.imeSettings.cancelPrepare()
+        json(res, 200, { ok: true, ime: await buildImeView() })
+      } catch (error) {
+        json(res, 400, { error: error instanceof Error ? error.message : String(error) })
+      }
+      return
+    }
+    if (url.pathname === '/api/reset-mic-position' && req.method === 'POST' && options.imeSettings !== undefined) {
+      if (!authorized(req, url, token)) {
+        json(res, 401, { error: 'missing settings token' })
+        return
+      }
+      try {
+        if (options.imeSettings.resetMicPosition !== undefined) {
+          await options.imeSettings.resetMicPosition()
+        } else {
+          const current = await options.imeSettings.read()
+          await options.imeSettings.save({ ...current, floatingMicPosition: null })
+        }
+        json(res, 200, await buildImeView())
+      } catch (error) {
+        json(res, 400, { error: error instanceof Error ? error.message : String(error) })
+      }
+      return
+    }
+    if (url.pathname === '/api/locks' && req.method === 'GET' && options.imeSettings !== undefined) {
+      if (!authorized(req, url, token)) {
+        json(res, 401, { error: 'missing settings token' })
+        return
+      }
+      json(res, 200, { locks: await readLocksPayload(options.imeSettings.dataRoot) })
+      return
+    }
+    if (url.pathname === '/api/locks/clear' && req.method === 'POST' && options.imeSettings !== undefined) {
+      if (!authorized(req, url, token)) {
+        json(res, 401, { error: 'missing settings token' })
+        return
+      }
+      const dataRoot = options.imeSettings.dataRoot
+      if (dataRoot === undefined) {
+        json(res, 501, { error: 'data root is unavailable' })
+        return
+      }
+      try {
+        const raw = await readBody(req)
+        const parsed = JSON.parse(raw) as Record<string, unknown>
+        const name = typeof parsed.name === 'string' ? parsed.name.trim() : ''
+        const confirmName = typeof parsed.confirmName === 'string' ? parsed.confirmName.trim() : ''
+        if (name.length === 0 || parsed.confirmed !== true || confirmName !== name) {
+          json(res, 400, { error: 'clearing a preparation lock requires double confirmation with matching lock name' })
+          return
+        }
+        const removed = await clearPrepareLock(dataRoot, name)
+        json(res, 200, { ok: true, removed, locks: await readLocksPayload(dataRoot) })
+      } catch (error) {
+        json(res, 400, { error: error instanceof Error ? error.message : String(error) })
+      }
+      return
     }
     json(res, 404, { error: 'not found' })
   }
@@ -469,20 +729,59 @@ export async function startSettingsWebServer(options: SettingsWebServerOptions):
     port,
     token,
     closed,
+    createLaunchUrl: () => `http://127.0.0.1:${port}/?code=${issueLaunchCode()}`,
     close: async () => {
       await close()
     },
   }
 }
 
-/** Launch the page in the platform's browser. */
+/**
+ * Ask a running settings server for a single-use `?code=` launch URL so the long-lived
+ * token never appears in the browser address bar, history, or Windows command line.
+ */
+export async function launchUrlForRuntime(runtime: SettingsWebRuntime): Promise<string> {
+  const controller = new AbortController()
+  const timer = setTimeout(() => controller.abort(), 1_500)
+  timer.unref?.()
+  try {
+    const response = await fetch(`http://127.0.0.1:${runtime.port}/api/launch-code`, {
+      method: 'POST',
+      headers: { 'x-dsh-settings-token': runtime.token },
+      signal: controller.signal,
+    })
+    if (response.ok) {
+      const body = (await response.json()) as { url?: unknown }
+      if (typeof body.url === 'string' && body.url.length > 0) return body.url
+    }
+  } catch {
+    // Fall back to the recorded URL if talking to an older server process.
+  } finally {
+    clearTimeout(timer)
+  }
+  return runtime.url
+}
+
+/** Launch the page in the platform's browser safely (no cmd.exe metacharacter parsing on Windows). */
 export async function openInBrowser(
   url: string,
   environment: NodeJS.ProcessEnv = process.env,
   platform: NodeJS.Platform = process.platform,
 ): Promise<void> {
-  const command = platform === 'win32' ? 'cmd.exe' : platform === 'darwin' ? 'open' : 'xdg-open'
-  const args = platform === 'win32' ? ['/c', 'start', '', url] : [url]
+  let command: string
+  let args: string[]
+  if (platform === 'win32') {
+    const literal = url.replace(/'/gu, "''")
+    const encoded = Buffer.from(`Start-Process -FilePath '${literal}'`, 'utf16le').toString('base64')
+    command = 'powershell.exe'
+    args = ['-NoProfile', '-NonInteractive', '-WindowStyle', 'Hidden', '-EncodedCommand', encoded]
+  } else if (platform === 'darwin') {
+    command = 'open'
+    args = [url]
+  } else {
+    command = 'xdg-open'
+    args = [url]
+  }
   await new Promise<void>((resolve, reject) => {
     const child = spawn(command, args, {
       detached: true,
