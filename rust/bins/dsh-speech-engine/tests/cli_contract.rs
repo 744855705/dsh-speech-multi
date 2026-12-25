@@ -130,6 +130,48 @@ fn select_unknown_provider_returns_false_json() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
+#[test]
+fn select_records_the_calling_process_id_when_pid_is_provided() {
+    let root = temp_root("select-pid");
+    let root_text = root.to_string_lossy().into_owned();
+    let selected = parse_stdout(&run(&[
+        "select",
+        "--data-root",
+        &root_text,
+        "--client-id",
+        "verify:pid",
+        "--role",
+        "plugin",
+        "--provider",
+        "multi-xasr",
+        "--pid",
+        "424242",
+    ]));
+    assert_eq!(selected["ok"], true);
+    let raw =
+        std::fs::read_to_string(root.join("gpu").join("selections.json")).expect("selections");
+    let selections: Value = serde_json::from_str(&raw).expect("selection json");
+    assert_eq!(selections["entries"][0]["pid"], 424242);
+    assert_eq!(selections["entries"][0]["providerId"], "multi-xasr");
+
+    let invalid = run(&[
+        "select",
+        "--data-root",
+        &root_text,
+        "--client-id",
+        "verify:pid",
+        "--role",
+        "plugin",
+        "--provider",
+        "multi-xasr",
+        "--pid",
+        "not-a-pid",
+    ]);
+    assert!(!invalid.status.success());
+    assert!(String::from_utf8_lossy(&invalid.stderr).contains("invalid pid"));
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 fn worker_payload(root: &Path, family: &str) -> String {
     json!({
         "modelId": "multi-xasr",

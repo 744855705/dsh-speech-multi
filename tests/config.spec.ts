@@ -1,6 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { Config, DEFAULT_RELEASE_BASE_URL, defaultDataRoot, validateConfig } from '../src/config.ts'
-import { modelIds } from '../src/catalog.ts'
+import { Config, DEFAULT_RELEASE_BASE_URL, defaultDataRoot, modelIds, validateConfig } from '../src/config.ts'
 
 /** Build a validated configuration with overrides applied on top of the schema defaults. */
 function config(overrides: Record<string, unknown> = {}) {

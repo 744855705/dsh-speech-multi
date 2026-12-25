@@ -10,10 +10,8 @@ export interface EngineClientOptions {
     readonly providerId: string;
     readonly role?: EngineClientRole | undefined;
     readonly clientId?: string | undefined;
-    /** Node executable used to start a backend; defaults to this process. */
-    readonly nodePath?: string | undefined;
-    /** Backend entry path; defaults beside this module. */
-    readonly entryPath?: string | undefined;
+    /** Engine binary override; defaults to the bundled native binary. */
+    readonly binaryPath?: string | undefined;
     /** Extra environment for the spawned backend. */
     readonly env?: Readonly<Record<string, string | undefined>> | undefined;
     /** How long to wait for a backend to accept connections. */
@@ -30,8 +28,8 @@ export declare class EngineClient {
     private nextId;
     private readonly listeners;
     private lastEvent;
-    private readonly nodePath;
-    private readonly entry;
+    private readonly binary;
+    private readonly env;
     private readonly role;
     private readonly clientId;
     constructor(options: EngineClientOptions);
@@ -46,7 +44,6 @@ export declare class EngineClient {
     connect(): Promise<void>;
     private open;
     private connectExisting;
-    private spawnBackend;
     private establish;
     private drop;
     private requestOn;
@@ -60,7 +57,7 @@ export declare class EngineClient {
         readonly hotwords?: readonly string[] | undefined;
     }, signal?: AbortSignal): Promise<TranscribeResult>;
     /**
-     * Ask an already-running backend to release its resident model.
+     * Ask an already-running backend to release its resident model via a short connection.
      * Never starts a backend: an absent one has nothing to unload.
      */
     unloadExisting(): Promise<boolean>;

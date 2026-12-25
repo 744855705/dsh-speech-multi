@@ -11,7 +11,7 @@
  */
 import { readFileSync } from 'node:fs'
 import { TextDecoder } from 'node:util'
-import { isModelId, modelIds, type ModelId } from './catalog.ts'
+import { isModelId, modelIds, type ModelId } from './config.ts'
 
 /** Lock behaviour: `soft` reasserts the target, `hard` also blocks other selections. */
 export type LockMode = 'soft' | 'hard'

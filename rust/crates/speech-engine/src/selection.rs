@@ -142,6 +142,29 @@ pub async fn set_selection(
     provider_id: &str,
     expected_gpu_bytes: u64,
 ) -> Result<Option<SelectionEntry>, String> {
+    set_selection_with_pid(
+        data_root,
+        client_id,
+        role,
+        provider_id,
+        expected_gpu_bytes,
+        None,
+    )
+    .await
+}
+
+/// Record a client's selection with the process whose hold the entry represents.
+///
+/// The CLI passes the calling plugin or IME process id so the hold stays live after the short
+/// CLI invocation exits; `None` falls back to this process id for in-process callers.
+pub async fn set_selection_with_pid(
+    data_root: &Path,
+    client_id: &str,
+    role: &str,
+    provider_id: &str,
+    expected_gpu_bytes: u64,
+    caller_pid: Option<u32>,
+) -> Result<Option<SelectionEntry>, String> {
     with_selection_lock(data_root, || async {
         let entries = live_entries(read_entries(data_root).await);
         let previous = entries
@@ -156,7 +179,7 @@ pub async fn set_selection(
             client_id: client_id.to_string(),
             role: role.to_string(),
             provider_id: provider_id.to_string(),
-            pid: std::process::id(),
+            pid: caller_pid.unwrap_or_else(std::process::id),
             host: current_hostname(),
             started_at: now_millis(),
             expected_gpu_bytes,
@@ -222,8 +245,37 @@ pub async fn switch_selection(
     expected_gpu_bytes: u64,
     gpu: Option<(u64, u64)>,
 ) -> Result<SwitchOutcome, String> {
-    let previous =
-        set_selection(data_root, client_id, role, provider_id, expected_gpu_bytes).await?;
+    switch_selection_with_pid(
+        data_root,
+        client_id,
+        role,
+        provider_id,
+        expected_gpu_bytes,
+        gpu,
+        None,
+    )
+    .await
+}
+
+/// Switch one client to a provider, recording `caller_pid` as the hold's owner process.
+pub async fn switch_selection_with_pid(
+    data_root: &Path,
+    client_id: &str,
+    role: &str,
+    provider_id: &str,
+    expected_gpu_bytes: u64,
+    gpu: Option<(u64, u64)>,
+    caller_pid: Option<u32>,
+) -> Result<SwitchOutcome, String> {
+    let previous = set_selection_with_pid(
+        data_root,
+        client_id,
+        role,
+        provider_id,
+        expected_gpu_bytes,
+        caller_pid,
+    )
+    .await?;
     let previous_provider_id = previous.as_ref().map(|entry| entry.provider_id.clone());
     if let Some(previous) = &previous {
         if previous.provider_id != provider_id

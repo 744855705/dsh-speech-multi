@@ -9,8 +9,8 @@ use speech_engine::gpu_ledger::{
 };
 use speech_engine::local_inspect::inspect_provider_local;
 use speech_engine::selection::{
-    read_selections, release_selection, selection_holders, set_selection, switch_selection,
-    SelectionEntry,
+    read_selections, release_selection, selection_holders, set_selection, set_selection_with_pid,
+    switch_selection, SelectionEntry,
 };
 use speech_protocol::{default_shared_config, GpuDeviceClass, HostFacts, SharedConfig};
 
@@ -180,6 +180,33 @@ async fn selections_include_expected_gpu_bytes_and_switch_checks_vram() {
     let released = release_selection(&root, "client:1").await.expect("release");
     assert!(released.is_some());
     assert!(read_selections(&root).await.expect("empty").is_empty());
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn explicit_pid_selection_holds_survive_other_clients() {
+    let root = temp_root("selection-pid");
+    let owner = std::process::id();
+    let first = set_selection_with_pid(&root, "plugin:1", "plugin", "multi-xasr", 0, Some(owner))
+        .await
+        .expect("set plugin selection");
+    assert!(first.is_none());
+    let second = set_selection_with_pid(&root, "ime:1", "ime", "multi-xasr", 0, Some(owner))
+        .await
+        .expect("set ime selection");
+    assert!(second.is_none());
+    let raw =
+        std::fs::read_to_string(root.join("gpu").join("selections.json")).expect("selections");
+    let parsed: serde_json::Value = serde_json::from_str(&raw).expect("selection json");
+    assert_eq!(parsed["entries"].as_array().expect("entries").len(), 2);
+    let entries = read_selections(&root).await.expect("read selections");
+    assert_eq!(entries.len(), 2);
+    assert!(entries.iter().all(|entry| entry.pid == owner));
+    let released = release_selection(&root, "plugin:1").await.expect("release");
+    assert!(released.is_some());
+    let remaining = read_selections(&root).await.expect("read remaining");
+    assert_eq!(remaining.len(), 1);
+    assert_eq!(remaining[0].client_id, "ime:1");
     let _ = std::fs::remove_dir_all(&root);
 }
 
