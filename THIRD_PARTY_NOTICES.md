@@ -2,6 +2,24 @@
 
 `dsh-speech-multi` 插件代码以 **Apache-2.0** 发布，见根目录 `LICENSE`。插件下载的模型归档和推理框架源码归档来自多个上游，各自保留原有许可证，**并非全部适用 Apache-2.0**。`mimo-v1` release 的许可证文本、模型卡与说明汇总在 release 资产 `mimo-v1-licenses.zip` 中。
 
+## Cohere Transcribe 2.0 models (`cohere-v1`)
+
+| 归档 | 内容 | 上游 | 许可证 | 是否修改 |
+|---|---|---|---|---|
+| `cohere-transcribe-2-bf16.tar.zst` | Cohere Transcribe 2.0 BF16 主模型 + BF16 音频塔 | [CohereLabs/cohere-transcribe-2.0](https://huggingface.co/CohereLabs/cohere-transcribe-2.0) | Apache-2.0 | **已修改**：转换为 llama.cpp GGUF（`model + mmproj`）并打包 |
+| `cohere-transcribe-2-q8_0.tar.zst` | Cohere Transcribe 2.0 Q8_0 主模型 + Q8_0 音频塔 | 同上 | Apache-2.0 | **已修改**：量化为 Q8_0 并打包为 llama.cpp 双文件 |
+| `cohere-transcribe-2-q4_k_m.tar.zst` | Cohere Transcribe 2.0 Q4_K_M 主模型 + Q8_0 音频塔（复用） | 同上 | Apache-2.0 | **已修改**：量化为 Q4_K_M 并打包为 llama.cpp 双文件 |
+
+Cohere Transcribe 2.0 模型权重采用 **Apache License 2.0**；上述 GGUF 归档及音频塔按 `llama.cpp` 的 `model + mmproj` 双文件格式分发。
+
+## llama.cpp inference source (`cohere-v1`)
+
+| 归档 | 组件 | 上游 | 许可证 | 是否修改 |
+|---|---|---|---|---|
+| `llama.cpp-1.2.0.zip` | llama.cpp **1.2.0** 推理框架源码（含 Cohere Transcribe 2.0 `mtmd` 支持） | [ggml-org/llama.cpp](https://github.com/ggml-org/llama.cpp) | MIT | 未修改 |
+
+`llama.cpp 1.2.0` 源码归档随 `cohere-v1` release 分发；插件在目标机器上按平台编译出 `llama-server` 与 `llama-mtmd-cli`。其许可证为 MIT（Copyright (c) 2023-2026 The ggml authors）。
+
 ## MiMo-V2.5-ASR models (`mimo-v1`)
 
 | 归档 | 内容 | 上游 | 许可证（上游标注） | 是否修改 |

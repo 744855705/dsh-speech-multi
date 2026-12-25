@@ -4,10 +4,11 @@
  *
  * The Qwen3-ASR numbers were measured on this machine against the 212 s professional-terms
  * recording, so `requiredBytes` is the resident GPU footprint at the 300 s recording ceiling rather
- * than a guess derived from the download size. The Cohere Transcribe 2.0 numbers are conservative
- * initial budgets from the weight and audio-tower sizes, to be calibrated on the device in T03.
- * The audio tower (`mmproj`) runs on the CPU, so it counts against `expectedMemoryBytes` and not
- * against the GPU budget.
+ * than a guess derived from the download size. The Cohere Transcribe 2.0 numbers were measured on
+ * the real GPU with llama.cpp 1.2.0 against the same 212 s recording: `requiredBytes` is the peak
+ * GPU footprint (including the multimodal projector when llama.cpp offloads it), and
+ * `expectedMemoryBytes` adds the server's measured CPU RSS. `recommendedDiskBytes` covers the
+ * installed model and audio-tower files.
  */
 
 /** Weight precision of one GPU model. */
@@ -69,6 +70,20 @@ export const SHORT_RECORDING_SECONDS = 120
 /** The seven GPU providers, ordered by the GPU memory they need. */
 export const GPU_MODELS: readonly GpuModelSpec[] = [
   {
+    id: 'multi-gpu-cohere2-bf16',
+    quant: 'bf16',
+    label: 'Cohere Transcribe 2.0 BF16 (GPU)',
+    archive: 'cohere-transcribe-2-bf16.tar.zst',
+    modelFile: 'cohere-transcribe-2.0-BF16.gguf',
+    mmprojFile: 'mmproj-cohere-transcribe-2.0-BF16.gguf',
+    protocol: 'openai-transcription',
+    languages: COHERE_LANGUAGES,
+    supportsHotwords: false,
+    requiredBytes: 5_400_000_000,
+    expectedMemoryBytes: 6_260_000_000,
+    recommendedDiskBytes: 4_260_000_000,
+  },
+  {
     id: 'multi-gpu-qwen3-1.7b-bf16',
     quant: 'bf16',
     label: 'Qwen3-ASR 1.7B BF16 (GPU)',
@@ -81,6 +96,34 @@ export const GPU_MODELS: readonly GpuModelSpec[] = [
     requiredBytes: 4_630_000_000,
     expectedMemoryBytes: 5_200_000_000,
     recommendedDiskBytes: 4_710_000_000,
+  },
+  {
+    id: 'multi-gpu-cohere2-q8',
+    quant: 'q8_0',
+    label: 'Cohere Transcribe 2.0 Q8_0 (GPU)',
+    archive: 'cohere-transcribe-2-q8_0.tar.zst',
+    modelFile: 'cohere-transcribe-2.0-Q8_0.gguf',
+    mmprojFile: 'mmproj-cohere-transcribe-2.0-Q8_0.gguf',
+    protocol: 'openai-transcription',
+    languages: COHERE_LANGUAGES,
+    supportsHotwords: false,
+    requiredBytes: 3_360_000_000,
+    expectedMemoryBytes: 4_160_000_000,
+    recommendedDiskBytes: 2_270_000_000,
+  },
+  {
+    id: 'multi-gpu-cohere2-q4',
+    quant: 'q4_k_m',
+    label: 'Cohere Transcribe 2.0 Q4_K_M (GPU)',
+    archive: 'cohere-transcribe-2-q4_k_m.tar.zst',
+    modelFile: 'cohere-transcribe-2.0-Q4_K_M.gguf',
+    mmprojFile: 'mmproj-cohere-transcribe-2.0-Q8_0.gguf',
+    protocol: 'openai-transcription',
+    languages: COHERE_LANGUAGES,
+    supportsHotwords: false,
+    requiredBytes: 3_340_000_000,
+    expectedMemoryBytes: 4_140_000_000,
+    recommendedDiskBytes: 2_200_000_000,
   },
   {
     id: 'multi-gpu-qwen3-1.7b-q8',
@@ -123,48 +166,6 @@ export const GPU_MODELS: readonly GpuModelSpec[] = [
     requiredBytes: 2_010_000_000,
     expectedMemoryBytes: 2_200_000_000,
     recommendedDiskBytes: 1_020_000_000,
-  },
-  {
-    id: 'multi-gpu-cohere2-bf16',
-    quant: 'bf16',
-    label: 'Cohere Transcribe 2.0 BF16 (GPU)',
-    archive: 'cohere-transcribe-2-bf16.tar.zst',
-    modelFile: 'cohere-transcribe-2.0-BF16.gguf',
-    mmprojFile: 'mmproj-cohere-transcribe-2.0-BF16.gguf',
-    protocol: 'openai-transcription',
-    languages: COHERE_LANGUAGES,
-    supportsHotwords: false,
-    requiredBytes: 1_900_000_000,
-    expectedMemoryBytes: 6_200_000_000,
-    recommendedDiskBytes: 4_300_000_000,
-  },
-  {
-    id: 'multi-gpu-cohere2-q8',
-    quant: 'q8_0',
-    label: 'Cohere Transcribe 2.0 Q8_0 (GPU)',
-    archive: 'cohere-transcribe-2-q8_0.tar.zst',
-    modelFile: 'cohere-transcribe-2.0-Q8_0.gguf',
-    mmprojFile: 'mmproj-cohere-transcribe-2.0-Q8_0.gguf',
-    protocol: 'openai-transcription',
-    languages: COHERE_LANGUAGES,
-    supportsHotwords: false,
-    requiredBytes: 1_300_000_000,
-    expectedMemoryBytes: 3_700_000_000,
-    recommendedDiskBytes: 2_300_000_000,
-  },
-  {
-    id: 'multi-gpu-cohere2-q4',
-    quant: 'q4_k_m',
-    label: 'Cohere Transcribe 2.0 Q4_K_M (GPU)',
-    archive: 'cohere-transcribe-2-q4_k_m.tar.zst',
-    modelFile: 'cohere-transcribe-2.0-Q4_K_M.gguf',
-    mmprojFile: 'mmproj-cohere-transcribe-2.0-Q8_0.gguf',
-    protocol: 'openai-transcription',
-    languages: COHERE_LANGUAGES,
-    supportsHotwords: false,
-    requiredBytes: 1_000_000_000,
-    expectedMemoryBytes: 3_400_000_000,
-    recommendedDiskBytes: 2_250_000_000,
   },
 ]
 

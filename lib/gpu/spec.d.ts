@@ -1,13 +1,21 @@
 /**
- * The GPU model set: four providers that differ only in model size and weight precision.
+ * The GPU model set: Qwen3-ASR and Cohere Transcribe 2.0 providers that differ in model size,
+ * weight precision and wire protocol.
  *
- * Everything here was measured on this machine against the 212 s professional-terms recording, so
- * `requiredBytes` is the resident GPU footprint at the 300 s recording ceiling rather than a guess
- * derived from the download size. The audio tower (`mmproj`) runs on the CPU, so it counts against
- * `expectedMemoryBytes` and not against the GPU budget.
+ * The Qwen3-ASR numbers were measured on this machine against the 212 s professional-terms
+ * recording, so `requiredBytes` is the resident GPU footprint at the 300 s recording ceiling rather
+ * than a guess derived from the download size. The Cohere Transcribe 2.0 numbers were measured on
+ * the real GPU with llama.cpp 1.2.0 against the same 212 s recording: `requiredBytes` is the peak
+ * GPU footprint (including the multimodal projector when llama.cpp offloads it), and
+ * `expectedMemoryBytes` adds the server's measured CPU RSS. `recommendedDiskBytes` covers the
+ * installed model and audio-tower files.
  */
 /** Weight precision of one GPU model. */
-export type GpuQuant = 'bf16' | 'q8_0';
+export type GpuQuant = 'bf16' | 'f16' | 'q8_0' | 'q6_k' | 'q4_k_m';
+/** Wire protocol one GPU model is driven over. */
+export type GpuInferenceProtocol = 'qwen3-completion' | 'openai-transcription';
+/** Languages Cohere Transcribe 2.0 accepts, with `auto` for language detection. */
+export declare const COHERE_LANGUAGES: readonly ["auto", "ar", "de", "el", "en", "es", "fr", "it", "ja", "ko", "nl", "pl", "pt", "vi", "zh"];
 /** One selectable GPU recognizer. */
 export interface GpuModelSpec {
     /** Provider id, also the directory the files are installed under. */
@@ -22,6 +30,12 @@ export interface GpuModelSpec {
     readonly mmprojFile: string;
     /** Weight precision, which decides whether the device must support integer dot product. */
     readonly quant: GpuQuant;
+    /** Protocol the runtime speaks for this model. */
+    readonly protocol: GpuInferenceProtocol;
+    /** Languages the model accepts; `auto` is listed when it can detect the language. */
+    readonly languages: readonly string[];
+    /** Whether a system-prompt hotword list biases this model. */
+    readonly supportsHotwords: boolean;
     /**
      * GPU bytes the weights, KV cache and compute buffers need at the 300 s ceiling.
      *
@@ -45,7 +59,7 @@ export declare const CONTEXT_SHORT = 4096;
 export declare const CONTEXT_LONG = 8192;
 /** Recording length at or below which {@link CONTEXT_SHORT} is enough. */
 export declare const SHORT_RECORDING_SECONDS = 120;
-/** The four GPU providers, largest and most precise first. */
+/** The seven GPU providers, ordered by the GPU memory they need. */
 export declare const GPU_MODELS: readonly GpuModelSpec[];
 /**
  * Pick the context for a recording.

@@ -32,6 +32,7 @@ const FAKE_RUNTIME = [
   "const state = () => {",
   "  try { return JSON.parse(fs.readFileSync(controlFile, 'utf8')) } catch { return {} }",
   "}",
+  "let transcriptionCount = 0",
   "const record = (entry) => {",
   "  if (logFile) fs.appendFileSync(logFile, JSON.stringify(entry) + '\\n')",
   "}",
@@ -39,9 +40,13 @@ const FAKE_RUNTIME = [
   "  const chunks = []",
   "  req.on('data', (chunk) => chunks.push(chunk))",
   "  req.on('end', () => {",
-  "    const body = Buffer.concat(chunks).toString('utf8')",
+  "    const raw = Buffer.concat(chunks)",
+  "    const body = raw.toString('utf8')",
+  "    const riff = raw.indexOf(Buffer.from('RIFF'))",
+  "    const audioSeconds = riff >= 0 && raw.length >= riff + 44 && raw.readUInt32LE(riff + 24) === 16000",
+  "      ? raw.readUInt32LE(riff + 40) / 2 / 16000 : 0",
   "    const current = state()",
-  "    record({ method: req.method, url: req.url, contentType: req.headers['content-type'] || '', body })",
+  "    record({ method: req.method, url: req.url, contentType: req.headers['content-type'] || '', body, audioSeconds })",
   "    const send = (status, json) => {",
   "      res.writeHead(status, { 'content-type': 'application/json' })",
   "      res.end(JSON.stringify(json))",
@@ -57,7 +62,12 @@ const FAKE_RUNTIME = [
   "    }",
   "    if (req.url === '/v1/audio/transcriptions') {",
   "      const status = current.transcribeStatus || 200",
-  "      const reply = () => send(status, status === 200 ? { text: current.text || '你好世界' } : { error: current.transcribeMessage || 'transcription failed' })",
+  "      const chunkIndex = transcriptionCount",
+  "      transcriptionCount += 1",
+  "      const reply = () => {",
+  "        const text = current.varied ? '第' + (chunkIndex + 1) + '段测试转写结果' : current.text || '你好世界'",
+  "        send(status, status === 200 ? { text } : { error: current.transcribeMessage || 'transcription failed' })",
+  "      }",
   "      const delay = current.transcribeDelayMs || 0",
   "      if (delay > 0) setTimeout(reply, delay)",
   "      else reply()",
@@ -90,6 +100,7 @@ interface FakeRecord {
   readonly url: string
   readonly contentType: string
   readonly body: string
+  readonly audioSeconds: number
 }
 
 const dirs: string[] = []
@@ -459,6 +470,39 @@ describe('Cohere batch CLI and provider chain', () => {
       expect(args).toContain('--audio')
       expect(args).not.toContain('转写这段音频。')
       expect(args[args.indexOf('-sys') + 1]).toBe('<|verbatim|><|zh|>')
+    } finally {
+      await provider.dispose()
+    }
+  })
+
+  it.skipIf(process.platform === 'win32')('splits a long Cohere recording into single-chunk requests and joins the transcripts', async () => {
+    const root = await tempDir()
+    const runtime = await prepareFakeRuntime(root)
+    await runtime.control({ varied: true })
+    const spec = findSpec('multi-gpu-cohere2-q8')
+    await writeFile(join(root, spec.modelFile), 'model')
+    await writeFile(join(root, spec.mmprojFile), 'mmproj')
+    const config = Config({
+      dataRoot: join(root, 'data'),
+      gpuLocalRoot: root,
+      gpuBinary: runtime.binary,
+      idleTimeoutMs: 0,
+      keepAliveSeconds: 0,
+    })
+    const ctx = { logger: { info: () => {}, warn: () => {}, debug: () => {} } } as never
+    const provider = new GpuProvider(ctx, config, spec,
+      { backend: 'hip', vramBytes: 24 * GB, name: 'test card' }, loadManifest())
+    try {
+      provider.inspect()
+      const transcript = await provider.transcribe({ audio: silenceWave(61), language: 'auto' }, new AbortController().signal)
+      const posts = runtime.records().filter((record) => record.url === '/v1/audio/transcriptions')
+      expect(posts.length).toBeGreaterThan(1)
+      for (const post of posts) {
+        expect(post.audioSeconds).toBeGreaterThan(0)
+        expect(post.audioSeconds).toBeLessThanOrEqual(30)
+        expect(post.body).not.toContain('name="language"')
+      }
+      expect(transcript.text).toBe(posts.map((_, index) => `第${index + 1}段测试转写结果`).join(''))
     } finally {
       await provider.dispose()
     }
