@@ -160,7 +160,14 @@ dependencies = [
 name = "dsh-speech-engine"
 version = "0.4.0-alpha.1"
 dependencies = [
+ "serde",
+ "serde_json",
+ "speech-audio",
  "speech-engine",
+ "speech-platform",
+ "speech-protocol",
+ "speech-sherpa",
+ "tokio",
 ]
 
 [[package]]
@@ -1176,14 +1183,51 @@ dependencies = [
 [[package]]
 name = "speech-crisp"
 version = "0.4.0-alpha.1"
+dependencies = [
+ "reqwest",
+ "serde",
+ "serde_json",
+ "speech-assets",
+ "speech-audio",
+ "speech-gpu",
+ "speech-platform",
+ "speech-protocol",
+ "thiserror",
+ "tokio",
+]
 
 [[package]]
 name = "speech-engine"
 version = "0.4.0-alpha.1"
+dependencies = [
+ "reqwest",
+ "serde",
+ "serde_json",
+ "sha2",
+ "speech-assets",
+ "speech-audio",
+ "speech-crisp",
+ "speech-gpu",
+ "speech-platform",
+ "speech-protocol",
+ "thiserror",
+ "tokio",
+]
 
 [[package]]
 name = "speech-gpu"
 version = "0.4.0-alpha.1"
+dependencies = [
+ "reqwest",
+ "serde",
+ "serde_json",
+ "speech-assets",
+ "speech-audio",
+ "speech-platform",
+ "speech-protocol",
+ "thiserror",
+ "tokio",
+]
 
 [[package]]
 name = "speech-platform"

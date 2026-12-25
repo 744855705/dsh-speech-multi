@@ -7,3 +7,15 @@ publish = false
 
 [lints]
 workspace = true
+
+[dependencies]
+reqwest = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+speech-audio = { path = "../speech-audio" }
+speech-assets = { path = "../speech-assets" }
+speech-gpu = { path = "../speech-gpu" }
+speech-platform = { path = "../speech-platform" }
+speech-protocol = { path = "../speech-protocol" }

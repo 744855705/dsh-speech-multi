@@ -10,3 +10,10 @@ workspace = true
 
 [dependencies]
 speech-engine = { path = "../../crates/speech-engine" }
+speech-audio = { path = "../../crates/speech-audio" }
+speech-platform = { path = "../../crates/speech-platform" }
+speech-protocol = { path = "../../crates/speech-protocol" }
+speech-sherpa = { path = "../../crates/speech-sherpa" }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tokio = { workspace = true }
