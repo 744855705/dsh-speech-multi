@@ -55,6 +55,7 @@ describe('unified provider catalog', () => {
       'multi-xasr', 'multi-funasr',
       'multi-gpu-qwen3-1.7b-bf16', 'multi-gpu-qwen3-1.7b-q8',
       'multi-gpu-qwen3-06b-bf16', 'multi-gpu-qwen3-06b-q8',
+      'multi-gpu-cohere2-bf16', 'multi-gpu-cohere2-q8', 'multi-gpu-cohere2-q4',
       'multi-mimo-q8', 'multi-mimo-q6',
       'multi-xasr-q8-cpu', 'multi-xasr-q8-gpu', 'multi-xasr-f16-gpu',
     ])

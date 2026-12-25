@@ -32,12 +32,15 @@ import { loadManifest } from '../src/runtime/assets.ts'
 const GB = 1_000_000_000
 
 describe('gpu model set', () => {
-  it('offers four models, the largest first', () => {
+  it('offers every model, the largest first', () => {
     expect(GPU_MODELS.map((spec) => spec.id)).toEqual([
       'multi-gpu-qwen3-1.7b-bf16',
       'multi-gpu-qwen3-1.7b-q8',
       'multi-gpu-qwen3-06b-bf16',
       'multi-gpu-qwen3-06b-q8',
+      'multi-gpu-cohere2-bf16',
+      'multi-gpu-cohere2-q8',
+      'multi-gpu-cohere2-q4',
     ])
   })
 
@@ -64,14 +67,22 @@ describe('gpu model set', () => {
 
 describe('runnableGpuModels', () => {
   it('offers only what fits', () => {
-    expect(runnableGpuModels(2.0 * GB)).toEqual([])
-    expect(runnableGpuModels(2.2 * GB).map((spec) => spec.id)).toEqual(['multi-gpu-qwen3-06b-q8'])
+    expect(runnableGpuModels(0.9 * GB)).toEqual([])
+    expect(runnableGpuModels(2.1 * GB).map((spec) => spec.id)).toEqual([
+      'multi-gpu-qwen3-06b-q8',
+      'multi-gpu-cohere2-bf16',
+      'multi-gpu-cohere2-q8',
+      'multi-gpu-cohere2-q4',
+    ])
     expect(runnableGpuModels(4 * GB).map((spec) => spec.id)).toEqual([
       'multi-gpu-qwen3-1.7b-q8',
       'multi-gpu-qwen3-06b-bf16',
       'multi-gpu-qwen3-06b-q8',
+      'multi-gpu-cohere2-bf16',
+      'multi-gpu-cohere2-q8',
+      'multi-gpu-cohere2-q4',
     ])
-    expect(runnableGpuModels(24 * GB)).toHaveLength(4)
+    expect(runnableGpuModels(24 * GB)).toHaveLength(7)
   })
 
   it('keeps the precision choice when both fit', () => {
@@ -866,8 +877,16 @@ describe('macOS detection', () => {
   it('offers what a four gigabyte card can hold, leaving a tenth aside', () => {
     const chosen = pickDiscreteDevice(parseMacDevices(intelMac, false) ?? [])
     const offered = runnableGpuModels(chosen?.vramBytes ?? 0).map((spec) => spec.id)
-    // 4 GiB minus a tenth is 3.87 GB, which clears the 1.7B Q8 (3.12 GB) but not the BF16 tower.
-    expect(offered).toEqual(['multi-gpu-qwen3-1.7b-q8', 'multi-gpu-qwen3-06b-bf16', 'multi-gpu-qwen3-06b-q8'])
+    // 4 GiB minus a tenth is 3.87 GB, which clears the 1.7B Q8 (3.12 GB) and the three Cohere
+    // budgets, but not the 1.7B BF16 tower (4.63 GB).
+    expect(offered).toEqual([
+      'multi-gpu-qwen3-1.7b-q8',
+      'multi-gpu-qwen3-06b-bf16',
+      'multi-gpu-qwen3-06b-q8',
+      'multi-gpu-cohere2-bf16',
+      'multi-gpu-cohere2-q8',
+      'multi-gpu-cohere2-q4',
+    ])
   })
 
   it('keeps the GPU on Apple Silicon, where sharing memory is the design', () => {
@@ -1685,8 +1704,11 @@ describe('device capabilities gating', () => {
     const offered = runnableGpuModels(bytes, { integerDotProduct: false }).map((spec) => spec.id)
     expect(offered).toContain('multi-gpu-qwen3-1.7b-bf16')
     expect(offered).toContain('multi-gpu-qwen3-06b-bf16')
+    expect(offered).toContain('multi-gpu-cohere2-bf16')
     expect(offered).not.toContain('multi-gpu-qwen3-1.7b-q8')
     expect(offered).not.toContain('multi-gpu-qwen3-06b-q8')
+    expect(offered).not.toContain('multi-gpu-cohere2-q8')
+    expect(offered).not.toContain('multi-gpu-cohere2-q4')
   })
 
   it('offers everything when the feature was not reported', () => {
@@ -1703,6 +1725,10 @@ describe('device capabilities gating', () => {
     expect(unsupportedReason(q8, { integerDotProduct: false })).toMatch(/integer dot product/u)
     expect(unsupportedReason(bf16, { integerDotProduct: false })).toBeUndefined()
     expect(unsupportedReason(q8, undefined)).toBeUndefined()
+    const cohereQ8 = GPU_MODELS.find((spec) => spec.id === 'multi-gpu-cohere2-q8')
+    if (cohereQ8 === undefined) throw new Error('catalog changed')
+    expect(unsupportedReason(cohereQ8, { integerDotProduct: false })).toMatch(/integer dot product/u)
+    expect(unsupportedReason(cohereQ8, undefined)).toBeUndefined()
   })
 })
 

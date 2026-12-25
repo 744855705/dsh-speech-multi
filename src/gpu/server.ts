@@ -11,7 +11,7 @@
 import { spawn, type ChildProcess } from 'node:child_process'
 import { createServer } from 'node:net'
 import type { GpuFilePaths } from './files.ts'
-import { CONTEXT_LONG } from './spec.ts'
+import { CONTEXT_LONG, type GpuInferenceProtocol } from './spec.ts'
 import type { ServerTuning } from './platform.ts'
 
 /** How long the server may take to answer its health endpoint. */
@@ -20,12 +20,17 @@ const START_TIMEOUT_MS = 120_000
 /** Grace before a shutdown escalates to SIGKILL. */
 const STOP_GRACE_MS = 5_000
 
+/** OpenAI-compatible transcription endpoint llama.cpp serves for Cohere Transcribe 2.0. */
+const TRANSCRIPTION_ENDPOINT = '/v1/audio/transcriptions'
+
 /** Where a resident server listens. */
 export interface ServerOptions {
   /** Path to `llama-server` inside the built tree. */
   readonly binary: string
   /** Model and audio tower. */
   readonly files: GpuFilePaths
+  /** Wire protocol the runtime serves; omitted keeps the Qwen3 completion path. */
+  readonly protocol?: GpuInferenceProtocol | undefined
   /** CPU threads for the audio tower and prompt work. */
   readonly threads: number
   /** Library path the runtime needs; supplied by the caller, which knows the platform. */
@@ -138,6 +143,11 @@ export class LlamaServer {
 
   constructor(private readonly options: ServerOptions) {}
 
+  /** The protocol this server speaks; callers that predate Cohere keep the Qwen3 path. */
+  private get protocol(): GpuInferenceProtocol {
+    return this.options.protocol ?? 'qwen3-completion'
+  }
+
   /** @returns the port it listens on, when running. */
   get port(): number | undefined {
     return this.portNumber
@@ -231,6 +241,10 @@ export class LlamaServer {
       throw new Error(`speech-multi llama-server did not become ready: ${reason.slice(-400)}`)
     }
     this.portNumber = port
+    // The transcription endpoint builds its Cohere prompt from the server's chat template, so the
+    // Qwen3-only media marker is not published there; a healthy /health response is the readiness
+    // gate and there is nothing else to fetch.
+    if (this.protocol === 'openai-transcription') return port
     const props = await fetch(`http://127.0.0.1:${port}/props`, { signal }).then(async (response) => await response.json()).catch(() => undefined)
     const marker = (props as { media_marker?: unknown } | undefined)?.media_marker
     if (typeof marker !== 'string' || marker.length === 0) {
@@ -249,10 +263,25 @@ export class LlamaServer {
    * @throws when the server is not running or answers with an error.
    */
   async transcribe(audio: Uint8Array, signal: AbortSignal, maxTokens = 2048,
-    hotwords: readonly string[] = this.options.hotwords ?? []): Promise<string> {
+    hotwords: readonly string[] = this.options.hotwords ?? [], language?: string | undefined): Promise<string> {
     const port = this.portNumber
+    if (port === undefined || !this.running) throw new Error('speech-multi llama-server is not running')
+    if (this.protocol === 'openai-transcription') {
+      const form = new FormData()
+      form.append('file', new Blob([audio], { type: 'audio/wav' }), 'recording.wav')
+      form.append('response_format', 'json')
+      // An explicit `auto` means detection, which the server selects by leaving the field out.
+      if (language !== undefined && language.length > 0 && language !== 'auto') form.append('language', language)
+      const response = await fetch(`http://127.0.0.1:${port}${TRANSCRIPTION_ENDPOINT}`, { method: 'POST', body: form, signal })
+      const payload: unknown = await response.json().catch(() => undefined)
+      if (!response.ok) {
+        throw new Error(`speech-multi llama-server answered ${response.status}: ${JSON.stringify(payload).slice(0, 200)}`)
+      }
+      const text = (payload as { text?: unknown } | undefined)?.text
+      return typeof text === 'string' ? text : ''
+    }
     const marker = this.marker
-    if (port === undefined || marker === undefined || !this.running) throw new Error('speech-multi llama-server is not running')
+    if (marker === undefined) throw new Error('speech-multi llama-server is not running')
     const response = await fetch(`http://127.0.0.1:${port}/completion`, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
@@ -283,6 +312,14 @@ export class LlamaServer {
   async ping(signal: AbortSignal): Promise<void> {
     const port = this.portNumber
     if (port === undefined || !this.running) throw new Error('speech-multi llama-server is not running')
+    if (this.protocol === 'openai-transcription') {
+      // The Cohere server is encoder-decoder: a text-only completion is not a valid request, and
+      // /health already answers only once the weights are loaded.
+      const response = await fetch(`http://127.0.0.1:${port}/health`, { signal })
+      await response.text().catch(() => '')
+      if (!response.ok) throw new Error(`speech-multi llama-server answered ${response.status} to a keepalive`)
+      return
+    }
     const response = await fetch(`http://127.0.0.1:${port}/completion`, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },

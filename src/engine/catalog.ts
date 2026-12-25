@@ -115,7 +115,7 @@ function gpuDescriptors(): ProviderDescriptor[] {
     device: 'gpu',
     hidden: HIDDEN_PROVIDER_IDS.has(spec.id),
     displayName: spec.label,
-    languages: ['auto', 'zh', 'en'],
+    languages: [...spec.languages],
     expectedMemoryBytes: spec.expectedMemoryBytes,
     requiredBytes: spec.requiredBytes,
     recommendedDiskBytes: spec.recommendedDiskBytes,

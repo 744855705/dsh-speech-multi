@@ -13,7 +13,13 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { sanitize } from '../health.ts'
 import type { GpuFilePaths } from './files.ts'
-import { contextFor } from './spec.ts'
+import { contextFor, type GpuInferenceProtocol } from './spec.ts'
+
+/** Media placeholder `llama-mtmd-cli` substitutes with the loaded audio. */
+const MTMD_MEDIA_MARKER = '<__media__>'
+
+/** The Qwen3-ASR instruction; Cohere's chat template supplies its own task turn. */
+const QWEN3_PROMPT = '转写这段音频。'
 
 /** Everything one transcription needs. */
 export interface LlamaRequest {
@@ -33,6 +39,10 @@ export interface LlamaRequest {
   readonly environment?: Record<string, string> | undefined
   /** Force the processor backend; the default offloads every layer to the GPU. */
   readonly cpu?: boolean | undefined
+  /** Wire protocol the model is driven over; omitted keeps the Qwen3 batch path. */
+  readonly protocol?: GpuInferenceProtocol | undefined
+  /** Requested language, or `auto` for detection. */
+  readonly language?: string | undefined
 }
 
 /** One transcription result. */
@@ -67,15 +77,30 @@ export function parseTranscript(stdout: string): string {
  * @param audioSeconds - recording length, which selects the context size.
  * @param threads - CPU threads.
  * @param cpu - true to run entirely on the processor.
+ * @param protocol - wire protocol the model is driven over.
+ * @param language - requested language, or `auto` for detection.
  * @returns the arguments after the program name.
  */
 export function transcribeArguments(files: GpuFilePaths, audioPath: string, audioSeconds: number,
-  threads: number, cpu = false): string[] {
+  threads: number, cpu = false, protocol: GpuInferenceProtocol = 'qwen3-completion',
+  language?: string | undefined): string[] {
+  const prompt: string[] = protocol === 'openai-transcription'
+    // Cohere selects the transcript mode and language through its system turn, and its chat
+    // template expects the media marker as the only user content. The CLI still needs a
+    // non-empty prompt to take the single-shot path, so the marker itself is handed over; the
+    // Qwen3 Chinese instruction is not used here.
+    ? [
+        ...language !== undefined && language.length > 0 && language !== 'auto'
+          ? ['-sys', `<|verbatim|><|${language.toLowerCase()}|>`]
+          : [],
+        '-p', MTMD_MEDIA_MARKER,
+      ]
+    : ['-p', QWEN3_PROMPT]
   return [
     '-m', files.model,
     '--mmproj', files.mmproj,
     '--audio', audioPath,
-    '-p', '转写这段音频。',
+    ...prompt,
     '-n', '4096',
     '--temp', '0',
     '-ngl', cpu ? '0' : '99',
@@ -97,7 +122,8 @@ export async function transcribeWithLlama(request: LlamaRequest): Promise<LlamaR
   await writeFile(wav, request.audio)
   const started = Date.now()
   try {
-    const argv = transcribeArguments(request.files, wav, request.audioSeconds, request.threads, request.cpu === true)
+    const argv = transcribeArguments(request.files, wav, request.audioSeconds, request.threads, request.cpu === true,
+      request.protocol, request.language)
     const stdout = await runProcess(request.binary, argv, request.signal, request.environment)
     return { text: parseTranscript(stdout), inferenceSeconds: (Date.now() - started) / 1000 }
   } finally {

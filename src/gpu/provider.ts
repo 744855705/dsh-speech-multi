@@ -77,7 +77,7 @@ export function gpuProviderInfo(spec: GpuModelSpec,
     // choice stays with the user, who may prefer a slower correct answer to no answer.
     name: reason === undefined ? spec.label : `${spec.label} — ${reason}`,
     location: 'host-local',
-    languages: ['auto', 'zh', 'en'],
+    languages: [...spec.languages],
     setupEstimate: {
       recommendedDiskBytes: spec.recommendedDiskBytes,
       expectedMemoryBytes: spec.expectedMemoryBytes,
@@ -221,9 +221,10 @@ export class GpuProvider implements SpeechPreparation {
     }
     const built = this.config.gpuBinary ?? await resolveRuntime(this.config, this.device.backend, 'server')
     if (built === undefined) throw new Error(`speech-multi could not find a built runtime for ${this.spec.id}`)
-    const requestedHotwords = options?.hotwords ?? (this.config.hotwordsEnabled
-      ? mergeHotwords(this.config.hotwords)
-      : [])
+    // Cohere's transcription endpoint takes no system prompt, so a hotword list never reaches it.
+    const requestedHotwords = !this.spec.supportsHotwords
+      ? []
+      : options?.hotwords ?? (this.config.hotwordsEnabled ? mergeHotwords(this.config.hotwords) : [])
     const call = withDeadline(signal, this.config.inferenceTimeoutMs)
     const result = await this.run(built, files, input, wave.seconds, call, requestedHotwords)
     const verdict = checkTranscript({
@@ -264,7 +265,7 @@ export class GpuProvider implements SpeechPreparation {
       // bionic runtime, and a wrong loader path fails both the same way.
       const profile = hostProfile(this.config)
       const environment = profile.libraryEnvironment(binary)
-      const limitedHotwords = profile.hotwordLimit(hotwords)
+      const limitedHotwords = this.spec.supportsHotwords ? profile.hotwordLimit(hotwords) : []
       if (this.devicePending && this.device.vramBytes <= 0) {
         await this.resolveDevice(binary)
       }
@@ -281,6 +282,7 @@ export class GpuProvider implements SpeechPreparation {
           binary,
           files,
           threads: this.config.threads,
+          protocol: this.spec.protocol,
           environment,
           tuning: profile.serverTuning(),
           hotwords: limitedHotwords,
@@ -298,7 +300,7 @@ export class GpuProvider implements SpeechPreparation {
         touchGpu(this.config.dataRoot, this.config.idleTimeoutMs)
         // The completion endpoint returns the model's own framing, including the language tag, so
         // the transcript is cleaned here exactly as the batch path cleans its stdout.
-        const text = sanitize(await lease.server.transcribe(input.audio, signal, 2048, limitedHotwords))
+        const text = sanitize(await lease.server.transcribe(input.audio, signal, 2048, limitedHotwords, input.language))
         return { text, inferenceSeconds: (Date.now() - started) / 1000 }
       } finally {
         lease.release()
@@ -326,6 +328,8 @@ export class GpuProvider implements SpeechPreparation {
           threads: this.config.threads,
           environment: batchProfile.libraryEnvironment(batch),
           cpu: true,
+          protocol: this.spec.protocol,
+          language: input.language,
           signal,
         })
       } catch (cpuError) {
