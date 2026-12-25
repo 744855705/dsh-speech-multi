@@ -65,7 +65,7 @@ describe('shipped manifest', () => {
   })
 
   it('lists the pinned llama.cpp source next to the models', () => {
-    expect(assetFor(manifest, 'llama.cpp-1.1.0.zip').release).toBe('models-v2')
+    expect(assetFor(manifest, 'llama.cpp-1.2.0.zip').release).toBe('cohere-v1')
   })
 })
 

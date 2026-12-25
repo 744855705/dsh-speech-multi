@@ -898,7 +898,7 @@ describe('source adoption', () => {
     // preparation failed with ENOENT before compiling anything.
     const root = await mkdtemp(join(tmpdir(), 'adopt-flat-'))
     created.push(root)
-    const source = join(root, 'llama.cpp-1.1.0')
+    const source = join(root, 'llama.cpp-1.2.0')
     await mkdir(source, { recursive: true })
     await writeFile(join(source, 'CMakeLists.txt'), 'project(llama)')
 
@@ -910,11 +910,11 @@ describe('source adoption', () => {
   it('still moves a differently named archive directory into place', async () => {
     const root = await mkdtemp(join(tmpdir(), 'adopt-nested-'))
     created.push(root)
-    const archiveDir = join(root, 'llama.cpp-1.1.0-6f5a2c1')
+    const archiveDir = join(root, 'llama.cpp-1.2.0-6f5a2c1')
     await mkdir(archiveDir, { recursive: true })
     await writeFile(join(archiveDir, 'CMakeLists.txt'), 'project(llama)')
 
-    const source = join(root, 'llama.cpp-1.1.0')
+    const source = join(root, 'llama.cpp-1.2.0')
     await adoptSource(root, source)
 
     expect(existsSync(join(source, 'CMakeLists.txt'))).toBe(true)
@@ -926,7 +926,7 @@ describe('source adoption', () => {
     const root = await mkdtemp(join(tmpdir(), 'adopt-none-'))
     created.push(root)
     await mkdir(join(root, 'something'), { recursive: true })
-    await expect(adoptSource(root, join(root, 'llama.cpp-1.1.0'))).rejects.toThrow(/CMakeLists/u)
+    await expect(adoptSource(root, join(root, 'llama.cpp-1.2.0'))).rejects.toThrow(/CMakeLists/u)
   })
 
   it('refuses an archive holding two source trees instead of picking one', async () => {
@@ -936,7 +936,7 @@ describe('source adoption', () => {
       await mkdir(join(root, name), { recursive: true })
       await writeFile(join(root, name, 'CMakeLists.txt'), 'project(llama)')
     }
-    await expect(adoptSource(root, join(root, 'llama.cpp-1.1.0'))).rejects.toThrow(/several/u)
+    await expect(adoptSource(root, join(root, 'llama.cpp-1.2.0'))).rejects.toThrow(/several/u)
   })
 })
 
@@ -1162,7 +1162,7 @@ describe('runtime layout', () => {
 
   it('lists every layout a generator can produce, most likely first', () => {
     const config = Config({ dataRoot: '/data' })
-    const paths = runtimePaths(config, 'hip', 'server').map((path) => path.split('build-1.1.0-hip')[1] ?? path)
+    const paths = runtimePaths(config, 'hip', 'server').map((path) => path.split('build-1.2.0-hip')[1] ?? path)
     expect(paths[0]?.endsWith(join('bin', `llama-server${currentPlatform().executableSuffix}`))).toBe(true)
     // A multi-configuration generator inserts the configuration name on either side of bin.
     expect(paths).toContain(join('/bin/Release', `llama-server${currentPlatform().executableSuffix}`))
@@ -1848,7 +1848,7 @@ describe('opencl backend', () => {
     const root = await mkdtemp(join(tmpdir(), 'keep-'))
     created.push(root)
     const gpu = join(root, 'gpu')
-    const names = GPU_BACKENDS.map((backend) => `build-1.1.0-${backend}`)
+    const names = GPU_BACKENDS.map((backend) => `build-1.2.0-${backend}`)
     for (const name of [...names, 'build-0.9.0-vulkan', 'unrelated']) {
       await mkdir(join(gpu, name), { recursive: true })
     }
