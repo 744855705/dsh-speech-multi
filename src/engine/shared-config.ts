@@ -5,13 +5,11 @@
  * mirrors its settings there on activation and whenever the host re-applies its configuration.
  * The engine and the IME only read the file; the IME keeps its own per-user settings elsewhere.
  */
-import { readFile } from 'node:fs/promises'
 import { mkdirSync, renameSync, rmSync, writeFileSync } from 'node:fs'
-import { join } from 'node:path'
+import { mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises'
+import { dirname, join } from 'node:path'
 import { randomBytes } from 'node:crypto'
 import { Config as ConfigSchema, type Config } from '../config.ts'
-import { acquireFileLock } from './file-lock.ts'
-import { writeJsonState } from './state-file.ts'
 
 /** Version written into the shared file. */
 export const SHARED_CONFIG_VERSION = 1
@@ -43,10 +41,6 @@ const PLUGIN_ONLY_KEYS = new Set([
 /** Absolute path of the shared configuration file. */
 export function sharedConfigPath(dataRoot: string): string {
   return join(dataRoot, 'config.json')
-}
-
-function sharedConfigLockPath(dataRoot: string): string {
-  return join(dataRoot, 'config.json.lock')
 }
 
 /**
@@ -91,36 +85,14 @@ export function sharedConfigFromPlugin(config: Config): SharedConfig {
   }
 }
 
-/**
- * Default shared configuration for a standalone engine or IME install.
- * @param dataRoot - shared data directory.
- * @returns defaults as a full Config, then reduced to shared fields.
- */
-export function defaultSharedConfig(dataRoot: string): SharedConfig {
+/** Default shared configuration for a standalone engine or IME install. */
+function defaultSharedConfig(dataRoot: string): SharedConfig {
   const full = ConfigSchema({ dataRoot }) as unknown as Config
   return sharedConfigFromPlugin(full)
 }
 
-/**
- * Fill plugin-only fields so the engine's provider modules can use the same Config type.
- * @param shared - shared configuration.
- * @param pluginFields - optional hotword fields for a direct provider call.
- * @returns a complete Config.
- */
-export function sharedToConfig(shared: SharedConfig, pluginFields?: {
-  readonly hotwords?: readonly string[] | undefined
-  readonly hotwordsEnabled?: boolean | undefined
-  readonly hotwordsModels?: readonly string[] | undefined
-}): Config {
-  const defaults = ConfigSchema({ dataRoot: shared.dataRoot }) as unknown as Config
-  return {
-    ...shared,
-    enabledModels: defaults.enabledModels,
-    lockFile: defaults.lockFile,
-    hotwords: [...pluginFields?.hotwords ?? defaults.hotwords],
-    hotwordsEnabled: pluginFields?.hotwordsEnabled ?? defaults.hotwordsEnabled,
-    hotwordsModels: [...pluginFields?.hotwordsModels ?? defaults.hotwordsModels],
-  }
+function temporaryPath(path: string): string {
+  return `${path}.${process.pid}.${randomBytes(6).toString('hex')}.tmp`
 }
 
 /**
@@ -131,24 +103,29 @@ export function sharedToConfig(shared: SharedConfig, pluginFields?: {
  * @param config - full plugin configuration.
  */
 export async function writeSharedConfig(config: Config): Promise<void> {
-  const shared = sharedConfigFromPlugin(config)
-  await writeJsonState(sharedConfigPath(config.dataRoot), {
-    schemaVersion: SHARED_CONFIG_VERSION,
-    ...shared,
-  })
+  const path = sharedConfigPath(config.dataRoot)
+  const temporary = temporaryPath(path)
+  await mkdir(dirname(path), { recursive: true })
+  try {
+    await writeFile(temporary, `${JSON.stringify({ schemaVersion: SHARED_CONFIG_VERSION, ...sharedConfigFromPlugin(config) }, null, 2)}\n`, { encoding: 'utf8', mode: 0o600 })
+    await rename(temporary, path)
+  } catch (error) {
+    await rm(temporary, { force: true }).catch(() => undefined)
+    throw error
+  }
 }
 
 /**
  * Synchronous write used at plugin activation, where the host expects `apply` to stay synchronous.
- * Atomic rename prevents half-written files; the plugin is the only writer, so no advisory lock
- * is needed here.
+ * Atomic rename prevents half-written files; the plugin is the only writer, so no advisory lock is
+ * needed here.
  * @param config - full plugin configuration.
  */
 export function writeSharedConfigSync(config: Config): void {
   const path = sharedConfigPath(config.dataRoot)
-  const temporary = `${path}.${process.pid}.${randomBytes(6).toString('hex')}.tmp`
+  const temporary = temporaryPath(path)
   try {
-    mkdirSync(config.dataRoot, { recursive: true })
+    mkdirSync(dirname(path), { recursive: true })
     writeFileSync(temporary, `${JSON.stringify({ schemaVersion: SHARED_CONFIG_VERSION, ...sharedConfigFromPlugin(config) }, null, 2)}\n`, { encoding: 'utf8', mode: 0o600 })
     renameSync(temporary, path)
   } catch (error) {
@@ -194,31 +171,9 @@ export async function readSharedConfig(dataRoot: string): Promise<SharedConfig> 
     if (PLUGIN_ONLY_KEYS.has(key) || value === undefined) continue
     effective[key] = value
   }
-  // Validate the merged result through the same schema the plugin uses. dataRoot cannot be
-  // redirected by the file: callers selected it, and a file rewritten by mistake must not move
-  // the engine to another directory.
+  // dataRoot cannot be redirected by the file: callers selected it, and a file rewritten by
+  // mistake must not move the engine to another directory.
   effective.dataRoot = dataRoot
   const validated = ConfigSchema(effective as Partial<Config>) as unknown as Config
   return sharedConfigFromPlugin(validated)
-}
-
-/**
- * Guard a writer against a concurrent writer from another process.
- * Kept here so clients that need a read-modify-write around the shared file use one helper.
- * @param dataRoot - shared data directory.
- * @param run - critical section.
- * @returns the section's result.
- */
-export async function withSharedConfigLock<T>(dataRoot: string, run: () => Promise<T>): Promise<T> {
-  const lock = await acquireFileLock(sharedConfigLockPath(dataRoot), {
-    purpose: 'shared-config',
-    waitMs: 10_000,
-    pollMs: 25,
-    stale: 'clear',
-  })
-  try {
-    return await run()
-  } finally {
-    await lock.release()
-  }
 }

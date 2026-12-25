@@ -1,23 +1,23 @@
 # System IME (fcitx5 / Windows / macOS) — structure, build, and remote control
 
-This directory is the **IME-only** half of the repository. It ships separately from the DSH
-speech plugin and is intentionally not listed in the root `package.json` `files` array. The IME
-build consumes the shared speech engine from `src/engine/` directly, so changes to the engine do
-not have to be copied or maintained twice.
+This directory contains the **IME-native shells and packing scripts** of the repository. It ships
+separately from the DSH speech plugin and is intentionally not listed in the root `package.json`
+`files` array. The IME shells talk to the shared Rust workspace under `rust/`
+(`dsh-speech-ime-helper` + `dsh-speech-engine`), so engine or helper changes are built once and
+consumed by both the plugin and the IME.
 
 ## Layout
 
 | Path | Responsibility |
 |---|---|
-| `src/engine/` | Shared pure-Node speech engine (plugin and IME use the same source). |
-| `src/` (rest) | DSH plugin entry, providers, DSH adapter. **Not** part of the IME. |
-| `ime/helper/` | Node IME helper: session, local recorder, trigger hub, settings, local settings web server. |
-| `ime/remote/host/core`, `devices`, `platform` | G9N9N protocol, voice/key sessions and platform transports copied from the authorized `dsh-g9n9n-remote` sources. |
-| `ime/remote/actions/` | Platform-independent action executor plus Linux (uinput), Windows (helper/SendInput) and macOS (CGEvent bridge) action backends. |
-| `ime/remote/config.ts`, `controller.ts` | IME-owned remote settings and the optional device-link controller. |
-| `ime/settings-web/` | Local browser settings page (SVG remote diagram, device picker, key editor). |
+| `src/` | Thin DSH plugin TypeScript shell (config, IPC client, selection sync). **Not** part of the IME. |
+| `rust/crates/speech-engine`, `rust/bins/dsh-speech-engine` | Shared native speech engine (plugin and IME use the same binary). |
+| `rust/crates/ime-helper`, `rust/bins/dsh-speech-ime-helper` | Native IME helper: session, recording, triggers, settings, embedded Web settings center and remote controller. |
+| `rust/crates/ime-remote` | G9N9N protocol, voice/key sessions and platform transports ported to Rust (Linux zbus BlueZ, Windows/macOS native helper bridges). |
+| `ime/remote/host/platform/{win32,darwin}/helper/` + darwin `profiles/` | Native remote helper sources and the Bluetooth logging profile consumed by the Rust helper. |
+| `ime/settings-web/` | Local browser settings page (SVG remote diagram, device picker, key editor), embedded at compile time. |
 | `ime/linux/` | fcitx5 C++ addon, Qt6/LayerShellQt floating microphone overlay and tray, config schema, IBus skeleton and desktop entries. |
-| `ime/windows/` | Windows tray/TSF code, microphone icon, WASAPI recorder, Web settings entry, and the native remote helper. |
+| `ime/windows/` | Windows tray/TSF code, microphone icon, version resources, installer, and the native remote helper. |
 | `ime/macos/` | macOS InputMethodKit input method (Swift): IMK controller, native runtime/UI, global hotkey tap, local recording, CGEvent bridge, Info.plist. |
 
 The DSH plugin package contains `lib/` and `src/` only; IME sources and compiled IME artifacts
@@ -27,23 +27,26 @@ the old `lib/ime-helper/` output was removed.
 ## Build
 
 ```bash
-pnpm typecheck        # plugin + IME TypeScript
+pnpm typecheck        # DSH plugin TypeScript shell
 pnpm build            # DSH plugin only → lib/
-pnpm build:ime        # IME TypeScript → ime/dist/imelib/ (shared engine + helper + remote)
 pnpm test
 node ime/build-linux-package.mjs           # staged Linux payload; does not install
 ```
 
-`ime/build-linux-package.mjs` runs `pnpm build:ime`, builds the fcitx5 addon and the
-`dsh-speech-ime-overlay` Qt6/LayerShellQt executable, and writes a staged tree under
-`ime/dist/linux/`. The Linux build needs Qt 6 Widgets/Network/DBus and LayerShellQt development files
-(`qt6-base`, `layer-shell-qt` on Arch). It copies `ime/settings-web/` into the payload. The Windows package
-builder (`ime/build-windows-package.mjs`, run on Windows) uses the same IME build, compiles the
-native targets with CMake, and copies the remote helper to `app/native/` when it was produced.
-On macOS the full IME bundle builder is `node ime/build-macos-package.mjs` (Xcode command line
-tools required); it runs the IME TypeScript build, compiles the Swift IME, builds the remote
-helper with `node ime/scripts/build-darwin-helper.mjs`, verifies the payload and signs the app.
-See `ime/macos/README.md`.
+`ime/build-linux-package.mjs` runs `cargo build --release` for `dsh-speech-ime-helper` and
+`dsh-speech-engine` (built from `rust/`), builds the fcitx5 addon and the
+`dsh-speech-ime-overlay` Qt6/LayerShellQt executable with CMake, and writes a staged tree under
+`ime/dist/linux/`. It installs the Rust helper, engine and the `sherpa-onnx`/`onnxruntime`
+libraries under `/usr/lib/dsh-speech-ime` with a `/usr/bin/dsh-speech-ime-helper` symlink,
+copies the shared settings assets, and embeds no Node runtime or `node_modules`. The Linux build
+needs Qt 6 Widgets/Network/DBus and LayerShellQt development files (`qt6-base`,
+`layer-shell-qt` on Arch). The Windows package builder (`ime/build-windows-package.mjs`, run on
+Windows with `--lib-dir` pointing at the sherpa-onnx/onnxruntime DLLs) builds the same Rust
+binaries, compiles the native tray/TSF/remote targets with CMake, and copies the remote helper to
+`app/native/`. On macOS the full IME bundle builder is `node ime/build-macos-package.mjs` (Xcode
+command line tools required); it builds the Rust binaries for the requested architectures,
+compiles the Swift IME, builds the remote helper with `node ime/scripts/build-darwin-helper.mjs`,
+verifies the payload and signs the app. See `ime/macos/README.md`.
 
 ## Remote control
 
@@ -155,11 +158,11 @@ after 30 minutes without requests.
   injection, `/dev/uinput` access.
 - The page is opened from the new **遥控器设置…** button on the fcitx5 addon config page, the
   installed `DSH 语音输入法设置` desktop entry, or the Windows tray **设置...** menu and the
-  Start Menu `DSH 语音输入设置` shortcut (both use `entry.js settings-web`; no PowerShell).
+  Start Menu `DSH 语音输入设置` shortcut (both launch `dsh-speech-ime-helper settings-web`; no PowerShell).
 - The same page also carries a **语音输入设置** card (visible on every platform once served by
   the IME helper): provider, recognition language, hotkey, hold/toggle trigger mode, auto-commit,
   VAD auto-stop, hotword list and applicable model families. It reads and writes the IME's own
-  `config.json` (see `ime/helper/settings.ts` for the path; on macOS it is
+  `config.json` (see `rust/crates/ime-helper/src/settings.rs` for the path; on macOS it is
   `~/Library/Application Support/dsh-speech-ime/config.json` unless `XDG_CONFIG_HOME` is set).
   Saving applies to a live helper immediately and returns the effective values to the page.
 - On macOS the menu item **打开语音输入设置…** in the input method menu launches the same page.
@@ -186,7 +189,7 @@ current state.
 
 | Platform | Device transports | Actions | Status |
 |---|---|---|---|
-| Linux | Copied BlueZ/Python ATVV voice and hidraw keys | uinput shortcut/media; `xdg-open` launch; shell/IME actions | Implemented; unit-tested; not installed into the live system or tested with the physical remote in this task. |
+| Linux | Pure Rust `zbus` BlueZ ATVV voice and hidraw keys (no Python) | uinput shortcut/media; `xdg-open` launch; shell/IME actions | Implemented; Rust unit-tested; not installed into the live system or tested with the physical remote in this task. |
 | Windows | Copied C++/WinRT helper: BLE GATT voice, firmware-routed raw HID keys, 26.2 BthPort ETW keys bound to the selected voice connection | Tray global-hotkey SendInput fallback; TSF composition/preview; helper `inject`; `cmd /c start` launch; shell/IME actions | Ported from dsh-g9n9n-remote@dbae54a; built and unit-tested on the Windows host; not exercised with a physical remote in this task. |
 | macOS | Copied Swift/CoreBluetooth/IOHID helper (`build/darwin/g9n9n-helper`) with address ↔ CoreBluetooth UUID identity binding, per-frame/report source filtering and UUID-filtered log recovery | CGEvent keyboard/media/text bridge in the IMK bundle; `open` launch; shell/IME actions | Implemented and compiled on this Mac; remote identity/switch tests and local UI/hotkey/helper checks pass; installation, TCC grants and a physical remote remain manual. |
 
@@ -219,7 +222,7 @@ Linux notes:
   to 40 characters); hiding the button leaves the tray to restore it, and visibility resets to
   shown on the next overlay start. The overlay is single-instance per control socket
   (`overlay.lock`, flock-based).
-- The overlay supervises the Node helper from a 1 s watchdog with 2/4/8/15 s retry backoff and a
+- The overlay supervises the native Rust helper from a 1 s watchdog with 2/4/8/15 s retry backoff and a
   15 s healthy reset, starts it on launch, and terminates only its own helper child on exit. A
   helper disconnect resets the button/tooltip to idle and clears the preview. The fcitx5 addon's
   `activate()` starts the overlay on demand (or launch it from the `DSH 语音输入` desktop entry);
@@ -234,8 +237,9 @@ Linux notes:
 Windows notes:
 
 - `ime/windows/CMakeLists.txt` builds the copied WinRT remote helper as `g9n9n-helper.exe`, along
-  with the tray helper, WASAPI recorder and TSF DLL. The Windows package builder copies the
-  remote helper to `app/native/g9n9n-helper.exe` and the Node resolver finds it there.
+  with the tray helper and TSF DLL; Windows WASAPI recording lives in-process in the Rust
+  `dsh-speech-ime-helper.exe`. The Windows package builder copies the remote helper to
+  `app/native/g9n9n-helper.exe` and the tray sets `G9N9N_HELPER_PATH` for the native helper.
 - The Windows remote backend is the current dsh-g9n9n-remote implementation (firmware-based key
   routing, 26.2 ETW connection-handle binding, address attribution). An IME-only `inject <vk>...`
   mode was added to that helper for remote-bound shortcuts and media keys.
@@ -311,37 +315,32 @@ macOS notes:
   shortcut conflicts.
 - The settings page serves the shipped Bluetooth-logging profile for download on macOS.
 - Still manual: installing the bundle, registering the input source after login, TCC attribution
-  between the app/Node helper/remote helper, live microphone dictation and a physical remote.
+  between the app/native helper/remote helper, live microphone dictation and a physical remote.
 
 ## Verification
 
-- `pnpm typecheck` covers both the DSH plugin and the IME TypeScript.
-- `pnpm test` includes the existing plugin/engine/IME tests plus remote tests for defaults,
-  validation, chord mapping, action execution, controller gating, the local settings server, the
-  ATVV voice capture path, shared device-assignment tests and the ported Windows remote backend
-  tests (candidate parsing, ETW report normalization/registry gate, address-bound handles, helper
-  voice/key wrappers, TSF owner routing and the Windows hotkey spec). The macOS additions cover
-  the no-lock socket ownership path, the Darwin hotkey spec, the profile download, remote
-  identity resolution, bound-peripheral mismatch, per-frame/report filtering, log source
-  filtering, offline no-fallback, a switch during a pending firmware lookup, the 22×16-point
-  语音 keycap input-source icon format, hotkey recording/validation and macOS symbolic-shortcut
-  conflict detection.
-- The Windows native targets and the Inno Setup installer were built on this host; the Windows
-  tests pass apart from the pre-existing 23 Windows-hostile baseline failures.
-- On this Mac (macOS 15.8.3, x86_64) the staged app was compiled, signed, launched with workspace
-  paths, and observed to show its menu-bar item, floating mic and preview HUD; a synthetic hotkey
-  produced press/release, preview Enter produced confirm, a floating-button click produced
-  `toggle-dictation`, a settings reload resized the button live and a killed helper restarted with
-  the expected backoff. Stale-socket recovery and the absence of a lock file were also observed.
-- Not verified in this task: installation to the system, registering/selecting the input source
+- `pnpm typecheck` covers the thin DSH plugin TypeScript shell.
+- `cargo test --manifest-path rust/Cargo.toml --workspace` covers the Rust engine, audio/VAD,
+  remote controller and IME helper; `pnpm test` covers the plugin/engine black-box contracts plus
+  the three-platform alignment and packaging checks.
+- The final gate `verify_final_closure.mjs` (task directory under `.tasks/`) runs Rust
+  fmt/clippy/test, the Windows target check, `pnpm typecheck && pnpm build && pnpm test`, the
+  Linux staging payload with zero embedded Node, and the workflow/manifest checks.
+- The Windows native targets and Inno Setup installer are produced by
+  `ime/build-windows-package.mjs` + `ime/windows/installer.iss`; the macOS app is produced and
+  signed by `ime/build-macos-package.mjs`; the CI workflow builds Linux (x64/arm64), Windows x64
+  and macOS Universal artifacts.
+- Not verified automatically in this task: installation to the system, registering/selecting the input source
   in a real login session, TCC permission grants, live microphone dictation, a real physical
   remote press/voice capture, uinput injection into a live window, or TSF composition in a real
   Windows application.
 
 ## Source provenance
 
-The files under `ime/remote/host/` and `ime/remote/shared/` are adapted from
-`dsh-g9n9n-remote` (version `0.3.0-rc.4.0.1`, commit `dbae54a`, plus macOS remote identity
-isolation synced from commit `4e41526`; Apache-2.0, Copyright 2026 744855705) with the DSH
-page/routes/DOM layers and its official-speech transcriber removed. See `ime/remote/NOTICE.md`
-and `THIRD_PARTY_NOTICES.md`.
+The Rust remote stack under `rust/crates/ime-remote/` is adapted from `dsh-g9n9n-remote`
+(version `0.3.0-rc.4.0.1`, commit `dbae54a`, plus macOS remote identity isolation synced from
+commit `4e41526`; Apache-2.0, Copyright 2026 744855705) with the DSH page/routes/DOM layers and
+its official-speech transcriber removed. The preserved native helper sources live under
+`ime/remote/host/platform/{win32,darwin}/helper/` and the macOS Bluetooth profile under
+`ime/remote/host/platform/darwin/profiles/`. See `ime/remote/NOTICE.md` and
+`THIRD_PARTY_NOTICES.md`.

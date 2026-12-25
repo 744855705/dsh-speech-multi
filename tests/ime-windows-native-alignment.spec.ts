@@ -9,7 +9,7 @@
  * stands in for a real compile; the native build still has to run on a Windows host.
  */
 import { describe, expect, it } from 'vitest'
-import { readFileSync } from 'node:fs'
+import { existsSync, readFileSync } from 'node:fs'
 
 interface FloatingMicStateSpec {
   readonly bg: string
@@ -43,9 +43,9 @@ interface UiSpec {
 }
 
 const repoFile = (relativePath: string): string => readFileSync(new URL('../' + relativePath, import.meta.url), 'utf8')
+const repoHas = (relativePath: string): boolean => existsSync(new URL('../' + relativePath, import.meta.url))
 
 const traySource = repoFile('ime/windows/src/tray-helper.cpp')
-const wasapiSource = repoFile('ime/windows/src/wasapi-recorder.cpp')
 const tsfSource = repoFile('ime/windows/tsf/tsf-service.cpp')
 const appResource = repoFile('ime/windows/app.rc')
 const manifest = repoFile('ime/windows/app.manifest')
@@ -255,7 +255,7 @@ describe('Windows protocol JSON contract', () => {
     expect(traySource).toContain('(GetAsyncKeyState(VK_MENU) & 0x8000) == 0')
   })
 
-  it('reuses a live helper instead of spawning a duplicate node process', () => {
+  it('reuses a live helper and launches the native helper executable', () => {
     const body = sliceBetween(traySource, 'void startHelper(', 'void superviseHelper()')
     const wait = body.indexOf('WaitNamedPipeW(kPipeName, 50)')
     const spawn = body.indexOf('CreateProcessW(')
@@ -264,18 +264,21 @@ describe('Windows protocol JSON contract', () => {
     // A mutable std::wstring buffer, never a cast-away const literal.
     expect(body).toContain('command.data()')
     expect(body).not.toContain('const_cast')
+    expect(body).toContain('dsh-speech-ime-helper.exe')
+    expect(body).toContain('dsh-speech-engine.exe')
+    expect(body).toContain('DSH_SPEECH_ENGINE_BIN')
+    expect(body).not.toContain('node.exe')
+    expect(body).not.toContain('entry.js')
+    expect(body).not.toContain('wasapi-recorder.exe')
   })
 
-  it('enumerates capture endpoints as escaped JSON and forwards --device', () => {
-    const escape = sliceBetween(wasapiSource, 'std::string jsonEscape(', 'void readStdin()')
-    expect(escape).toContain("case '\"':")
-    expect(escape).toContain('%04x')
-    expect(wasapiSource).toContain('jsonEscape(id)')
-    expect(wasapiSource).toContain('jsonEscape(label)')
-    expect(wasapiSource).toContain('EnumAudioEndpoints(eCapture, DEVICE_STATE_ACTIVE')
-    expect(wasapiSource).toContain('enumerator->GetDevice(deviceId.c_str(), &device)')
-    expect(wasapiSource).toContain('std::fflush(file)')
-    expect(wasapiSource).toContain('if (position < 44) return;')
+  it('records through the in-process Rust WASAPI backend', () => {
+    const wasapi = repoFile('rust/crates/ime-helper/src/wasapi.rs')
+    expect(wasapi).toContain('EnumAudioEndpoints')
+    expect(wasapi).toContain('IAudioCaptureClient')
+    expect(wasapi).toContain('--device')
+    expect(repoHas('ime/windows/src/wasapi-recorder.cpp')).toBe(false)
+    expect(repoHas('ime/windows/src/install-cleanup.cpp')).toBe(false)
   })
 })
 
@@ -323,17 +326,25 @@ describe('installer privileges and uninstall safety', () => {
     expect(iconEntries.join('\n')).not.toContain('node.exe')
   })
 
-  it('stops only its own processes on uninstall and removes legacy hashed TSF DLLs', () => {
+  it('stops only its own processes via stop-self on uninstall and removes legacy hashed TSF DLLs', () => {
     const uninstall = section(installer, 'UninstallRun')
-    const stopLine = uninstall.split('\n').find((line) => line.includes('install-cleanup'))
+    const stopLine = uninstall.split('\n').find((line) => line.includes('dsh-speech-ime-helper.exe'))
+    expect(stopLine ?? '').toContain('stop-self')
+    expect(stopLine ?? '').toContain('--app-dir')
     expect(stopLine ?? '').toContain('waituntilterminated')
+    expect(stopLine ?? '').toContain('skipifdoesntexist')
     expect(installer.toLowerCase()).not.toContain('taskkill')
-    const files = section(installer, 'Files')
-    expect(files).toMatch(/dsh-speech-ime-install-cleanup\.exe";\s*DestDir:\s*"\{app\}"/)
-    const deletes = section(installer, 'UninstallDelete')
-    expect(deletes).toContain('{app}\\dsh-speech-ime-tsf-*.dll')
+    expect(installer).not.toContain('dsh-speech-ime-install-cleanup.exe')
+    expect(installer).not.toContain('ExtractTemporaryFile')
+    expect(installer).toContain('SolidCompression=no')
     // Restart Manager must never touch unrelated applications (DeepSeek Harness included).
     expect(installer).toContain('CloseApplications=no')
+    expect(installer).toContain('RestartApplications=no')
+    const code = section(installer, 'Code')
+    expect(code).toContain('FileExists')
+    expect(code).toContain('stop-self --app-dir')
+    const deletes = section(installer, 'UninstallDelete')
+    expect(deletes).toContain('{app}\\dsh-speech-ime-tsf-*.dll')
   })
 
   it('opens the settings page without spawning a console window', () => {
@@ -463,7 +474,30 @@ describe('Windows shell build parity (W-11)', () => {
     }
     expect(cmake).not.toMatch(/\bwinmm\b/)
     expect(compileCheck).not.toContain('-lwinmm')
-    expect(compileCheck).toContain('install-cleanup.cpp')
+    expect(cmake).not.toContain('wasapi-recorder')
+    expect(cmake).not.toContain('install-cleanup')
+    expect(compileCheck).not.toContain('wasapi-recorder')
+    expect(compileCheck).not.toContain('install-cleanup')
+    expect(cmake).toContain('version-tsf.rc')
+    expect(cmake).toContain('version-remote.rc')
+  })
+
+  it('embeds PE VERSIONINFO resources into every C++ and Rust executable', () => {
+    for (const name of ['ime/windows/app.rc', 'ime/windows/version-tsf.rc', 'ime/windows/version-remote.rc']) {
+      const source = repoFile(name)
+      expect(source, name + ' must carry VERSIONINFO').toContain('VERSIONINFO')
+      for (const field of ['ProductName', 'FileDescription', 'FileVersion', 'LegalCopyright']) {
+        expect(source, name + ' is missing ' + field).toContain(field)
+      }
+    }
+    for (const name of ['rust/bins/dsh-speech-engine/build.rs', 'rust/bins/dsh-speech-ime-helper/build.rs']) {
+      const source = repoFile(name)
+      expect(source).toContain('VERSIONINFO')
+      for (const field of ['ProductName', 'FileDescription', 'FileVersion', 'LegalCopyright']) {
+        expect(source).toContain(field)
+      }
+      expect(source).toContain('rc.exe')
+    }
   })
 
   it('sends shutdown before forcing the helper and unblocks the reader before joining', () => {
@@ -488,7 +522,6 @@ describe('Windows shell build parity (W-11)', () => {
 describe('C++ structural sanity (no compiler on this host)', () => {
   it('balances every delimiter in the Windows sources', () => {
     assertBalancedDelimiters(traySource, 'tray-helper.cpp')
-    assertBalancedDelimiters(wasapiSource, 'wasapi-recorder.cpp')
     assertBalancedDelimiters(tsfSource, 'tsf-service.cpp')
   })
 

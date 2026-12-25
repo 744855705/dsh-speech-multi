@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import { installLock, parseLock, type LockSpeechService } from '../src/lock.ts'
-import type { ModelId } from '../src/catalog.ts'
+import type { ModelId } from '../src/config.ts'
 
 const ALL: ModelId[] = ['multi-xasr', 'multi-funasr', 'multi-qwen3', 'multi-firered']
 

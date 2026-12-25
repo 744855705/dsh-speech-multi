@@ -1,0 +1,14 @@
+[package]
+name = "dsh-speech-ime-helper"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+build = "build.rs"
+
+[lints]
+workspace = true
+
+[dependencies]
+ime-helper = { path = "../../crates/ime-helper" }
+tokio = { workspace = true }

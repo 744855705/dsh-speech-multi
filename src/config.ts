@@ -1,11 +1,38 @@
-/** Deployment configuration for the four local recognizers. */
+/** Deployment configuration for the local recognizers. */
 import { cpus, homedir, totalmem } from 'node:os'
 import { isAbsolute, join, resolve } from 'node:path'
 import z from '@deepseek-ai/schemastery'
-import { modelIds, type ModelId } from './catalog.ts'
-import { MAX_TIMER_DELAY_MS } from './deadline.ts'
-import { HOTWORD_CONFIG_LIMIT } from './hotwords.ts'
-import type { GpuBackend } from './gpu/backend.ts'
+
+/** Registered provider ids; the lock whitelist and device tiers are expressed in these ids. */
+export type ModelId = 'multi-xasr' | 'multi-funasr'
+
+const MODEL_IDS: readonly ModelId[] = ['multi-xasr', 'multi-funasr']
+
+/**
+ * Model ids in priority order.
+ * @returns the ordered id list.
+ */
+export function modelIds(): readonly ModelId[] {
+  return MODEL_IDS
+}
+
+/**
+ * Whether a value is one of this plugin's model ids.
+ * @param value - candidate id.
+ * @returns true when the catalog contains it.
+ */
+export function isModelId(value: string): value is ModelId {
+  return (MODEL_IDS as readonly string[]).includes(value)
+}
+
+/** Largest delay `setTimeout` accepts. */
+const MAX_TIMER_DELAY_MS = 2_147_483_647
+
+/** Most hotword terms a configuration may hold. */
+const HOTWORD_CONFIG_LIMIT = 400
+
+/** Preferred GPU backend. */
+export type GpuBackend = 'metal' | 'hip' | 'cuda' | 'vulkan' | 'opencl'
 
 /** Release that serves the archives listed in `runtime/assets.json`. */
 export const DEFAULT_RELEASE_BASE_URL = 'https://github.com/744855705/dsh-speech-multi/releases/download/models-v1'

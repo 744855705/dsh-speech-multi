@@ -1,6 +1,19 @@
 import z from '@deepseek-ai/schemastery';
-import { type ModelId } from './catalog.ts';
-import type { GpuBackend } from './gpu/backend.ts';
+/** Registered provider ids; the lock whitelist and device tiers are expressed in these ids. */
+export type ModelId = 'multi-xasr' | 'multi-funasr';
+/**
+ * Model ids in priority order.
+ * @returns the ordered id list.
+ */
+export declare function modelIds(): readonly ModelId[];
+/**
+ * Whether a value is one of this plugin's model ids.
+ * @param value - candidate id.
+ * @returns true when the catalog contains it.
+ */
+export declare function isModelId(value: string): value is ModelId;
+/** Preferred GPU backend. */
+export type GpuBackend = 'metal' | 'hip' | 'cuda' | 'vulkan' | 'opencl';
 /** Release that serves the archives listed in `runtime/assets.json`. */
 export declare const DEFAULT_RELEASE_BASE_URL = "https://github.com/744855705/dsh-speech-multi/releases/download/models-v1";
 /**

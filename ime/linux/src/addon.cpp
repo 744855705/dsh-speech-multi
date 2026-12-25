@@ -3,7 +3,8 @@
  *
  * The addon only captures the trigger key, records the trigger press/release, shows a small
  * preedit status, and commits text returned by the IME helper. Recording, provider selection,
- * engine IPC and preparation live in the Node helper; the addon never runs inference.
+ * engine IPC and preparation live in the native dsh-speech-ime-helper process; the addon never
+ * runs inference.
  */
 #include <fcitx/addonfactory.h>
 #include <fcitx/addonmanager.h>
@@ -456,6 +457,10 @@ private:
             ::setsid();
             pid_t second = ::fork();
             if (second == 0) {
+                if (std::getenv("DSH_SPEECH_ENGINE_BIN") == nullptr) {
+                    const char *engine = "/usr/lib/dsh-speech-ime/dsh-speech-engine";
+                    if (::access(engine, X_OK) == 0) ::setenv("DSH_SPEECH_ENGINE_BIN", engine, 1);
+                }
                 ::execlp(helper.c_str(), helper.c_str(), "serve", static_cast<char *>(nullptr));
                 ::_exit(127);
             }

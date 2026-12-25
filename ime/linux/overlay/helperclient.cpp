@@ -1,6 +1,7 @@
 #include "helperclient.h"
 
 #include <QJsonDocument>
+#include <QFileInfo>
 #include <QLocalSocket>
 #include <QProcessEnvironment>
 #include <QTimer>
@@ -160,6 +161,12 @@ void HelperClient::startHelperProcess() {
     helper_.setStandardErrorFile(QProcess::nullDevice());
     QProcessEnvironment environment = QProcessEnvironment::systemEnvironment();
     environment.insert(QStringLiteral("DSH_SPEECH_IME_SOCKET"), socketPath_);
+    // The helper resolves its engine through DSH_SPEECH_ENGINE_BIN; without it the engine
+    // client falls back to the helper executable itself.
+    if (!environment.contains(QStringLiteral("DSH_SPEECH_ENGINE_BIN"))) {
+        const QString engine = QStringLiteral("/usr/lib/dsh-speech-ime/dsh-speech-engine");
+        if (QFileInfo::exists(engine)) environment.insert(QStringLiteral("DSH_SPEECH_ENGINE_BIN"), engine);
+    }
     helper_.setProcessEnvironment(environment);
     helperStarting_ = true;
     helper_.start();
