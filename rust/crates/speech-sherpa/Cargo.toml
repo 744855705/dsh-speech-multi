@@ -7,3 +7,8 @@ publish = false
 
 [lints]
 workspace = true
+
+[dependencies]
+libloading.workspace = true
+speech-audio = { path = "../speech-audio" }
+thiserror.workspace = true
