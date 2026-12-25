@@ -7,3 +7,16 @@ publish = false
 
 [lints]
 workspace = true
+
+[dependencies]
+flate2.workspace = true
+reqwest.workspace = true
+ruzstd.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+speech-platform = { path = "../speech-platform" }
+speech-protocol = { path = "../speech-protocol" }
+tar.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
