@@ -36,12 +36,17 @@ unused_workspace_dependencies = "allow"
 # reqwest uses rustls only so no system TLS library is ever linked.
 [workspace.dependencies]
 anyhow = "1.0.104"
+flate2 = { version = "1.1.10", default-features = false, features = ["rust_backend"] }
+getrandom = "0.2.17"
+libc = "0.2.191"
 libloading = "0.8.9"
 ort = { version = "2.0.0-rc.15", default-features = false, features = ["load-dynamic"] }
 reqwest = { version = "0.12.28", default-features = false, features = ["rustls-tls", "json", "stream", "multipart"] }
+ruzstd = "0.9.1"
 serde = { version = "1.0.229", features = ["derive"] }
-serde_json = "1.0.154"
+serde_json = { version = "1.0.154", features = ["preserve_order"] }
 sha2 = "0.11.3"
+tar = { version = "0.4.46", default-features = false }
 thiserror = "2.0.21"
 tokio = { version = "1.53.3", features = ["macros", "rt-multi-thread", "net", "process", "sync", "time", "fs", "io-util", "signal"] }
 zbus = "5.19.0"
