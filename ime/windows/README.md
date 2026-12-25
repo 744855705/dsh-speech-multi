@@ -1,10 +1,10 @@
 # Windows IME
 
 The Windows input method is a TSF text service plus a tray helper, both talking to the
-shared Node IME helper over the named pipe `\\.\pipe\dsh-speech-ime-control`:
+shared native Rust IME helper (`dsh-speech-ime-helper.exe`) over the named pipe `\\.\pipe\dsh-speech-ime-control`:
 
 1. `dsh-speech-ime-windows.exe` is the tray helper. It owns the global hotkey (low-level
-   keyboard hook), starts the shared Node IME helper, shows the tray tooltip, and offers the
+   keyboard hook), starts the shared native IME helper, shows the tray tooltip, and offers the
    unified status/preview HUD for every input-method mode. It reads the parsed `hotkeySpec` from the
    helper's `hello` / `settings` events, so a configured hotkey takes effect without a
    restart. One instance per session; its microphone icon comes from `app.rc`, and its
@@ -18,25 +18,24 @@ shared Node IME helper over the named pipe `\\.\pipe\dsh-speech-ime-control`:
    session is active it keeps an invisible zero-length `ITfComposition` target and commits
    the final transcript through that composition (with an `ITfInsertAtSelection` fallback).
    When its thread has the
-   focused document it sends `tsf-focus:true` to the Node helper; the helper marks events
+   focused document it sends `tsf-focus:true` to the native helper; the helper marks events
    for that socket only, and the tray skips its SendInput fallback. With no focused TSF
    context the tray inserts with SendInput Unicode.
    On Windows the control helper has no temp-file lock: the exclusive named pipe
    `\.pipedsh-speech-ime-control` is the single-instance mechanism (the OS rejects a
    second listener and releases the pipe on process exit or reboot). Any legacy
    `%TEMP%\dsh-speech-ime-control.lock` is ignored and left untouched.
-3. `wasapi-recorder.exe` records a capture endpoint to 16 kHz mono PCM16 WAV. `--list-devices`
-   prints the enumerated capture endpoints as JSON for the settings center's microphone picker,
-   and `--device <id>` records that endpoint instead of the default. The Node helper starts it,
-   flushes the file as audio arrives, and stops it by writing `stop` on stdin so the WAV is
-   finalized before exit.
+3. `dsh-speech-ime-helper.exe` also records locally with the in-process Rust WASAPI backend
+   (16 kHz mono PCM16 WAV) and enumerates capture endpoints for the settings center's microphone
+   picker, honoring `--device <id>` through the helper's recorder configuration. There is no
+   separate recorder executable and no subprocess is spawned for audio capture.
 4. `app/native/g9n9n-helper.exe` is the Windows remote backend, ported from
    `dsh-g9n9n-remote` commit `dbae54a` (0.3.0-rc.4.0.1): WinRT BLE GATT ATVV voice,
    firmware-based key routing (26.2/A0 via BthPort ETW with the handle bound from the
    selected remote's voice connection; other batches via its own HID node), per-device
    address attribution, and an IME-only `inject <vk>...` mode for shortcut/media actions.
    It lives under `app/native/` in the packaged payload.
-5. The tray menu’s **打开设置…** starts `node.exe app/lib/ime/helper/entry.js settings-web`
+5. The tray menu’s **打开设置…** starts `dsh-speech-ime-helper.exe settings-web`
    with `CREATE_NO_WINDOW`; the tray’s `--open-settings` branch does the same without a console
    flash, and the installer points the Start Menu shortcut **DSH 语音输入设置** at
    `dsh-speech-ime-windows.exe --open-settings`, so it launches neither a PowerShell dialog nor a
@@ -55,17 +54,19 @@ shared Node IME helper over the named pipe `\\.\pipe\dsh-speech-ime-control`:
    also ships a `.png` copy carrying its 256px frame byte-for-byte, purely so tools that
    cannot read `.ico` still get the artwork. `node ime/windows/resources/sync-icon-pngs.mjs`
    regenerates those copies (`--check` reports drift); never hand-edit them.
-7. `ime/build-windows-package.mjs` (run on Windows after `pnpm install`) runs
-   `pnpm build:ime`, CMake (MSVC x64: tray, TSF DLL, WASAPI recorder, remote helper,
-   installer-only process cleanup helper), stages the TSF DLL in `bin/` under a
+7. `ime/build-windows-package.mjs` (run on Windows after `pnpm install`) builds the Rust
+   `dsh-speech-ime-helper.exe` / `dsh-speech-engine.exe` with `cargo build --release`, runs
+   CMake (MSVC x64: tray, TSF DLL, remote helper), stages the TSF DLL in `bin/` under a
    content-derived name `dsh-speech-ime-tsf-<sha256 first 16>.dll`, writes
-   `dist/windows/tsf-artifact.iss` for the installer, copies `node.exe` and the compiled
-   Node IME/engine payload (the complete `src` compile: engine backends, GPU/MiMo/X-ASR
-   providers and workers, plus `app/lib/runtime/assets.json`), then `installer.iss` is
-   compiled with Inno Setup (ISCC) into `ime/windows/dist/dsh-speech-ime-setup.exe`.
+   `dist/windows/tsf-artifact.iss`, copies the Rust binaries and the sherpa-onnx/ONNX Runtime
+   DLLs (from `--lib-dir` or `DSH_SHERPA_LIB_DIR`) into the payload, and then `installer.iss`
+   is compiled with Inno Setup (ISCC) into `ime/windows/dist/dsh-speech-ime-setup.exe`. Nothing
+   in the payload embeds a Node runtime or `node_modules`.
 
-The shared Node helper owns provider selection, recording start/stop, transcription,
-hotwords/VAD and the selection hold. No engine or model logic is Windows-specific.
+The shared native Rust helper (`dsh-speech-ime-helper.exe`) owns provider selection, recording
+start/stop, transcription, hotwords/VAD and the selection hold, and starts the sibling
+`dsh-speech-engine.exe` (the tray sets `DSH_SPEECH_ENGINE_BIN`). No engine or model logic is
+Windows-specific.
 
 ## Ownership and preview
 
@@ -98,11 +99,12 @@ hotwords/VAD and the selection hold. No engine or model logic is Windows-specifi
   uses Windows Restart Manager to scan, prompt about, or close applications. It does not
   touch DeepSeek Harness, its backend processes, or other apps. `SetupLogging=yes` writes a
   Setup log under `%TEMP%` for verification.
-- `PrepareToInstall` extracts and runs `dsh-speech-ime-install-cleanup.exe` from `{tmp}`. The
-  helper terminates only processes whose full executable path is under `{app}` (the tray, its
-  bundled `node.exe`, `wasapi-recorder.exe` and its bundled `g9n9n-helper.exe`). It never
-  matches by image name, so a DSH-owned `node.exe` or the separate DSH plugin-owned
-  `g9n9n-helper.exe` (under another directory) is left running.
+- `PrepareToInstall` and `[UninstallRun]` call `{app}\dsh-speech-ime-helper.exe stop-self
+  --app-dir "{app}"` only when the installed helper exists (a first-time install has no
+  `{app}` yet and skips it). `stop-self` terminates only processes whose full executable path
+  is under `{app}` (the tray, the helper/engine, the DLL host and the bundled
+  `g9n9n-helper.exe`). It never matches by image name, and no cleanup executable is extracted
+  to `%TEMP%`.
 - The in-proc TSF DLL uses a per-build content-hashed filename
   (`dsh-speech-ime-tsf-<sha256 first 16>.dll`). It lives in `ime/dist/windows/bin` rather than
   the `root\*` wildcard and is copied separately with `onlyifdoesntexist ignoreversion`:
@@ -112,9 +114,14 @@ hotwords/VAD and the selection hold. No engine or model logic is Windows-specifi
   hashed DLL. Existing apps keep their old in-memory copy until they restart on their own.
   Previously installed `dsh-speech-ime-tsf.dll` / `dsh-speech-ime-tsf-v2.dll` files are left
   untouched during an upgrade.
-- The standalone payload bundles Node and its 25-package runtime dependency closure; it has no
-  DeepSeek Harness executable, asar, or peer-host libraries. The installer writes its own
-  files under `{app}` and its own COM/TSF/uninstall entries only.
+- The standalone payload ships the native Rust helper/engine, the tray/TSF binaries, the
+  sherpa-onnx/ONNX Runtime DLLs and the shared settings assets; it has no interpreter runtime,
+  no `node_modules`, and no DeepSeek Harness executable, asar, or peer-host libraries. The
+  installer writes its own files under `{app}` and its own COM/TSF/uninstall entries only.
+- The installer supports optional Authenticode signing: pass `ISCC /DDSH_SIGN_TOOL_NAME=<name>`
+  together with `/S<name>=<command>` to sign the installer and uninstaller; an unsigned local
+  build simply omits the define. `SolidCompression=no` keeps the payload inspectable by
+  endpoint scanners.
 
 ## Floating microphone button
 
@@ -166,25 +173,23 @@ or other input methods are left untouched.
 
 ## Build and verification
 
-Requirements on the Windows build host: Node + pnpm, Visual Studio Build Tools with the
-C++ workload, Windows SDK (C++/WinRT headers), CMake, and Inno Setup 6 for the installer.
+Requirements on the Windows build host: Node + pnpm, Rust stable (`cargo`), Visual Studio Build
+Tools with the C++ workload, Windows SDK (C++/WinRT headers, `rc.exe`), CMake, and Inno Setup 6
+for the installer. The sherpa-onnx and ONNX Runtime DLLs come from an unpacked
+`sherpa-onnx-win-x64` package (`--lib-dir <dir>` or `DSH_SHERPA_LIB_DIR`).
 
 ```powershell
 pnpm install
-node ime/build-windows-package.mjs   # staging payload: ime/dist/windows/root
+node ime/build-windows-package.mjs --lib-dir C:\path\to\sherpa-win-x64   # staging payload: ime/dist/windows/root
 & "$env:LOCALAPPDATA\Programs\Inno Setup 6\ISCC.exe" ime/windows/installer.iss
 ```
 
-The tray, TSF DLL, recorder and remote helper compile on this Windows host. `pnpm typecheck`,
-`pnpm build:ime`, the Windows remote tests and the IME helper tests were run here; the
-installer was compiled with Inno Setup 6.7.3. The package build asserts that the complete
-engine backend chain and runtime manifest are present in the staged payload before packaging;
-the status HUD and disconnected-helper reset were exercised in isolated staging tray runs, and
-TSF `Activate` on-demand tray startup was exercised by loading the staged DLL and invoking its
-`ITfTextInputProcessor::Activate`. Installer upgrade/login behavior and real Windows
-input-method switching and real-app TSF composition/remote validation remain on the user's host.
+The builder builds the Rust `dsh-speech-ime-helper.exe` / `dsh-speech-engine.exe` and the C++
+tray, TSF DLL and remote helper, and verifies the native payload before packaging. The Rust
+helper embeds the Web settings center and UI spec; the shell sources carry PE `VERSIONINFO`
+resources. Installer upgrade/login behavior and real Windows input-method switching and real-app
+TSF composition/remote validation remain on the user's host.
 
 Known limits: TSF composition support varies by host application; 26.2 ETW requires the
 one-time administrator registry settings and a Bluetooth adapter restart (the settings page
-shows the exact copied command); only x64 is packaged; the WASAPI recorder always opens the
-default capture endpoint (no per-IME microphone picker yet).
+shows the exact copied command); only x64 is packaged.

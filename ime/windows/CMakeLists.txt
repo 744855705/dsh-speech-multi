@@ -9,9 +9,6 @@ if(MSVC)
   add_compile_definitions(UNICODE _UNICODE)
 endif()
 
-add_executable(wasapi-recorder src/wasapi-recorder.cpp)
-target_link_libraries(wasapi-recorder PRIVATE ole32 oleaut32 uuid shell32)
-
 # The tray is the only Win32 UI process: user32 for the windows and the low-level hook,
 # gdi32 + gdiplus for the layered GDI+ rendering, shell32 for the notification icon and
 # ShellExecute, ole32/oleaut32/uuid for the background UIA caret thread, advapi32 for the
@@ -30,17 +27,17 @@ if(MSVC)
   target_link_options(dsh-speech-ime-windows PRIVATE /MANIFEST:NO)
 endif()
 
-# Installer-only helper: terminates only processes whose executable is under {app}.
-add_executable(dsh-speech-ime-install-cleanup src/install-cleanup.cpp)
-target_link_libraries(dsh-speech-ime-install-cleanup PRIVATE advapi32)
-
 # The Windows remote backend is the copied dsh-g9n9n-remote helper (GATT voice,
 # firmware-based HID/ETW key routing) plus the IME-only `inject` mode used by
 # remote-bound shortcuts and media keys.
-add_executable(g9n9n-helper ../remote/host/platform/win32/helper/main.cpp)
+add_executable(g9n9n-helper ../remote/host/platform/win32/helper/main.cpp version-remote.rc)
 target_compile_features(g9n9n-helper PRIVATE cxx_std_20)
 target_link_libraries(g9n9n-helper PRIVATE user32 setupapi hid tdh advapi32 ole32 windowsapp)
 
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tsf/CMakeLists.txt")
   add_subdirectory(tsf)
+  if(TARGET dsh-speech-ime-tsf)
+    # The TSF DLL carries its own VERSIONINFO without touching the protected tsf sources.
+    target_sources(dsh-speech-ime-tsf PRIVATE version-tsf.rc)
+  endif()
 endif()

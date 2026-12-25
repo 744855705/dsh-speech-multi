@@ -11,7 +11,6 @@ import { readFile } from 'node:fs/promises'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { describe, expect, it } from 'vitest'
-import { linuxHotkeySpec } from '../ime/helper/hotkey-spec.ts'
 
 const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 const linuxDir = join(repoRoot, 'ime', 'linux')
@@ -41,14 +40,20 @@ describe('IBus engine consumes the shared linuxHotkeySpec', () => {
     expect(engine).toContain('MOD1_MASK')
   })
 
-  it('matches the keysym the shared helper produces for the default chord', () => {
-    const spec = linuxHotkeySpec('Ctrl+Alt+Space')
-    expect(spec).not.toBeNull()
-    expect(spec?.keysym).toBe(0x20)
-    expect(spec?.ctrl).toBe(true)
-    expect(spec?.alt).toBe(true)
-    expect(spec?.shift).toBe(false)
-    expect(spec?.meta).toBe(false)
+  it('matches the keysym the Rust helper produces for the default chord', async () => {
+    const fixture = JSON.parse(await readFile(join(repoRoot, 'rust', 'fixtures', 'remote_chords_and_hotkeys.json'), 'utf8')) as {
+      platformSpecs: { linux: { input: string; spec: { keysym: number; ctrl: boolean; alt: boolean; shift: boolean; meta: boolean } }[] }
+    }
+    const entry = fixture.platformSpecs.linux.find((item) => item.input === 'Ctrl+Alt+Space')
+    expect(entry).toBeDefined()
+    expect(entry?.spec.keysym).toBe(0x20)
+    expect(entry?.spec.ctrl).toBe(true)
+    expect(entry?.spec.alt).toBe(true)
+    expect(entry?.spec.shift).toBe(false)
+    expect(entry?.spec.meta).toBe(false)
+    const rustSpec = await readFile(join(repoRoot, 'rust', 'crates', 'ime-helper', 'src', 'hotkey_spec.rs'), 'utf8')
+    expect(rustSpec).toContain('linux_hotkey_spec')
+    expect(rustSpec).toContain('LINUX_X11_KEYSYMS')
   })
 
   it('uses the IBus modifier vocabulary, never the nonexistent Gdk release mask', async () => {
@@ -180,12 +185,13 @@ describe('Linux packaging declares the real dependencies', () => {
     expect(depends).not.toContain('nlohmann-json')
   })
 
-  it('declares xdg-utils, libnotify and python at runtime and the optional audio backends', async () => {
+  it('declares xdg-utils and libnotify at runtime, drops the python dependency and keeps optional backends', async () => {
     const { depends, optdepends } = await dependencies()
-    for (const name of ['xdg-utils', 'libnotify', 'python']) {
+    for (const name of ['xdg-utils', 'libnotify']) {
       expect(depends, `depends is missing ${name}`).toContain(name)
     }
-    for (const name of ['pipewire', 'pulseaudio', 'alsa-utils', 'ibus', 'layer-shell-qt']) {
+    expect(depends, 'python must not be a hard runtime dependency').not.toContain('python')
+    for (const name of ['pipewire', 'pulseaudio', 'alsa-utils', 'ibus', 'python', 'layer-shell-qt']) {
       expect(optdepends, `optdepends is missing ${name}`).toContain(name)
     }
   })
@@ -213,5 +219,20 @@ describe('Linux build wiring keeps LayerShellQt optional', () => {
     expect(conf).toMatch(/^OnDemand=False$/m)
     expect(addon).toContain('ExternalOption')
     expect(addon).not.toContain('writeSettingsFromConfig')
+  })
+})
+
+describe('Linux shells launch the native Rust helper', () => {
+  it('spawns dsh-speech-ime-helper and points it at the installed engine', async () => {
+    const addon = await readFile(join(linuxDir, 'src', 'addon.cpp'), 'utf8')
+    expect(addon).toContain('dsh-speech-ime-helper')
+    expect(addon).toContain('DSH_SPEECH_ENGINE_BIN')
+    expect(addon).toContain('dsh-speech-engine')
+    expect(addon).not.toContain('entry.js')
+    expect(addon).not.toContain('node.exe')
+    const overlay = await readFile(join(linuxDir, 'overlay', 'helperclient.cpp'), 'utf8')
+    expect(overlay).toContain('DSH_SPEECH_ENGINE_BIN')
+    expect(overlay).toContain('dsh-speech-engine')
+    expect(overlay).not.toContain('entry.js')
   })
 })

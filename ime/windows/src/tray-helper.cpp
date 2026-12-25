@@ -1,10 +1,10 @@
 /*
  * Windows tray helper for route C (global hotkey + SendInput) with a TSF fallback.
  *
- * It owns the Windows-facing edges: the global low-level keyboard hook, the shared Node IME
+ * It owns the Windows-facing edges: the global low-level keyboard hook, the shared native IME
  * helper process, the GDI+ floating microphone and status HUD, and the tray menu. Provider
- * selection, recording (through wasapi-recorder.exe) and engine IPC all stay in the Node
- * helper, the same one the Linux fcitx5 addon talks to.
+ * selection, recording (inside the Rust helper) and engine IPC all stay in the native
+ * dsh-speech-ime-helper.exe, the same one the Linux fcitx5 addon talks to.
  *
  * Rendering contract: ime/shared/ui-spec.json is the single source of truth for the floating
  * microphone (28% corner-radius squircle, six visual states) and the status HUD (10 px rounded
@@ -1440,14 +1440,19 @@ std::wstring configDirectory() {
 
 void startHelper(const std::wstring &directory) {
     // A helper that already serves the control pipe is reused: the tray, the TSF service and the
-    // Start Menu shortcut all race at logon, and a blind spawn stacked duplicate Node processes.
+    // Start Menu shortcut all race at logon, and a blind spawn stacked duplicate helper processes.
     if (WaitNamedPipeW(kPipeName, 50) != FALSE) return;
-    const std::wstring node = directory + L"\\node.exe";
-    const std::wstring entry = directory + L"\\app\\lib\\ime\\helper\\entry.js";
-    const std::wstring recorder = directory + L"\\wasapi-recorder.exe";
-    SetEnvironmentVariableW(L"DSH_SPEECH_IME_RECORDER", recorder.c_str());
+    const std::wstring helper = directory + L"\\dsh-speech-ime-helper.exe";
+    const std::wstring engine = directory + L"\\dsh-speech-engine.exe";
+    const std::wstring remote = directory + L"\\app\\native\\g9n9n-helper.exe";
     SetEnvironmentVariableW(L"DSH_SPEECH_IME_SOCKET", kPipeName);
-    std::wstring command = L"\"" + node + L"\" \"" + entry + L"\" serve --socket \"" + kPipeName + L"\"";
+    // The helper resolves its engine through DSH_SPEECH_ENGINE_BIN; it falls back to its own
+    // executable when unset, so point it at the sibling engine before spawning it.
+    SetEnvironmentVariableW(L"DSH_SPEECH_ENGINE_BIN", engine.c_str());
+    if (GetFileAttributesW(remote.c_str()) != INVALID_FILE_ATTRIBUTES) {
+        SetEnvironmentVariableW(L"G9N9N_HELPER_PATH", remote.c_str());
+    }
+    std::wstring command = L"\"" + helper + L"\" serve --socket \"" + kPipeName + L"\"";
     STARTUPINFOW startup{};
     startup.cb = sizeof(startup);
     gHelperProcess = {};
@@ -1493,16 +1498,20 @@ void superviseHelper() {
 
 // Open the shared IME web settings page. commandSettingsWeb() reuses the server the running
 // helper already exposes and opens it in the default browser, so this path needs no PowerShell
-// dialog and shows no console window (CREATE_NO_WINDOW keeps the node.exe console hidden).
+// dialog; CREATE_NO_WINDOW keeps the native helper's window hidden.
 void openSettingsPage(const std::wstring &directory) {
-    const std::wstring node = directory + L"\\node.exe";
-    const std::wstring entry = directory + L"\\app\\lib\\ime\\helper\\entry.js";
-    if (GetFileAttributesW(node.c_str()) == INVALID_FILE_ATTRIBUTES
-        || GetFileAttributesW(entry.c_str()) == INVALID_FILE_ATTRIBUTES) {
+    const std::wstring helper = directory + L"\\dsh-speech-ime-helper.exe";
+    const std::wstring engine = directory + L"\\dsh-speech-engine.exe";
+    const std::wstring remote = directory + L"\\app\\native\\g9n9n-helper.exe";
+    if (GetFileAttributesW(helper.c_str()) == INVALID_FILE_ATTRIBUTES) {
         MessageBoxW(gWindow, L"找不到语音输入设置页的 helper。", L"DSH 语音输入", MB_OK | MB_ICONERROR);
         return;
     }
-    std::wstring command = L"\"" + node + L"\" \"" + entry + L"\" settings-web";
+    SetEnvironmentVariableW(L"DSH_SPEECH_ENGINE_BIN", engine.c_str());
+    if (GetFileAttributesW(remote.c_str()) != INVALID_FILE_ATTRIBUTES) {
+        SetEnvironmentVariableW(L"G9N9N_HELPER_PATH", remote.c_str());
+    }
+    std::wstring command = L"\"" + helper + L"\" settings-web";
     STARTUPINFOW startup{};
     startup.cb = sizeof(startup);
     PROCESS_INFORMATION process{};
@@ -1932,7 +1941,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR commandLine, int) {
     }
 
     // 1. Ask the helper to shut down on its own terms. The control protocol message is
-    //    {"type":"shutdown"}: it lets node dispose the recorder, flush settings and close the
+    //    {"type":"shutdown"}: it lets the helper dispose the recorder, flush settings and close the
     //    backend, then give it up to 2 s before falling back to TerminateProcess. This write is
     //    deliberately synchronous on its own connection: the queue writer has already been
     //    told to stop, and a queued line would be dropped exactly when it matters most.

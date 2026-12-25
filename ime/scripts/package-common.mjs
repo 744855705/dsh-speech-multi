@@ -1,135 +1,106 @@
 /**
  * Shared IME packaging utilities for Linux, Windows, and macOS staging builders.
  *
- * Centralizes clean `imelib` rebuilds, Node dependency closure copying, shared UI spec/web
- * asset staging, platform-gated macOS profile bundling, and payload integrity verification so
- * the three builders never drift apart.
+ * The Rust IME helper and engine embed the Web settings center, UI spec and runtime manifest, so
+ * the shared payload only carries the files the installers still lay out on disk: the settings-web
+ * copy, the canonical UI spec, the runtime manifest, the license documents and the macOS Bluetooth
+ * logging profile. Native binaries and their sherpa-onnx/ONNX Runtime shared libraries are staged
+ * from whatever cargo build the platform builder produced; nothing here embeds Node.
  */
-import { cp, mkdir, readFile, realpath, rm } from 'node:fs/promises'
+import { cp, mkdir } from 'node:fs/promises'
 import { existsSync } from 'node:fs'
-import { dirname, join, relative } from 'node:path'
+import { join } from 'node:path'
 
-/** Runtime packages copied into every platform's bundled IME Node runtime. */
-export const DEFAULT_RUNTIME_PACKAGES = [
-  '@deepseek-ai/schemastery',
-  'zod',
-  'onnxruntime-web',
-  'sherpa-onnx-node',
-  'tokenizers',
-]
-
-/** Files that must exist under `<appDir>/lib/` in every packaged IME payload. */
-export const REQUIRED_IME_ENGINE_FILES = [
-  'src/engine/backend-entry.js',
-  'src/engine/backend.js',
-  'src/engine/provider-factory.js',
-  'src/engine/standalone-subprocess.js',
-  'src/gpu/provider.js',
-  'src/gpu/server.js',
-  'src/gpu/registry.js',
-  'src/gpu/run.js',
-  'src/mimo/provider.js',
-  'src/mimo/server.js',
-  'src/worker/entry.js',
-  'ime/helper/entry.js',
+/** Shared files that must exist under `<appDir>` in every packaged IME payload. */
+export const REQUIRED_IME_SHARED_FILES = [
+  'ime/settings-web/index.html',
+  'ime/settings-web/app.js',
+  'ime/settings-web/style.css',
+  'ime/shared/ui-spec.json',
   'runtime/assets.json',
 ]
 
-export async function resolvePackageDirectory(name, fromDirectory) {
-  let directory = fromDirectory
-  for (;;) {
-    const candidate = join(directory, 'node_modules', name)
-    if (existsSync(candidate)) return await realpath(candidate)
-    const parent = dirname(directory)
-    if (parent === directory) throw new Error(`cannot resolve runtime package ${name} from ${fromDirectory}`)
-    directory = parent
-  }
+/** Platform-specific shared library names expected next to the native binaries. */
+export const NATIVE_LIBRARIES = {
+  linux: ['libsherpa-onnx-c-api.so', 'libonnxruntime.so'],
+  darwin: ['libsherpa-onnx-c-api.dylib', 'libonnxruntime.dylib'],
+  win32: ['sherpa-onnx-c-api.dll', 'onnxruntime.dll'],
+}
+
+/** Native executable names for a platform, matching the Rust bin target names. */
+export function nativeBinaryNames(platform) {
+  const suffix = platform === 'win32' ? '.exe' : ''
+  return { helper: `dsh-speech-ime-helper${suffix}`, engine: `dsh-speech-engine${suffix}` }
+}
+
+/** Shared library names for a platform; throws for an unsupported platform. */
+export function nativeLibraryNames(platform) {
+  const names = NATIVE_LIBRARIES[platform]
+  if (names === undefined) throw new Error(`unsupported native library platform ${platform}`)
+  return names
 }
 
 /**
- * Copy the full production dependency closure for `names` into `<targetAppDir>/node_modules`.
+ * Resolve the directory holding the sherpa-onnx C API and ONNX Runtime libraries.
+ * Candidates are tried in order; the error names the platform and the missing files.
  */
-export async function copyPackageClosure(targetAppDir, repoRoot, names = DEFAULT_RUNTIME_PACKAGES) {
-  const target = join(targetAppDir, 'node_modules')
-  const seen = new Set()
-  const missing = []
-  const visit = async (name, fromDirectory, optional) => {
-    if (seen.has(name)) return
-    let source
-    try {
-      source = await resolvePackageDirectory(name, fromDirectory)
-    } catch (error) {
-      if (optional) {
-        missing.push(name)
-        return
-      }
-      throw error
-    }
-    seen.add(name)
-    const destination = join(target, ...name.split('/'))
-    await mkdir(dirname(destination), { recursive: true })
-    await cp(source, destination, {
-      recursive: true,
-      dereference: true,
-      filter: (path) => !relative(source, path).split(/[\\/]/).includes('node_modules'),
-    })
-    const manifest = JSON.parse(await readFile(join(source, 'package.json'), 'utf8'))
-    for (const dependency of Object.keys(manifest.dependencies ?? {})) {
-      await visit(dependency, source, false)
-    }
-    for (const dependency of Object.keys(manifest.optionalDependencies ?? {})) {
-      await visit(dependency, source, true)
-    }
+export function resolveNativeLibraryDir(platform, candidates) {
+  const names = nativeLibraryNames(platform)
+  for (const candidate of candidates) {
+    if (candidate === undefined || candidate === null || candidate === '') continue
+    if (names.every((name) => existsSync(join(candidate, name)))) return candidate
   }
-  for (const name of names) await visit(name, repoRoot, false)
-  return { packages: [...seen].sort(), missing }
+  throw new Error(
+    `could not find ${names.join(' and ')} for ${platform}; `
+    + 'pass --lib-dir <dir> or set DSH_SHERPA_LIB_DIR',
+  )
 }
 
-/** Remove stale compiled `ime/dist/imelib` output before a fresh `pnpm build:ime`. */
-export async function cleanImelib(repoRoot) {
-  await rm(join(repoRoot, 'ime', 'dist', 'imelib'), { recursive: true, force: true })
+/** Copy the sherpa-onnx and ONNX Runtime shared libraries next to the native binaries. */
+export async function copyNativeLibraries(targetDir, sourceDir, platform) {
+  await mkdir(targetDir, { recursive: true })
+  for (const name of nativeLibraryNames(platform)) {
+    const source = join(sourceDir, name)
+    if (!existsSync(source)) throw new Error(`missing native library ${source}`)
+    await cp(source, join(targetDir, name), { dereference: true })
+  }
+}
+
+/** Copy one cargo-built native binary into the payload and fail loudly when it is absent. */
+export async function stageNativeBinary(source, targetDir, name) {
+  if (!existsSync(source)) throw new Error(`missing native binary ${source}; run cargo build first`)
+  await mkdir(targetDir, { recursive: true })
+  await cp(source, join(targetDir, name), { dereference: true })
 }
 
 /**
- * Copy shared JS helper output, Web settings center, UI spec, runtime manifest, and docs into
- * `<appDir>`, then validate that every required engine entry file is present.
+ * Copy shared Web settings assets, UI spec, runtime manifest, license documents and (on macOS)
+ * the Bluetooth profile into `<appDir>`, then validate every required file is present. The macOS
+ * profile lands in `profiles/` because the helper resolves it next to its own executable.
  */
 export async function stageCommonImePayload(appDir, repoRoot, options = {}) {
-  const { includeDarwinProfiles = false, extraRequiredLibFiles = [] } = options
+  const { includeDarwinProfiles = false, extraRequiredFiles = [] } = options
   await mkdir(appDir, { recursive: true })
-  await cp(join(repoRoot, 'ime', 'dist', 'imelib'), join(appDir, 'lib'), { recursive: true, dereference: true })
-
-  // Compiled src/runtime/assets.js resolves ../../runtime/assets.json, which lands at
-  // app/lib/runtime/assets.json in the installed layout (not app/runtime/assets.json).
-  await mkdir(join(appDir, 'lib', 'runtime'), { recursive: true })
-  await cp(join(repoRoot, 'runtime', 'assets.json'), join(appDir, 'lib', 'runtime', 'assets.json'))
-  await cp(join(repoRoot, 'runtime'), join(appDir, 'runtime'), { recursive: true, dereference: true })
-
-  // Ship the unified Web settings center and canonical UI spec JSON.
-  await cp(join(repoRoot, 'ime', 'settings-web'), join(appDir, 'ime', 'settings-web'), { recursive: true, dereference: true })
+  await cp(join(repoRoot, 'ime', 'settings-web'), join(appDir, 'ime', 'settings-web'), {
+    recursive: true,
+    dereference: true,
+  })
   await mkdir(join(appDir, 'ime', 'shared'), { recursive: true })
   await cp(join(repoRoot, 'ime', 'shared', 'ui-spec.json'), join(appDir, 'ime', 'shared', 'ui-spec.json'))
-  await mkdir(join(appDir, 'lib', 'ime', 'shared'), { recursive: true })
-  await cp(join(repoRoot, 'ime', 'shared', 'ui-spec.json'), join(appDir, 'lib', 'ime', 'shared', 'ui-spec.json'))
-
-  // Only bundle macOS Bluetooth logging `.mobileconfig` on macOS.
-  if (includeDarwinProfiles) {
-    await cp(
-      join(repoRoot, 'ime', 'remote', 'host', 'platform', 'darwin', 'profiles'),
-      join(appDir, 'lib', 'ime', 'remote', 'host', 'platform', 'darwin', 'profiles'),
-      { recursive: true, dereference: true },
-    )
-  }
-
-  await cp(join(repoRoot, 'package.json'), join(appDir, 'package.json'))
-  for (const doc of ['LICENSE', 'NOTICE', 'THIRD_PARTY_NOTICES.md', 'README.md']) {
+  await mkdir(join(appDir, 'runtime'), { recursive: true })
+  await cp(join(repoRoot, 'runtime', 'assets.json'), join(appDir, 'runtime', 'assets.json'))
+  for (const doc of ['LICENSE', 'NOTICE', 'THIRD_PARTY_NOTICES.md']) {
     if (existsSync(join(repoRoot, doc))) await cp(join(repoRoot, doc), join(appDir, doc))
   }
-
-  const required = [...REQUIRED_IME_ENGINE_FILES, ...extraRequiredLibFiles]
+  if (includeDarwinProfiles) {
+    await mkdir(join(appDir, 'profiles'), { recursive: true })
+    await cp(
+      join(repoRoot, 'ime', 'remote', 'host', 'platform', 'darwin', 'profiles', 'bluetooth-logging.mobileconfig'),
+      join(appDir, 'profiles', 'bluetooth-logging.mobileconfig'),
+    )
+  }
+  const required = [...REQUIRED_IME_SHARED_FILES, ...extraRequiredFiles]
   for (const rel of required) {
-    if (!existsSync(join(appDir, 'lib', rel))) {
-      throw new Error(`incomplete IME payload: missing app/lib/${rel}`)
-    }
+    if (!existsSync(join(appDir, rel))) throw new Error(`incomplete IME payload: missing ${rel}`)
   }
 }

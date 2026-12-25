@@ -1,33 +1,44 @@
 #!/usr/bin/env node
 /**
- * Build the macOS InputMethodKit payload: IMK app + Node helper + native bridges.
+ * Build the macOS InputMethodKit payload: IMK app + native Rust IME helper/engine + native bridges.
  *
  * This is a staging builder, not an installer. It writes a normal `.app` bundle
  * under `ime/dist/macos/DSH Speech IME.app`; the user copies it to
  * `~/Library/Input Methods` (or `/Library/Input Methods`) themselves.
  *
  * The default is the host architecture, so an Intel Mac produces x86_64 and an
- * Apple Silicon Mac produces arm64. `--universal` builds the Swift slices for
- * both and requires explicit x64/arm64 Node runtimes (the Node runtime is the
- * piece that cannot be synthesised from one architecture). Node modules for the
- * other architecture must also be present if it is to run there.
+ * Apple Silicon Mac produces arm64. `--universal` builds both Swift and Rust slices
+ * and merges them with `lipo`; the sherpa-onnx/ONNX Runtime dylibs for each slice come
+ * from `--lib-dir-x64`/`--lib-dir-arm64` (or DSH_SHERPA_LIB_DIR_X64/ARM64). The bundle
+ * carries no interpreter runtime and no bundled dependency closure.
  */
-import { cp, mkdir, mkdtemp, readdir, realpath, rm, writeFile } from 'node:fs/promises'
+import { cp, mkdir, mkdtemp, readdir, rm, writeFile } from 'node:fs/promises'
 import { existsSync } from 'node:fs'
 import { execFileSync, spawnSync } from 'node:child_process'
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { normalizeTreeModes } from './scripts/package-modes.mjs'
-import { cleanImelib, copyPackageClosure, stageCommonImePayload } from './scripts/package-common.mjs'
+import {
+  copyNativeLibraries,
+  nativeBinaryNames,
+  nativeLibraryNames,
+  resolveNativeLibraryDir,
+  stageCommonImePayload,
+  stageNativeBinary,
+} from './scripts/package-common.mjs'
 
 const scriptDirectory = dirname(fileURLToPath(import.meta.url))
 const repoRoot = resolve(scriptDirectory, '..')
+const rustRoot = join(repoRoot, 'rust')
 const args = process.argv.slice(2)
 let output = join(scriptDirectory, 'dist', 'macos')
 let skipBuild = false
 let requestedArch
 let universal = false
+let libDir
+let libDirX64
+let libDirArm64
 for (let index = 0; index < args.length; index += 1) {
   if (args[index] === '--output' && args[index + 1] !== undefined) {
     output = resolve(args[index + 1])
@@ -39,6 +50,18 @@ for (let index = 0; index < args.length; index += 1) {
   } else if (args[index] === '--arch' && args[index + 1] !== undefined) {
     requestedArch = args[index + 1]
     index += 1
+  } else if (args[index] === '--lib-dir' && args[index + 1] !== undefined) {
+    libDir = args[index + 1]
+    index += 1
+  } else if (args[index] === '--lib-dir-x64' && args[index + 1] !== undefined) {
+    libDirX64 = args[index + 1]
+    index += 1
+  } else if (args[index] === '--lib-dir-arm64' && args[index + 1] !== undefined) {
+    libDirArm64 = args[index + 1]
+    index += 1
+  } else {
+    console.error(`build-macos-package: unknown argument ${args[index]}`)
+    process.exit(1)
   }
 }
 
@@ -57,6 +80,8 @@ if (requestedArch !== undefined && requestedArch !== 'x64' && requestedArch !== 
 }
 const arch = universal ? 'universal' : (requestedArch ?? hostArch)
 const helperBuildArgs = universal ? ['--universal'] : ['--arch', arch]
+const rustTargets = { x64: 'x86_64-apple-darwin', arm64: 'aarch64-apple-darwin' }
+const rustSlices = universal ? ['x64', 'arm64'] : [arch]
 
 function run(command, argv, options = {}) {
   execFileSync(command, argv, { cwd: repoRoot, stdio: 'inherit', ...options })
@@ -68,8 +93,12 @@ const appDirectory = join(contents, 'Resources', 'app')
 const mainBinary = join(contents, 'MacOS', 'DSH Speech IME')
 
 if (!skipBuild) {
-  await cleanImelib(repoRoot)
-  run('pnpm', ['build:ime'])
+  for (const slice of rustSlices) {
+    run('cargo', [
+      'build', '--release', '--manifest-path', join(rustRoot, 'Cargo.toml'),
+      '--target', rustTargets[slice], '-p', 'dsh-speech-ime-helper', '-p', 'dsh-speech-engine',
+    ])
+  }
 }
 await rm(appBundle, { recursive: true, force: true })
 await mkdir(join(contents, 'MacOS'), { recursive: true })
@@ -156,36 +185,42 @@ for (const expected of [
     throw new Error(`macOS input source icon is not the expected 22x16 pt 8-bit alpha TIFF: missing ${expected}`)
   }
 }
-await stageCommonImePayload(appDirectory, repoRoot, {
-  includeDarwinProfiles: true,
-  extraRequiredLibFiles: ['ime/remote/host/platform/darwin/profiles/bluetooth-logging.mobileconfig'],
-})
+await stageCommonImePayload(appDirectory, repoRoot, { includeDarwinProfiles: true })
 
-let nodeRuntime
-if (arch === 'universal') {
-  const x64 = process.env.DSH_SPEECH_IME_NODE_X64?.trim()
-  const arm64 = process.env.DSH_SPEECH_IME_NODE_ARM64?.trim()
-  if (x64 === undefined || x64.length === 0 || arm64 === undefined || arm64.length === 0) {
-    throw new Error('--universal needs both DSH_SPEECH_IME_NODE_X64 and DSH_SPEECH_IME_NODE_ARM64 (paths to Node runtimes)')
+const binaries = nativeBinaryNames('darwin')
+if (universal) {
+  const scratch = await mkdtemp(join(tmpdir(), 'dsh-macos-rust-'))
+  try {
+    for (const name of [binaries.helper, binaries.engine]) {
+      const x64 = join(scratch, `${name}-x86_64`)
+      const arm64 = join(scratch, `${name}-arm64`)
+      await cp(join(rustRoot, 'target', rustTargets.x64, 'release', name), x64)
+      await cp(join(rustRoot, 'target', rustTargets.arm64, 'release', name), arm64)
+      run('xcrun', ['lipo', '-create', '-output', join(appDirectory, name), x64, arm64])
+    }
+  } finally {
+    await rm(scratch, { recursive: true, force: true })
   }
-  if (!existsSync(x64) || !existsSync(arm64)) {
-    throw new Error('DSH_SPEECH_IME_NODE_X64/ARM64 must point at existing Node binaries')
-  }
-  await cp(await realpath(x64), join(appDirectory, 'node-x64'), { dereference: true })
-  await cp(await realpath(arm64), join(appDirectory, 'node-arm64'), { dereference: true })
-  nodeRuntime = { x64: await realpath(x64), arm64: await realpath(arm64) }
 } else {
-  const nodeSource = process.env.DSH_SPEECH_IME_NODE_BIN?.trim() || process.execPath
-  if (!existsSync(nodeSource)) throw new Error(`Node runtime not found at ${nodeSource}`)
-  if (requestedArch !== undefined && requestedArch !== hostArch) {
-    throw new Error(`--arch ${requestedArch} on a ${hostArch} host needs DSH_SPEECH_IME_NODE_BIN pointing at a matching Node runtime`)
+  for (const name of [binaries.helper, binaries.engine]) {
+    await stageNativeBinary(join(rustRoot, 'target', rustTargets[arch], 'release', name), appDirectory, name)
   }
-  const resolvedNode = await realpath(nodeSource)
-  await cp(resolvedNode, join(appDirectory, 'node'), { dereference: true })
-  nodeRuntime = resolvedNode
 }
 
-const closure = await copyPackageClosure(appDirectory, repoRoot)
+const libraries = nativeLibraryNames('darwin')
+if (universal) {
+  const env = process.env
+  const x64Dir = resolveNativeLibraryDir('darwin', [libDirX64, env.DSH_SHERPA_LIB_DIR_X64?.trim(), libDir, env.DSH_SHERPA_LIB_DIR?.trim()])
+  const arm64Dir = resolveNativeLibraryDir('darwin', [libDirArm64, env.DSH_SHERPA_LIB_DIR_ARM64?.trim(), libDir, env.DSH_SHERPA_LIB_DIR?.trim()])
+  for (const name of libraries) {
+    run('xcrun', ['lipo', '-create', '-output', join(appDirectory, name), join(x64Dir, name), join(arm64Dir, name)])
+  }
+} else {
+  const env = process.env
+  const libraryDir = resolveNativeLibraryDir('darwin', [libDir, env.DSH_SHERPA_LIB_DIR?.trim(), join(repoRoot, 'bin', `darwin-${arch}`)])
+  await copyNativeLibraries(appDirectory, libraryDir, 'darwin')
+}
+
 const remoteHelper = join(repoRoot, 'build', 'darwin', 'g9n9n-helper')
 if (!existsSync(remoteHelper)) {
   throw new Error(`the macOS remote helper was not built at ${remoteHelper}`)
@@ -202,13 +237,13 @@ const signIdentity = configuredIdentity !== undefined && configuredIdentity.leng
 const bundleIdentifier = execFileSync('plutil', [
   '-extract', 'CFBundleIdentifier', 'raw', '-o', '-', join(contents, 'Info.plist'),
 ], { encoding: 'utf8' }).trim()
-// Sign every nested executable before the bundle itself: the bundle seal
+// Sign every nested executable and dylib before the bundle itself: the bundle seal
 // records the child signatures, so signing children afterwards breaks it.
 const nestedBinaries = [
   join(appDirectory, 'build', 'darwin', 'g9n9n-helper'),
-  ...(arch === 'universal'
-    ? [join(appDirectory, 'node-x64'), join(appDirectory, 'node-arm64')]
-    : [join(appDirectory, 'node')]),
+  join(appDirectory, binaries.helper),
+  join(appDirectory, binaries.engine),
+  ...libraries.map(name => join(appDirectory, name)),
 ]
 for (const binary of nestedBinaries) {
   if (!existsSync(binary)) continue
@@ -240,10 +275,11 @@ await writeFile(join(output, 'manifest.json'), `${JSON.stringify({
   architecture: arch,
   hostArchitecture: hostArch,
   swiftSlices: arch === 'universal' ? ['x86_64', 'arm64'] : [arch === 'x64' ? 'x86_64' : 'arm64'],
-  nodeRuntime,
+  rustSlices: rustSlices.map(slice => rustTargets[slice]),
+  helper: binaries.helper,
+  engine: binaries.engine,
+  libraries: [...libraries],
   remoteHelper: 'build/darwin/g9n9n-helper',
-  runtimePackages: closure.packages,
-  missingOptionalPackages: closure.missing,
   signed: true,
   signingIdentity: signIdentity === '-' ? 'adhoc' : 'configured',
   files: [
@@ -253,18 +289,16 @@ await writeFile(join(output, 'manifest.json'), `${JSON.stringify({
     'Contents/Resources/zh-Hans.lproj/InfoPlist.strings',
     'Contents/Resources/zh_CN.lproj/InfoPlist.strings',
     'Contents/Resources/en.lproj/InfoPlist.strings',
-    ...(arch === 'universal'
-      ? ['Contents/Resources/app/node-x64', 'Contents/Resources/app/node-arm64']
-      : ['Contents/Resources/app/node']),
-    'Contents/Resources/app/lib/ime/helper/entry.js',
-    'Contents/Resources/app/ime/shared/ui-spec.json',
+    `Contents/Resources/app/${binaries.helper}`,
+    `Contents/Resources/app/${binaries.engine}`,
+    ...libraries.map(name => `Contents/Resources/app/${name}`),
+    'Contents/Resources/app/profiles/bluetooth-logging.mobileconfig',
     'Contents/Resources/app/ime/settings-web/index.html',
+    'Contents/Resources/app/ime/shared/ui-spec.json',
     'Contents/Resources/app/runtime/assets.json',
     'Contents/Resources/app/build/darwin/g9n9n-helper',
   ],
 }, null, 2)}\n`, 'utf8')
 process.stdout.write(`macOS IME payload written to ${appBundle}\n`)
 process.stdout.write(`Architecture: ${arch}\n`)
-process.stdout.write(`Runtime packages: ${closure.packages.join(', ')}\n`)
-if (closure.missing.length > 0) process.stdout.write(`Optional packages not present on this host: ${closure.missing.join(', ')}\n`)
 process.stdout.write('Install with: cp -R "ime/dist/macos/DSH Speech IME.app" ~/Library/Input\\ Methods/ (then log out and back in)\n')

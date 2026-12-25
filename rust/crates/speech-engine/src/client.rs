@@ -403,8 +403,27 @@ impl EngineClient {
             .binary_path
             .clone()
             .or_else(|| std::env::var_os("DSH_SPEECH_ENGINE_BIN").map(PathBuf::from))
-            .or_else(|| std::env::current_exe().ok())
-            .unwrap_or_else(|| PathBuf::from("dsh-speech-engine"));
+            .or_else(|| {
+                let exe = std::env::current_exe().ok()?;
+                let resolved = std::fs::canonicalize(&exe).unwrap_or(exe);
+                let name = if cfg!(windows) {
+                    "dsh-speech-engine.exe"
+                } else {
+                    "dsh-speech-engine"
+                };
+                if resolved.file_name().is_some_and(|file| file == name) {
+                    return Some(resolved);
+                }
+                let sibling = resolved.parent()?.join(name);
+                sibling.is_file().then_some(sibling)
+            })
+            .unwrap_or_else(|| {
+                PathBuf::from(if cfg!(windows) {
+                    "dsh-speech-engine.exe"
+                } else {
+                    "dsh-speech-engine"
+                })
+            });
         let mut child = spawn_backend(&binary, &self.data_root, &self.provider_id);
         let mut last_spawn = Instant::now();
         let deadline = Instant::now() + Duration::from_millis(self.start_timeout_ms);

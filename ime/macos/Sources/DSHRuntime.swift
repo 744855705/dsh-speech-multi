@@ -6,7 +6,7 @@ import Foundation
 
 /// Process-wide state for the InputMethodKit server and its native UI.
 ///
-/// The IMK executable owns the Node helper process, the control-socket clients,
+/// The IMK executable owns the native helper process, the control-socket clients,
 /// the menu-bar item, the floating microphone, the HUD, the global hotkey tap and
 /// the currently active IMK controller. There is one instance because the system
 /// owns the input-method process; this code adds no instance lock.
@@ -174,21 +174,9 @@ final class DSHRuntime: NSObject {
         return Bundle.main.resourceURL?.appendingPathComponent("app", isDirectory: true)
     }
 
-    private func nodeExecutable(in app: URL) -> URL? {
-        #if arch(arm64)
-        let preferred = "node-arm64"
-        #else
-        let preferred = "node-x64"
-        #endif
-        let candidates = [
-            app.appendingPathComponent(preferred),
-            app.appendingPathComponent("node"),
-        ]
-        return candidates.first { fileManager.isExecutableFile(atPath: $0.path) }
-    }
-
-    private var helperEntry: URL? {
-        appDirectory?.appendingPathComponent("lib/ime/helper/entry.js")
+    private func helperExecutable(in app: URL) -> URL? {
+        let candidate = app.appendingPathComponent("dsh-speech-ime-helper")
+        return fileManager.isExecutableFile(atPath: candidate.path) ? candidate : nil
     }
 
     // MARK: - Lifecycle
@@ -306,13 +294,13 @@ final class DSHRuntime: NSObject {
     // MARK: - Settings and permissions
 
     func openSettings() {
-        guard let app = appDirectory, let node = nodeExecutable(in: app), let entry = helperEntry else {
+        guard let app = appDirectory, let helper = helperExecutable(in: app) else {
             NSLog("DSH Speech IME: helper resources are missing; cannot open settings")
             return
         }
         let process = Process()
-        process.executableURL = node
-        process.arguments = [entry.path, "settings-web"]
+        process.executableURL = helper
+        process.arguments = ["settings-web"]
         process.environment = helperEnvironment()
         DispatchQueue.global(qos: .utility).async {
             do {
@@ -455,15 +443,21 @@ final class DSHRuntime: NSObject {
 
     private func helperEnvironment() -> [String: String] {
         var environment = ProcessInfo.processInfo.environment
-        // The Node helper resolves DSH_SPEECH_IME_APP_SUPPORT first and appends
+        // The native helper resolves DSH_SPEECH_IME_APP_SUPPORT first and appends
         // `dsh-speech-ime`, so pin it to the same base this process resolved:
-        // Swift and Node then agree whether XDG_CONFIG_HOME or the override wins.
+        // Swift and the helper then agree whether XDG_CONFIG_HOME or the override wins.
         environment["DSH_SPEECH_IME_APP_SUPPORT"] = applicationSupportBase.path
         environment["DSH_SPEECH_IME_SOCKET"] = socketPath
         let executable = Bundle.main.executablePath ?? CommandLine.arguments[0]
         environment["DSH_SPEECH_IME_RECORDER"] = executable
         environment["DSH_SPEECH_IME_RECORDER_KIND"] = "macos"
         environment["DSH_SPEECH_IME_MACOS_HELPER"] = executable
+        // The helper resolves its engine through DSH_SPEECH_ENGINE_BIN; without it the
+        // engine client falls back to the helper executable itself.
+        if let app = appDirectory {
+            environment["DSH_SPEECH_ENGINE_BIN"] = app.appendingPathComponent("dsh-speech-engine").path
+            environment["G9N9N_HELPER_PATH"] = app.appendingPathComponent("build/darwin/g9n9n-helper").path
+        }
         return environment
     }
 
@@ -505,14 +499,14 @@ final class DSHRuntime: NSObject {
         if stopping || client != nil { return }
         if let process = helperProcess, process.isRunning { return }
         if !force, Date() < nextHelperAttempt { return }
-        guard let app = appDirectory, let node = nodeExecutable(in: app), let entry = helperEntry else {
+        guard let app = appDirectory, let helper = helperExecutable(in: app) else {
             NSLog("DSH Speech IME: helper resources are missing in %@", appDirectory?.path ?? "(none)")
             scheduleRetry()
             return
         }
         let process = Process()
-        process.executableURL = node
-        process.arguments = [entry.path, "serve"]
+        process.executableURL = helper
+        process.arguments = ["serve"]
         process.currentDirectoryURL = app
         process.environment = helperEnvironment()
         openLogFile()
@@ -529,7 +523,7 @@ final class DSHRuntime: NSObject {
         do {
             try process.run()
             helperProcess = process
-            NSLog("DSH Speech IME: started helper %@ %@", node.path, entry.path)
+            NSLog("DSH Speech IME: started helper %@", helper.path)
         } catch {
             NSLog("DSH Speech IME: could not start helper: %@", error.localizedDescription)
             scheduleRetry()

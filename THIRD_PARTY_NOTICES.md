@@ -57,15 +57,21 @@ MiMo-V2.5-ASR 的 Hugging Face 模型卡（下载日期 2026-12-16，文本见 `
 | `punctuation.tar.zst` | FireRedPunc | [FireRedTeam/FireRedASR2S](https://huggingface.co/FireRedTeam/FireRedASR2S) | 标点模型 | Apache-2.0 | **已修改**：权重由 fp32 转换为 fp16 |
 | `punctuation.tar.zst` | CT-Transformer 标点 | FunASR 系列，经 sherpa-onnx 发布 | int8 | Apache-2.0 | 未修改 |
 
-## 运行时依赖
+## 运行时与随包原生组件
 
-以下依赖**不随本仓库分发**，由插件 `package.json` 声明并从 npm 安装：
+插件与三端输入法的语音引擎已统一为 Rust 单一技术栈；Node 时代的
+`sherpa-onnx-node` / `onnxruntime-node` / `@huggingface/tokenizers` 运行时依赖
+已全部移除。当前分发与依赖如下：
 
-| 依赖 | 许可证 |
-|---|---|
-| `sherpa-onnx-node` | Apache-2.0 |
-| `onnxruntime-node` | MIT |
-| `@huggingface/tokenizers` | Apache-2.0 |
+| 组件 | 版本 | 许可证 | 分发方式 |
+|---|---|---|---|
+| sherpa-onnx C API（`libsherpa-onnx-c-api.so` / `.dylib` / `sherpa-onnx-c-api.dll`） | 1.13.8 | Apache-2.0 | 随三端 IME 与 DSH 插件二进制分发 |
+| ONNX Runtime（`libonnxruntime.so` / `.dylib` / `onnxruntime.dll`） | sherpa-onnx 1.13.8 随附 | MIT | 随三端 IME 与 DSH 插件二进制分发 |
+| Rust crates（`rust/Cargo.lock` 锁定） | 见 lockfile | 以各 crate 声明为准（以 MIT / Apache-2.0 为主，另有 BSD-3-Clause、ISC 等） | 静态编入 `dsh-speech-engine` / `dsh-speech-ime-helper` |
+| `@deepseek-ai/schemastery` | ^3.19.0 | Apache-2.0 | 由插件 `package.json` 声明并从 npm 安装 |
+
+三端 IME（Linux fcitx5 addon、Windows 托盘/TSF、macOS InputMethodKit app）不再内嵌
+`node` / `node.exe` / `node_modules`，其运行时只有原生 Rust 二进制与上表动态库。
 
 ## 免责声明
 
@@ -73,11 +79,13 @@ MiMo-V2.5-ASR 的 Hugging Face 模型卡（下载日期 2026-12-16，文本见 `
 
 ## G9N9N remote controller host code
 
-`ime/remote/host/` and `ime/remote/shared/` contain code adapted from
+`rust/crates/ime-remote/` contains code adapted from
 [`dsh-g9n9n-remote`](https://github.com/744855705/dsh-g9n9n-remote) version `0.3.0-rc.4.0.1` (commit `dbae54a`;
 macOS remote identity/isolation changes synced from commit `4e41526`),
 licensed under the Apache License, Version 2.0 (Copyright 2026 744855705). The adapted copy keeps
 the device protocol, platform transports, voice/key sessions and settings-page geometry; the DSH
-client routes, DOM key actions and official-speech transcriber are not included. It is packaged
+client routes, DOM key actions and official-speech transcriber are not included. The preserved
+native remote helper sources live under `ime/remote/host/platform/{win32,darwin}/helper/` and
+the macOS Bluetooth profile under `ime/remote/host/platform/darwin/profiles/`. It is packaged
 with the system IME, not with the DSH speech plugin. The source note is repeated in
 `ime/remote/NOTICE.md`.
