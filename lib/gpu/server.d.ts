@@ -1,4 +1,5 @@
 import type { GpuFilePaths } from './files.ts';
+import { type GpuInferenceProtocol } from './spec.ts';
 import type { ServerTuning } from './platform.ts';
 /** Where a resident server listens. */
 export interface ServerOptions {
@@ -6,6 +7,8 @@ export interface ServerOptions {
     readonly binary: string;
     /** Model and audio tower. */
     readonly files: GpuFilePaths;
+    /** Wire protocol the runtime serves; omitted keeps the Qwen3 completion path. */
+    readonly protocol?: GpuInferenceProtocol | undefined;
     /** CPU threads for the audio tower and prompt work. */
     readonly threads: number;
     /** Library path the runtime needs; supplied by the caller, which knows the platform. */
@@ -60,6 +63,8 @@ export declare class LlamaServer {
     private marker;
     private tail;
     constructor(options: ServerOptions);
+    /** The protocol this server speaks; callers that predate Cohere keep the Qwen3 path. */
+    private get protocol();
     /** @returns the port it listens on, when running. */
     get port(): number | undefined;
     /** @returns the process id, when running. */
@@ -86,7 +91,7 @@ export declare class LlamaServer {
      * @returns the transcript.
      * @throws when the server is not running or answers with an error.
      */
-    transcribe(audio: Uint8Array, signal: AbortSignal, maxTokens?: number, hotwords?: readonly string[]): Promise<string>;
+    transcribe(audio: Uint8Array, signal: AbortSignal, maxTokens?: number, hotwords?: readonly string[], language?: string | undefined): Promise<string>;
     /**
      * Send one minimal completion, purely to keep the device busy.
      *

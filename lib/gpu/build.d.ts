@@ -4,7 +4,7 @@ import type { DownloadProgress } from '../runtime/download.ts';
 import { type GpuBackend } from './backend.ts';
 import { type PlatformProfile } from './platform.ts';
 /** Pinned runtime source, published beside the models. */
-export declare const LLAMA_SOURCE_ARCHIVE = "llama.cpp-1.1.0.zip";
+export declare const LLAMA_SOURCE_ARCHIVE = "llama.cpp-1.2.0.zip";
 /**
  * Version of the pinned runtime, taken from the archive name.
  *

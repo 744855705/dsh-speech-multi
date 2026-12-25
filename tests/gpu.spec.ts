@@ -32,9 +32,12 @@ import { loadManifest } from '../src/runtime/assets.ts'
 const GB = 1_000_000_000
 
 describe('gpu model set', () => {
-  it('offers four models, the largest first', () => {
+  it('offers every model, the largest first', () => {
     expect(GPU_MODELS.map((spec) => spec.id)).toEqual([
+      'multi-gpu-cohere2-bf16',
       'multi-gpu-qwen3-1.7b-bf16',
+      'multi-gpu-cohere2-q8',
+      'multi-gpu-cohere2-q4',
       'multi-gpu-qwen3-1.7b-q8',
       'multi-gpu-qwen3-06b-bf16',
       'multi-gpu-qwen3-06b-q8',
@@ -64,14 +67,18 @@ describe('gpu model set', () => {
 
 describe('runnableGpuModels', () => {
   it('offers only what fits', () => {
-    expect(runnableGpuModels(2.0 * GB)).toEqual([])
-    expect(runnableGpuModels(2.2 * GB).map((spec) => spec.id)).toEqual(['multi-gpu-qwen3-06b-q8'])
+    expect(runnableGpuModels(0.9 * GB)).toEqual([])
+    expect(runnableGpuModels(2.1 * GB).map((spec) => spec.id)).toEqual([
+      'multi-gpu-qwen3-06b-q8',
+    ])
     expect(runnableGpuModels(4 * GB).map((spec) => spec.id)).toEqual([
+      'multi-gpu-cohere2-q8',
+      'multi-gpu-cohere2-q4',
       'multi-gpu-qwen3-1.7b-q8',
       'multi-gpu-qwen3-06b-bf16',
       'multi-gpu-qwen3-06b-q8',
     ])
-    expect(runnableGpuModels(24 * GB)).toHaveLength(4)
+    expect(runnableGpuModels(24 * GB)).toHaveLength(7)
   })
 
   it('keeps the precision choice when both fit', () => {
@@ -714,7 +721,11 @@ describe('server ledger', () => {
       })
       const pid = child.pid
       if (pid === undefined) throw new Error('spawn returned no pid')
-      expect(looksLikeOurServer({ pid, port: 31000, providerId: 'multi-mimo-q8' }, '/tmp/root')).toBe(true)
+      // The kernel may briefly expose the parent's command line before execve replaces it.
+      await expect.poll(
+        () => looksLikeOurServer({ pid, port: 31000, providerId: 'multi-mimo-q8' }, '/tmp/root'),
+        { timeout: 2_000 },
+      ).toBe(true)
       // A llama.cpp provider record must not match a CrispASR command line.
       expect(looksLikeOurServer({ pid, port: 31000, providerId: 'multi-gpu-qwen3-06b-q8' }, '/tmp/root')).toBe(false)
     } finally {
@@ -866,8 +877,15 @@ describe('macOS detection', () => {
   it('offers what a four gigabyte card can hold, leaving a tenth aside', () => {
     const chosen = pickDiscreteDevice(parseMacDevices(intelMac, false) ?? [])
     const offered = runnableGpuModels(chosen?.vramBytes ?? 0).map((spec) => spec.id)
-    // 4 GiB minus a tenth is 3.87 GB, which clears the 1.7B Q8 (3.12 GB) but not the BF16 tower.
-    expect(offered).toEqual(['multi-gpu-qwen3-1.7b-q8', 'multi-gpu-qwen3-06b-bf16', 'multi-gpu-qwen3-06b-q8'])
+    // 4 GiB minus a tenth is 3.87 GB, which clears Cohere Q8/Q4 (3.36/3.34 GB), the 1.7B Q8
+    // (3.12 GB) and both 0.6B models, but not Cohere BF16 (5.40 GB) or the 1.7B BF16 tower (4.63 GB).
+    expect(offered).toEqual([
+      'multi-gpu-cohere2-q8',
+      'multi-gpu-cohere2-q4',
+      'multi-gpu-qwen3-1.7b-q8',
+      'multi-gpu-qwen3-06b-bf16',
+      'multi-gpu-qwen3-06b-q8',
+    ])
   })
 
   it('keeps the GPU on Apple Silicon, where sharing memory is the design', () => {
@@ -898,7 +916,7 @@ describe('source adoption', () => {
     // preparation failed with ENOENT before compiling anything.
     const root = await mkdtemp(join(tmpdir(), 'adopt-flat-'))
     created.push(root)
-    const source = join(root, 'llama.cpp-1.1.0')
+    const source = join(root, 'llama.cpp-1.2.0')
     await mkdir(source, { recursive: true })
     await writeFile(join(source, 'CMakeLists.txt'), 'project(llama)')
 
@@ -910,11 +928,11 @@ describe('source adoption', () => {
   it('still moves a differently named archive directory into place', async () => {
     const root = await mkdtemp(join(tmpdir(), 'adopt-nested-'))
     created.push(root)
-    const archiveDir = join(root, 'llama.cpp-1.1.0-6f5a2c1')
+    const archiveDir = join(root, 'llama.cpp-1.2.0-6f5a2c1')
     await mkdir(archiveDir, { recursive: true })
     await writeFile(join(archiveDir, 'CMakeLists.txt'), 'project(llama)')
 
-    const source = join(root, 'llama.cpp-1.1.0')
+    const source = join(root, 'llama.cpp-1.2.0')
     await adoptSource(root, source)
 
     expect(existsSync(join(source, 'CMakeLists.txt'))).toBe(true)
@@ -926,7 +944,7 @@ describe('source adoption', () => {
     const root = await mkdtemp(join(tmpdir(), 'adopt-none-'))
     created.push(root)
     await mkdir(join(root, 'something'), { recursive: true })
-    await expect(adoptSource(root, join(root, 'llama.cpp-1.1.0'))).rejects.toThrow(/CMakeLists/u)
+    await expect(adoptSource(root, join(root, 'llama.cpp-1.2.0'))).rejects.toThrow(/CMakeLists/u)
   })
 
   it('refuses an archive holding two source trees instead of picking one', async () => {
@@ -936,7 +954,7 @@ describe('source adoption', () => {
       await mkdir(join(root, name), { recursive: true })
       await writeFile(join(root, name, 'CMakeLists.txt'), 'project(llama)')
     }
-    await expect(adoptSource(root, join(root, 'llama.cpp-1.1.0'))).rejects.toThrow(/several/u)
+    await expect(adoptSource(root, join(root, 'llama.cpp-1.2.0'))).rejects.toThrow(/several/u)
   })
 })
 
@@ -1162,7 +1180,7 @@ describe('runtime layout', () => {
 
   it('lists every layout a generator can produce, most likely first', () => {
     const config = Config({ dataRoot: '/data' })
-    const paths = runtimePaths(config, 'hip', 'server').map((path) => path.split('build-1.1.0-hip')[1] ?? path)
+    const paths = runtimePaths(config, 'hip', 'server').map((path) => path.split('build-1.2.0-hip')[1] ?? path)
     expect(paths[0]?.endsWith(join('bin', `llama-server${currentPlatform().executableSuffix}`))).toBe(true)
     // A multi-configuration generator inserts the configuration name on either side of bin.
     expect(paths).toContain(join('/bin/Release', `llama-server${currentPlatform().executableSuffix}`))
@@ -1685,8 +1703,11 @@ describe('device capabilities gating', () => {
     const offered = runnableGpuModels(bytes, { integerDotProduct: false }).map((spec) => spec.id)
     expect(offered).toContain('multi-gpu-qwen3-1.7b-bf16')
     expect(offered).toContain('multi-gpu-qwen3-06b-bf16')
+    expect(offered).toContain('multi-gpu-cohere2-bf16')
     expect(offered).not.toContain('multi-gpu-qwen3-1.7b-q8')
     expect(offered).not.toContain('multi-gpu-qwen3-06b-q8')
+    expect(offered).not.toContain('multi-gpu-cohere2-q8')
+    expect(offered).not.toContain('multi-gpu-cohere2-q4')
   })
 
   it('offers everything when the feature was not reported', () => {
@@ -1703,6 +1724,10 @@ describe('device capabilities gating', () => {
     expect(unsupportedReason(q8, { integerDotProduct: false })).toMatch(/integer dot product/u)
     expect(unsupportedReason(bf16, { integerDotProduct: false })).toBeUndefined()
     expect(unsupportedReason(q8, undefined)).toBeUndefined()
+    const cohereQ8 = GPU_MODELS.find((spec) => spec.id === 'multi-gpu-cohere2-q8')
+    if (cohereQ8 === undefined) throw new Error('catalog changed')
+    expect(unsupportedReason(cohereQ8, { integerDotProduct: false })).toMatch(/integer dot product/u)
+    expect(unsupportedReason(cohereQ8, undefined)).toBeUndefined()
   })
 })
 
@@ -1848,7 +1873,7 @@ describe('opencl backend', () => {
     const root = await mkdtemp(join(tmpdir(), 'keep-'))
     created.push(root)
     const gpu = join(root, 'gpu')
-    const names = GPU_BACKENDS.map((backend) => `build-1.1.0-${backend}`)
+    const names = GPU_BACKENDS.map((backend) => `build-1.2.0-${backend}`)
     for (const name of [...names, 'build-0.9.0-vulkan', 'unrelated']) {
       await mkdir(join(gpu, name), { recursive: true })
     }

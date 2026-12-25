@@ -57,10 +57,61 @@
       "bytes": 966435062,
       "release": "models-v2"
     },
-    "llama.cpp-1.1.0.zip": {
-      "sha256": "7edf799071d399e9c42b96b08d1f9d2fcb82e0413aba137a445206134f6238dc",
-      "bytes": 42247295,
-      "release": "models-v2"
+    "llama.cpp-1.2.0.zip": {
+      "sha256": "83a43532ffdcd7558339159a0428a56aef928fab89f31bb39e0b04a11db6b84a",
+      "bytes": 44050669,
+      "release": "cohere-v1"
+    },
+    "cohere-transcribe-2-bf16.tar.zst": {
+      "sha256": "929d5d0934deb5000bdaa33cf164c18282c3a943b56c7e1d97fa556b2c4829e8",
+      "bytes": 3326895633,
+      "release": "cohere-v1",
+      "parts": [
+        {
+          "name": "cohere-transcribe-2-bf16.tar.zst.part1",
+          "sha256": "efe5cf5c97232b25a2b6dd77d23ffc9e907b54c293a234c36b56e29890c7cf74",
+          "bytes": 1887436800
+        },
+        {
+          "name": "cohere-transcribe-2-bf16.tar.zst.part2",
+          "sha256": "5461aa3aadd0f714f38ebc35700014bef1388ef590702627dc78e27da52e27f9",
+          "bytes": 1439458833
+        }
+      ]
+    },
+    "cohere-transcribe-2-q8_0.tar.zst": {
+      "sha256": "6ebcda5e59289f0c6a47f465bf0d09097fb3cb0e62f93b4fdc6175074a591f43",
+      "bytes": 2178748810,
+      "release": "cohere-v1",
+      "parts": [
+        {
+          "name": "cohere-transcribe-2-q8_0.tar.zst.part1",
+          "sha256": "00bd722c8c58d29add69fbfd795730b5c6c15c22f9f25703b616f325488db84f",
+          "bytes": 1887436800
+        },
+        {
+          "name": "cohere-transcribe-2-q8_0.tar.zst.part2",
+          "sha256": "d16c56f9a92fd199d35b174a04e1394ea33a9784d52c3ca6fedbde3442397954",
+          "bytes": 291312010
+        }
+      ]
+    },
+    "cohere-transcribe-2-q4_k_m.tar.zst": {
+      "sha256": "63980c0ee7dd4e01730ee18feacf698269895424756e9471e1fa9d7e53e6ef38",
+      "bytes": 2116914452,
+      "release": "cohere-v1",
+      "parts": [
+        {
+          "name": "cohere-transcribe-2-q4_k_m.tar.zst.part1",
+          "sha256": "ab5329a201916ba765e3fdaa48872c351f8918a92fb17410cb5f568c34bd4d59",
+          "bytes": 1887436800
+        },
+        {
+          "name": "cohere-transcribe-2-q4_k_m.tar.zst.part2",
+          "sha256": "1943b780930affb85053d4469da7efb6d5fc9d2cbdd7215e6b3693cd8556a4a4",
+          "bytes": 229477652
+        }
+      ]
     },
     "mimo-v2.5-asr-q8_0.tar.zst": {
       "sha256": "70c8df37b67b86425902f5082e6f9bc3c6fb24940dbc10cf7bb4056d9ff150a7",

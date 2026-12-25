@@ -4,8 +4,9 @@ Local speech-to-text providers for DSH, plus a system-level voice input method t
 engine and models. Audio never leaves the machine, and a model is downloaded only when you prepare
 that model.
 
-One decoder runs on the CPU through sherpa-onnx. Four more run on the GPU through a locally built
-llama.cpp, and those appear only on a machine that has a discrete graphics card. Two MiMo providers
+One decoder runs on the CPU through sherpa-onnx. Seven more run on the GPU through a locally built
+llama.cpp 1.2.0 — four Qwen3-ASR models and three Cohere Transcribe 2.0 precisions — and those
+appear only on a machine that has a discrete graphics card. Two MiMo providers
 run through CrispASR's resident GPU server; when no runtime is supplied, the plugin builds the
 pinned CrispASR source on the machine during preparation. Fun-ASR and the CrispASR-backed X-ASR
 providers are kept in the source tree but are hidden from registration.
@@ -31,12 +32,23 @@ The Fun-ASR provider (`multi-funasr`) is kept in the source tree but hidden from
 
 ### On the GPU
 
-| Provider id | Model | Precision |
-|---|---|---|
-| `multi-gpu-qwen3-1.7b-bf16` | Qwen3-ASR 1.7B | BF16 |
-| `multi-gpu-qwen3-1.7b-q8` | Qwen3-ASR 1.7B | Q8_0 |
-| `multi-gpu-qwen3-06b-bf16` | Qwen3-ASR 0.6B | BF16 |
-| `multi-gpu-qwen3-06b-q8` | Qwen3-ASR 0.6B | Q8_0 |
+| Provider id | Model | Precision | GPU memory (required / expected) |
+|---|---|---|---|
+| `multi-gpu-qwen3-1.7b-bf16` | Qwen3-ASR 1.7B | BF16 | 4.63 GB / 5.20 GB |
+| `multi-gpu-qwen3-1.7b-q8` | Qwen3-ASR 1.7B | Q8_0 | 3.12 GB / 3.50 GB |
+| `multi-gpu-qwen3-06b-bf16` | Qwen3-ASR 0.6B | BF16 | 2.53 GB / 2.85 GB |
+| `multi-gpu-qwen3-06b-q8` | Qwen3-ASR 0.6B | Q8_0 | 2.01 GB / 2.20 GB |
+| `multi-gpu-cohere2-bf16` | Cohere Transcribe 2.0 | BF16 | 5.40 GB / 6.26 GB |
+| `multi-gpu-cohere2-q8` | Cohere Transcribe 2.0 | Q8_0 | 3.36 GB / 4.16 GB |
+| `multi-gpu-cohere2-q4` | Cohere Transcribe 2.0 | Q4_K_M | 3.34 GB / 4.14 GB |
+
+All seven providers are served by the pinned **llama.cpp 1.2.0** runtime. The three Cohere
+Transcribe 2.0 providers use its OpenAI-compatible `/v1/audio/transcriptions` endpoint, support 14
+languages plus automatic detection (`auto`, `ar`, `de`, `el`, `en`, `es`, `fr`, `it`,
+`ja`, `ko`, `nl`, `pl`, `pt`, `vi`, `zh`), and do not accept the system-prompt hotword list.
+Recordings longer than 30 s are split at quiet points into ≤30 s windows before decoding and the
+transcripts are joined. Their installed disk footprints are 4.26 GB (BF16), 2.27 GB (Q8_0) and
+2.20 GB (Q4_K_M); Q4_K_M reuses the Q8_0 audio tower.
 
 On an Intel Mac the Metal driver reclaims an idle model after a few seconds, so the next recording
 pays about a second to put the weights back. There the plugin sends the resident server a one-token
@@ -306,7 +318,8 @@ settings page, each native menu, or the installed desktop entry; see `ime/README
 
 `releaseBaseUrl` points at the repository's own release; the shipped value is the project's
 `models-v1` URL. Each asset record's `release` field selects another tag in the same repository
-(`models-v2` for the GPU archives, `mimo-v1` for the MiMo model and source archives).
+(`models-v2` for the Qwen3 GPU archives, `cohere-v1` for the Cohere Transcribe 2.0 models and the
+llama.cpp 1.2.0 source, `mimo-v1` for the MiMo model and source archives).
 
 ### MiMo local files
 
@@ -572,9 +585,11 @@ default.
 - The VAD thresholds are fixed in configuration and are not tuned per microphone.
 - On RADV/RDNA3 the Vulkan MiMo path needs FP16 compute disabled; the plugin sets
   `GGML_VK_DISABLE_F16=1` for the CrispASR server so it returns text instead of an empty transcript.
-- The GPU runtime is built with Metal, HIP, CUDA or Vulkan depending on what the machine has. HIP
-  and Vulkan have been exercised end to end on Linux; Metal and Windows have been verified against
-  recorded tool output and unit tests, not on the machines themselves.
+- The GPU runtime is built with Metal, HIP, CUDA or Vulkan depending on what the machine has.
+  On Linux the HIP build of llama.cpp 1.2.0 has been exercised end to end on an AMD RX 7900 XTX
+  for Qwen3-ASR and all three Cohere Transcribe 2.0 precisions (including 212 s recordings); Metal,
+  CUDA and Windows builds have been verified against recorded tool output and unit tests, not on
+  the machines themselves.
 - The MiMo GGUF files are locally supplied; the plugin does not download them. Without
 - MiMo model archives and CrispASR source zips are downloaded from the `mimo-v1` GitHub release on
   first preparation; local files and `mimoBinary` still take precedence. Without `mimoBinary`, the

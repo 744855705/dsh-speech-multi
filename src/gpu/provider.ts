@@ -20,6 +20,8 @@ import { withDeadline } from '../deadline.ts'
 import { decodeWave } from '../runtime/wav.ts'
 import { checkTranscript, sanitize, trimShortTrailingMarks } from '../health.ts'
 import { mergeHotwords } from '../hotwords.ts'
+import { quietestCut, planBlocks, type Span } from '../chunking.ts'
+import { detectSpeech } from '../vad.ts'
 import { existsSync } from 'node:fs'
 import { LLAMA_SOURCE_ARCHIVE, ensureLlamaBinary, findRuntimeSync, resolveRuntime } from './build.ts'
 import { installedGpuFiles, resolveGpuFiles, type GpuFilePaths } from './files.ts'
@@ -64,8 +66,86 @@ export function progressState(
 /** Longest recording a GPU provider accepts when the tier sets no ceiling. */
 const LONGEST_RECORDING_SECONDS = 300
 
+/**
+ * Longest recording sent in one Cohere transcription request.
+ *
+ * llama.cpp's Cohere audio preprocessor cuts at 35 s with a 5 s search window, and the
+ * encoder-decoder server rejects any request that turns into more than one media chunk. Keeping
+ * each request at or below 30 s leaves the preprocessor a single chunk; longer recordings are
+ * sliced by the provider and their transcripts joined in order.
+ */
+const COHERE_CHUNK_SECONDS = 30
+
+/** Shortest window kept when packing Cohere speech regions. */
+const COHERE_MIN_CHUNK_SECONDS = 10
+
 /** Preparation steps shown while the runtime is built and the model fetched. */
 const STEP_KINDS = ['check', 'model', 'verify', 'load'] as const
+
+/**
+ * Split an over-long Cohere recording into single-media-chunk windows.
+ * @param samples - mono samples.
+ * @param sampleRate - samples per second.
+ * @returns ascending, non-overlapping spans covering the recording.
+ */
+function cohereChunks(samples: Float32Array, sampleRate: number): readonly Span[] {
+  const total = samples.length
+  if (total === 0) return []
+  const cap = Math.floor(COHERE_CHUNK_SECONDS * sampleRate)
+  if (total <= cap) return [{ start: 0, end: total }]
+  return planBlocks({
+    totalSamples: total,
+    sampleRate,
+    segments: detectSpeech(samples, sampleRate),
+    policy: { blockSeconds: COHERE_CHUNK_SECONDS, minBlockSeconds: COHERE_MIN_CHUNK_SECONDS, hardCapSeconds: COHERE_CHUNK_SECONDS },
+    findCut: (from, to) => quietestCut(samples, from, to),
+  })
+}
+
+/**
+ * Encode mono samples as a 16 kHz PCM16 WAV for one segmented request.
+ * @param samples - samples in [-1, 1].
+ * @param sampleRate - samples per second.
+ * @returns a complete RIFF/WAVE file.
+ */
+function encodeWave(samples: Float32Array, sampleRate: number): Uint8Array {
+  const dataBytes = samples.length * 2
+  const buffer = Buffer.alloc(44 + dataBytes)
+  buffer.write('RIFF', 0, 'ascii')
+  buffer.writeUInt32LE(36 + dataBytes, 4)
+  buffer.write('WAVE', 8, 'ascii')
+  buffer.write('fmt ', 12, 'ascii')
+  buffer.writeUInt32LE(16, 16)
+  buffer.writeUInt16LE(1, 20)
+  buffer.writeUInt16LE(1, 22)
+  buffer.writeUInt32LE(sampleRate, 24)
+  buffer.writeUInt32LE(sampleRate * 2, 28)
+  buffer.writeUInt16LE(2, 32)
+  buffer.writeUInt16LE(16, 34)
+  buffer.write('data', 36, 'ascii')
+  buffer.writeUInt32LE(dataBytes, 40)
+  for (let index = 0; index < samples.length; index += 1) {
+    const sample = Math.max(-1, Math.min(1, samples[index] ?? 0))
+    buffer.writeInt16LE(Math.round(sample * 32767), 44 + index * 2)
+  }
+  return new Uint8Array(buffer)
+}
+
+/**
+ * Join chunk transcripts, keeping a word separator only where two Latin words meet.
+ * @param parts - non-empty transcript fragments in recording order.
+ * @returns the combined transcript.
+ */
+function joinChunks(parts: readonly string[]): string {
+  let text = ''
+  for (const part of parts) {
+    const piece = part.trim()
+    if (piece.length === 0) continue
+    if (text.length > 0 && /[A-Za-z0-9]$/u.test(text) && /^[A-Za-z0-9]/u.test(piece)) text += ' '
+    text += piece
+  }
+  return text
+}
 
 /** Info the settings page renders for one GPU model. */
 export function gpuProviderInfo(spec: GpuModelSpec,
@@ -77,7 +157,7 @@ export function gpuProviderInfo(spec: GpuModelSpec,
     // choice stays with the user, who may prefer a slower correct answer to no answer.
     name: reason === undefined ? spec.label : `${spec.label} — ${reason}`,
     location: 'host-local',
-    languages: ['auto', 'zh', 'en'],
+    languages: [...spec.languages],
     setupEstimate: {
       recommendedDiskBytes: spec.recommendedDiskBytes,
       expectedMemoryBytes: spec.expectedMemoryBytes,
@@ -221,13 +301,30 @@ export class GpuProvider implements SpeechPreparation {
     }
     const built = this.config.gpuBinary ?? await resolveRuntime(this.config, this.device.backend, 'server')
     if (built === undefined) throw new Error(`speech-multi could not find a built runtime for ${this.spec.id}`)
-    const requestedHotwords = options?.hotwords ?? (this.config.hotwordsEnabled
-      ? mergeHotwords(this.config.hotwords)
-      : [])
+    // Cohere's transcription endpoint takes no system prompt, so a hotword list never reaches it.
+    const requestedHotwords = !this.spec.supportsHotwords
+      ? []
+      : options?.hotwords ?? (this.config.hotwordsEnabled ? mergeHotwords(this.config.hotwords) : [])
     const call = withDeadline(signal, this.config.inferenceTimeoutMs)
-    const result = await this.run(built, files, input, wave.seconds, call, requestedHotwords)
+    const blocks = this.spec.protocol === 'openai-transcription'
+      ? cohereChunks(wave.samples, wave.sampleRate)
+      : [{ start: 0, end: wave.samples.length }]
+    const started = Date.now()
+    const parts: string[] = []
+    let inferenceSeconds = 0
+    for (const block of blocks) {
+      call.throwIfAborted()
+      const segment = blocks.length === 1
+        ? input
+        : { ...input, audio: encodeWave(wave.samples.subarray(block.start, block.end), wave.sampleRate) }
+      const seconds = (block.end - block.start) / wave.sampleRate
+      const result = await this.run(built, files, segment, seconds, call, requestedHotwords)
+      inferenceSeconds += result.inferenceSeconds
+      if (result.text.length > 0) parts.push(result.text)
+    }
+    const text = blocks.length === 1 ? (parts[0] ?? '') : joinChunks(parts)
     const verdict = checkTranscript({
-      text: result.text,
+      text,
       audioSeconds: wave.seconds,
       speechSeconds: wave.seconds,
     })
@@ -239,7 +336,11 @@ export class GpuProvider implements SpeechPreparation {
     }
     // The same short-utterance rule the CPU providers apply: a fragment of a few characters reads
     // better without the sentence mark the model appended.
-    return { text: trimShortTrailingMarks(result.text), audioSeconds: wave.seconds, inferenceSeconds: result.inferenceSeconds }
+    return {
+      text: trimShortTrailingMarks(text),
+      audioSeconds: wave.seconds,
+      inferenceSeconds: blocks.length === 1 ? inferenceSeconds : (Date.now() - started) / 1000,
+    }
   }
 
   /**
@@ -264,7 +365,7 @@ export class GpuProvider implements SpeechPreparation {
       // bionic runtime, and a wrong loader path fails both the same way.
       const profile = hostProfile(this.config)
       const environment = profile.libraryEnvironment(binary)
-      const limitedHotwords = profile.hotwordLimit(hotwords)
+      const limitedHotwords = this.spec.supportsHotwords ? profile.hotwordLimit(hotwords) : []
       if (this.devicePending && this.device.vramBytes <= 0) {
         await this.resolveDevice(binary)
       }
@@ -281,6 +382,7 @@ export class GpuProvider implements SpeechPreparation {
           binary,
           files,
           threads: this.config.threads,
+          protocol: this.spec.protocol,
           environment,
           tuning: profile.serverTuning(),
           hotwords: limitedHotwords,
@@ -298,7 +400,7 @@ export class GpuProvider implements SpeechPreparation {
         touchGpu(this.config.dataRoot, this.config.idleTimeoutMs)
         // The completion endpoint returns the model's own framing, including the language tag, so
         // the transcript is cleaned here exactly as the batch path cleans its stdout.
-        const text = sanitize(await lease.server.transcribe(input.audio, signal, 2048, limitedHotwords))
+        const text = sanitize(await lease.server.transcribe(input.audio, signal, 2048, limitedHotwords, input.language))
         return { text, inferenceSeconds: (Date.now() - started) / 1000 }
       } finally {
         lease.release()
@@ -326,6 +428,8 @@ export class GpuProvider implements SpeechPreparation {
           threads: this.config.threads,
           environment: batchProfile.libraryEnvironment(batch),
           cpu: true,
+          protocol: this.spec.protocol,
+          language: input.language,
           signal,
         })
       } catch (cpuError) {

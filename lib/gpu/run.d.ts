@@ -1,4 +1,5 @@
 import type { GpuFilePaths } from './files.ts';
+import { type GpuInferenceProtocol } from './spec.ts';
 /** Everything one transcription needs. */
 export interface LlamaRequest {
     /** Path to `llama-mtmd-cli` inside the built tree. */
@@ -17,6 +18,10 @@ export interface LlamaRequest {
     readonly environment?: Record<string, string> | undefined;
     /** Force the processor backend; the default offloads every layer to the GPU. */
     readonly cpu?: boolean | undefined;
+    /** Wire protocol the model is driven over; omitted keeps the Qwen3 batch path. */
+    readonly protocol?: GpuInferenceProtocol | undefined;
+    /** Requested language, or `auto` for detection. */
+    readonly language?: string | undefined;
 }
 /** One transcription result. */
 export interface LlamaResult {
@@ -45,9 +50,11 @@ export declare function parseTranscript(stdout: string): string;
  * @param audioSeconds - recording length, which selects the context size.
  * @param threads - CPU threads.
  * @param cpu - true to run entirely on the processor.
+ * @param protocol - wire protocol the model is driven over.
+ * @param language - requested language, or `auto` for detection.
  * @returns the arguments after the program name.
  */
-export declare function transcribeArguments(files: GpuFilePaths, audioPath: string, audioSeconds: number, threads: number, cpu?: boolean): string[];
+export declare function transcribeArguments(files: GpuFilePaths, audioPath: string, audioSeconds: number, threads: number, cpu?: boolean, protocol?: GpuInferenceProtocol, language?: string | undefined): string[];
 /**
  * Transcribe one recording.
  * @param request - binary, model files, audio and cancellation.
