@@ -1,20 +1,13 @@
-//! Skeleton entry point for the dsh-speech-ime-helper binary.
+//! Entry point for the native dsh-speech-ime-helper binary.
 
-/// Version banner printed by the placeholder binary.
-pub fn banner() -> String {
-    format!("{} {}", ime_helper::CRATE_NAME, ime_helper::CRATE_VERSION)
-}
+use ime_helper::cli::{process_environment, run_cli};
 
-fn main() {
-    println!("{}", banner());
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn banner_names_the_hosted_crate() {
-        assert!(banner().starts_with("ime-helper "));
+#[tokio::main]
+async fn main() {
+    let environment = process_environment();
+    let argv: Vec<String> = std::env::args().skip(1).collect();
+    if let Err(error) = run_cli(&argv, &environment).await {
+        eprintln!("{error}");
+        std::process::exit(1);
     }
 }
