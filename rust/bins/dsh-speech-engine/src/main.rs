@@ -1,24 +1,13 @@
-//! Skeleton entry point for the dsh-speech-engine binary.
+//! Native speech inference engine CLI.
 
-/// Version banner printed by the placeholder binary.
-pub fn banner() -> String {
-    format!(
-        "{} {}",
-        speech_engine::CRATE_NAME,
-        speech_engine::CRATE_VERSION
-    )
-}
+mod cli;
+mod serve;
+mod worker;
 
-fn main() {
-    println!("{}", banner());
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn banner_names_the_hosted_crate() {
-        assert!(banner().starts_with("speech-engine "));
+#[tokio::main]
+async fn main() {
+    if let Err(error) = cli::run().await {
+        eprintln!("{error}");
+        std::process::exit(1);
     }
 }
