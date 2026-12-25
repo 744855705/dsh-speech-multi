@@ -21,7 +21,7 @@ import { currentPlatform, terminateTree, type PlatformProfile } from './platform
 import { hostProfile } from './host.ts'
 
 /** Pinned runtime source, published beside the models. */
-export const LLAMA_SOURCE_ARCHIVE = 'llama.cpp-1.1.0.zip'
+export const LLAMA_SOURCE_ARCHIVE = 'llama.cpp-1.2.0.zip'
 
 /** Prefix of every directory this module owns inside the data root. */
 const SOURCE_PREFIX = 'llama.cpp-'
