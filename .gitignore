@@ -10,3 +10,4 @@ mimo-v2.5-asr-gguf/
 ime/dist/
 ime/windows/dist/
 /build/
+.worktrees/
