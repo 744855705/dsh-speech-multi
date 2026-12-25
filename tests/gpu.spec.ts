@@ -34,13 +34,13 @@ const GB = 1_000_000_000
 describe('gpu model set', () => {
   it('offers every model, the largest first', () => {
     expect(GPU_MODELS.map((spec) => spec.id)).toEqual([
+      'multi-gpu-cohere2-bf16',
       'multi-gpu-qwen3-1.7b-bf16',
+      'multi-gpu-cohere2-q8',
+      'multi-gpu-cohere2-q4',
       'multi-gpu-qwen3-1.7b-q8',
       'multi-gpu-qwen3-06b-bf16',
       'multi-gpu-qwen3-06b-q8',
-      'multi-gpu-cohere2-bf16',
-      'multi-gpu-cohere2-q8',
-      'multi-gpu-cohere2-q4',
     ])
   })
 
@@ -70,17 +70,13 @@ describe('runnableGpuModels', () => {
     expect(runnableGpuModels(0.9 * GB)).toEqual([])
     expect(runnableGpuModels(2.1 * GB).map((spec) => spec.id)).toEqual([
       'multi-gpu-qwen3-06b-q8',
-      'multi-gpu-cohere2-bf16',
-      'multi-gpu-cohere2-q8',
-      'multi-gpu-cohere2-q4',
     ])
     expect(runnableGpuModels(4 * GB).map((spec) => spec.id)).toEqual([
+      'multi-gpu-cohere2-q8',
+      'multi-gpu-cohere2-q4',
       'multi-gpu-qwen3-1.7b-q8',
       'multi-gpu-qwen3-06b-bf16',
       'multi-gpu-qwen3-06b-q8',
-      'multi-gpu-cohere2-bf16',
-      'multi-gpu-cohere2-q8',
-      'multi-gpu-cohere2-q4',
     ])
     expect(runnableGpuModels(24 * GB)).toHaveLength(7)
   })
@@ -725,7 +721,11 @@ describe('server ledger', () => {
       })
       const pid = child.pid
       if (pid === undefined) throw new Error('spawn returned no pid')
-      expect(looksLikeOurServer({ pid, port: 31000, providerId: 'multi-mimo-q8' }, '/tmp/root')).toBe(true)
+      // The kernel may briefly expose the parent's command line before execve replaces it.
+      await expect.poll(
+        () => looksLikeOurServer({ pid, port: 31000, providerId: 'multi-mimo-q8' }, '/tmp/root'),
+        { timeout: 2_000 },
+      ).toBe(true)
       // A llama.cpp provider record must not match a CrispASR command line.
       expect(looksLikeOurServer({ pid, port: 31000, providerId: 'multi-gpu-qwen3-06b-q8' }, '/tmp/root')).toBe(false)
     } finally {
@@ -877,15 +877,14 @@ describe('macOS detection', () => {
   it('offers what a four gigabyte card can hold, leaving a tenth aside', () => {
     const chosen = pickDiscreteDevice(parseMacDevices(intelMac, false) ?? [])
     const offered = runnableGpuModels(chosen?.vramBytes ?? 0).map((spec) => spec.id)
-    // 4 GiB minus a tenth is 3.87 GB, which clears the 1.7B Q8 (3.12 GB) and the three Cohere
-    // budgets, but not the 1.7B BF16 tower (4.63 GB).
+    // 4 GiB minus a tenth is 3.87 GB, which clears Cohere Q8/Q4 (3.36/3.34 GB), the 1.7B Q8
+    // (3.12 GB) and both 0.6B models, but not Cohere BF16 (5.40 GB) or the 1.7B BF16 tower (4.63 GB).
     expect(offered).toEqual([
+      'multi-gpu-cohere2-q8',
+      'multi-gpu-cohere2-q4',
       'multi-gpu-qwen3-1.7b-q8',
       'multi-gpu-qwen3-06b-bf16',
       'multi-gpu-qwen3-06b-q8',
-      'multi-gpu-cohere2-bf16',
-      'multi-gpu-cohere2-q8',
-      'multi-gpu-cohere2-q4',
     ])
   })
 
