@@ -1,0 +1,895 @@
+{
+  "description": "Golden G9N9N/ATVV/ADPCM/frame-classifier/device-assignment samples from ime/remote/host/{devices,core}.",
+  "atvvConstants": {
+    "ATVV": {
+      "service": "ab5e0001-5a21-4f05-bc7d-af01f617b664",
+      "transmit": "ab5e0002-5a21-4f05-bc7d-af01f617b664",
+      "audio": "ab5e0003-5a21-4f05-bc7d-af01f617b664",
+      "control": "ab5e0004-5a21-4f05-bc7d-af01f617b664"
+    },
+    "OP": {
+      "getCapabilities": 10,
+      "microphoneOpen": 12,
+      "microphoneClose": 13,
+      "microphoneExtend": 14
+    },
+    "REFERENCE_CONTROL_LAYOUT": {
+      "startOpcode": 4,
+      "stopOpcode": 0,
+      "startEpisodeOffset": 3,
+      "stopEpisodeOffset": null
+    }
+  },
+  "adpcm": {
+    "decodeCases": [
+      {
+        "name": "fresh_decoder",
+        "steps": [
+          {
+            "reset": null,
+            "bytesHex": "00117f80f0ff",
+            "samples": [
+              0,
+              0,
+              1,
+              2,
+              13,
+              -17,
+              -21,
+              -18,
+              -70,
+              -63,
+              -164,
+              -384
+            ]
+          }
+        ]
+      },
+      {
+        "name": "reset_state",
+        "steps": [
+          {
+            "reset": {
+              "predictor": 1000,
+              "stepIndex": 20
+            },
+            "bytesHex": "123456789abc",
+            "samples": [
+              1018,
+              1045,
+              1080,
+              1121,
+              1182,
+              1289,
+              1509,
+              1478,
+              1393,
+              1263,
+              1098,
+              904
+            ]
+          }
+        ]
+      },
+      {
+        "name": "state_carries_across_frames",
+        "steps": [
+          {
+            "reset": null,
+            "bytesHex": "00112233",
+            "samples": [
+              0,
+              0,
+              1,
+              2,
+              5,
+              8,
+              12,
+              16
+            ]
+          },
+          {
+            "reset": null,
+            "bytesHex": "44556677",
+            "samples": [
+              23,
+              33,
+              47,
+              69,
+              105,
+              171,
+              307,
+              600
+            ]
+          },
+          {
+            "reset": {
+              "predictor": 0,
+              "stepIndex": 0
+            },
+            "bytesHex": "8899aabb",
+            "samples": [
+              0,
+              0,
+              -1,
+              -2,
+              -5,
+              -8,
+              -12,
+              -16
+            ]
+          }
+        ]
+      },
+      {
+        "name": "clamp_reset_arguments",
+        "steps": [
+          {
+            "reset": {
+              "predictor": 40000,
+              "stepIndex": 200
+            },
+            "bytesHex": "777777",
+            "samples": [
+              32767,
+              32767,
+              32767,
+              32767,
+              32767,
+              32767
+            ]
+          }
+        ]
+      },
+      {
+        "name": "clamp_low_reset_arguments",
+        "steps": [
+          {
+            "reset": {
+              "predictor": -40000,
+              "stepIndex": -5
+            },
+            "bytesHex": "000000",
+            "samples": [
+              -32768,
+              -32768,
+              -32768,
+              -32768,
+              -32768,
+              -32768
+            ]
+          }
+        ]
+      },
+      {
+        "name": "walk_step_index_up",
+        "steps": [
+          {
+            "reset": null,
+            "bytesHex": "77777777",
+            "samples": [
+              11,
+              41,
+              104,
+              240,
+              533,
+              1164,
+              2521,
+              5431
+            ]
+          }
+        ]
+      },
+      {
+        "name": "walk_step_index_down",
+        "steps": [
+          {
+            "reset": {
+              "predictor": 0,
+              "stepIndex": 88
+            },
+            "bytesHex": "00000000",
+            "samples": [
+              4095,
+              7819,
+              11204,
+              14281,
+              17079,
+              19622,
+              21934,
+              24036
+            ]
+          }
+        ]
+      }
+    ],
+    "frameAccumulator": {
+      "scenarios": [
+        {
+          "name": "announced_247_notification_128",
+          "frameSize": 247,
+          "steps": [
+            {
+              "bytesHex": "030a11181f262d343b424950575e656c737a81888f969da4abb2b9c0c7ced5dce3eaf1f8ff060d141b222930373e454c535a61686f767d848b9299a0a7aeb5bcc3cad1d8dfe6edf4fb020910171e252c333a41484f565d646b727980878e959ca3aab1b8bfc6cdd4dbe2e9f0f7fe050c131a21282f363d444b525960676e757c",
+              "chunksHex": [
+                "030a11181f262d343b424950575e656c737a81888f969da4abb2b9c0c7ced5dce3eaf1f8ff060d141b222930373e454c535a61686f767d848b9299a0a7aeb5bcc3cad1d8dfe6edf4fb020910171e252c333a41484f565d646b727980878e959ca3aab1b8bfc6cdd4dbe2e9f0f7fe050c131a21282f363d444b525960676e757c"
+              ],
+              "pendingBytes": 0
+            },
+            {
+              "bytesHex": "030a11181f262d343b424950575e656c737a81888f969da4abb2b9c0c7ced5dce3eaf1f8ff060d141b222930373e454c535a61686f767d848b9299a0a7aeb5bcc3cad1d8dfe6edf4fb020910171e252c333a41484f565d646b727980878e959ca3aab1b8bfc6cdd4dbe2e9f0f7fe050c131a21282f363d444b525960676e757c",
+              "chunksHex": [
+                "030a11181f262d343b424950575e656c737a81888f969da4abb2b9c0c7ced5dce3eaf1f8ff060d141b222930373e454c535a61686f767d848b9299a0a7aeb5bcc3cad1d8dfe6edf4fb020910171e252c333a41484f565d646b727980878e959ca3aab1b8bfc6cdd4dbe2e9f0f7fe050c131a21282f363d444b525960676e757c"
+              ],
+              "pendingBytes": 0
+            }
+          ]
+        },
+        {
+          "name": "frame_size_4_odd_remainder",
+          "frameSize": 4,
+          "steps": [
+            {
+              "bytesHex": "030a11181f262d343b42",
+              "chunksHex": [
+                "030a11181f262d34",
+                "3b42"
+              ],
+              "pendingBytes": 0
+            }
+          ]
+        },
+        {
+          "name": "frame_size_3_partial_then_complete",
+          "frameSize": 3,
+          "steps": [
+            {
+              "bytesHex": "01",
+              "chunksHex": [],
+              "pendingBytes": 1
+            },
+            {
+              "bytesHex": "02",
+              "chunksHex": [
+                "0102"
+              ],
+              "pendingBytes": 0
+            },
+            {
+              "bytesHex": "03040506",
+              "chunksHex": [
+                "03040506"
+              ],
+              "pendingBytes": 0
+            }
+          ]
+        },
+        {
+          "name": "invalid_frame_size_zero",
+          "frameSize": 0,
+          "steps": [
+            {
+              "bytesHex": "0102",
+              "chunksHex": [],
+              "pendingBytes": 0
+            }
+          ]
+        },
+        {
+          "name": "invalid_frame_size_513",
+          "frameSize": 513,
+          "steps": [
+            {
+              "bytesHex": "0102",
+              "chunksHex": [],
+              "pendingBytes": 0
+            }
+          ]
+        }
+      ],
+      "resetScenario": {
+        "beforeChunks": [],
+        "pendingBeforeReset": 1,
+        "pendingAfterReset": 0,
+        "afterClearChunks": [
+          "0203"
+        ]
+      }
+    }
+  },
+  "atvv": {
+    "frames": {
+      "capabilities": "0a0100000303",
+      "openV1": "0c00",
+      "openV0DefaultCodec": "0c0002",
+      "openV0Codec1": "0c0001",
+      "closeV1": "0d2a",
+      "closeV1Wrap": "0d2a",
+      "closeV0": "0d",
+      "extendV1": "0e2a",
+      "extendV0": null
+    },
+    "capabilityCases": [
+      {
+        "inputHex": "0b010003030078",
+        "result": {
+          "version": 256,
+          "codecs": 3,
+          "interaction": 3,
+          "frameSize": 120,
+          "selectedCodec": 2,
+          "sampleRate": 16000
+        }
+      },
+      {
+        "inputHex": "0b0100010300f7",
+        "result": {
+          "version": 256,
+          "codecs": 1,
+          "interaction": 3,
+          "frameSize": 247,
+          "selectedCodec": 1,
+          "sampleRate": 8000
+        }
+      },
+      {
+        "inputHex": "0b010001030000",
+        "result": {
+          "version": 256,
+          "codecs": 1,
+          "interaction": 3,
+          "frameSize": 120,
+          "selectedCodec": 1,
+          "sampleRate": 8000
+        }
+      },
+      {
+        "inputHex": "0b0100",
+        "result": null
+      },
+      {
+        "inputHex": "0a010003030078",
+        "result": null
+      },
+      {
+        "inputHex": "0b00ff03030078",
+        "result": null
+      }
+    ],
+    "controlCases": [
+      {
+        "inputHex": "0401022a",
+        "layout": "reference",
+        "dataLength": 4,
+        "event": {
+          "kind": "audio-start",
+          "sessionId": 42
+        }
+      },
+      {
+        "inputHex": "0001",
+        "layout": "reference",
+        "dataLength": 2,
+        "event": {
+          "kind": "audio-stop",
+          "sessionId": null
+        }
+      },
+      {
+        "inputHex": "0a000000010205",
+        "layout": "reference",
+        "dataLength": 7,
+        "event": {
+          "kind": "sync",
+          "predictor": 258,
+          "stepIndex": 5
+        }
+      },
+      {
+        "inputHex": "0a000000fffe05",
+        "layout": "reference",
+        "dataLength": 7,
+        "event": {
+          "kind": "sync",
+          "predictor": -2,
+          "stepIndex": 5
+        }
+      },
+      {
+        "inputHex": "77",
+        "layout": "reference",
+        "dataLength": 1,
+        "event": {
+          "kind": "unknown",
+          "opcode": 119
+        }
+      },
+      {
+        "inputHex": "",
+        "layout": "reference",
+        "dataLength": 0,
+        "event": {
+          "kind": "unknown",
+          "opcode": 0
+        }
+      },
+      {
+        "inputHex": "0501022a",
+        "layout": "custom",
+        "dataLength": 4,
+        "event": {
+          "kind": "audio-start",
+          "sessionId": 42
+        }
+      },
+      {
+        "inputHex": "0103",
+        "layout": "custom",
+        "dataLength": 2,
+        "event": {
+          "kind": "audio-stop",
+          "sessionId": 3
+        }
+      }
+    ]
+  },
+  "g9n9n": {
+    "keys": [
+      "power",
+      "up",
+      "down",
+      "left",
+      "right",
+      "ok",
+      "back",
+      "home",
+      "mute",
+      "volume_up",
+      "volume_down",
+      "youtube",
+      "netflix",
+      "input"
+    ],
+    "usage": {
+      "65": "ok",
+      "66": "up",
+      "67": "down",
+      "68": "left",
+      "69": "right",
+      "119": "youtube",
+      "120": "netflix",
+      "137": "input",
+      "226": "mute",
+      "233": "volume_up",
+      "234": "volume_down",
+      "393": "input",
+      "414": "power",
+      "547": "home",
+      "548": "back"
+    },
+    "indexedUsage": [
+      414,
+      205,
+      66,
+      67,
+      68,
+      69,
+      65,
+      226,
+      545,
+      547,
+      548,
+      233,
+      234,
+      119,
+      120,
+      121,
+      137
+    ],
+    "keysOfCases": [
+      {
+        "input": {
+          "dataHex": "4100",
+          "reportId": null
+        },
+        "keys": [
+          "ok"
+        ]
+      },
+      {
+        "input": {
+          "dataHex": "42004300",
+          "reportId": null
+        },
+        "keys": [
+          "up",
+          "down"
+        ]
+      },
+      {
+        "input": {
+          "dataHex": "0000",
+          "reportId": null
+        },
+        "keys": []
+      },
+      {
+        "input": {
+          "dataHex": "024100",
+          "reportId": null
+        },
+        "keys": [
+          "ok"
+        ]
+      },
+      {
+        "input": {
+          "dataHex": "4100",
+          "reportId": 2
+        },
+        "keys": [
+          "ok"
+        ]
+      },
+      {
+        "input": {
+          "dataHex": "02",
+          "reportId": null
+        },
+        "keys": []
+      },
+      {
+        "input": {
+          "dataHex": "01410000",
+          "reportId": 1
+        },
+        "keys": [
+          "power"
+        ]
+      },
+      {
+        "input": {
+          "dataHex": "05",
+          "reportId": null
+        },
+        "keys": [
+          "left"
+        ]
+      },
+      {
+        "input": {
+          "dataHex": "0105",
+          "reportId": null
+        },
+        "keys": [
+          "left"
+        ]
+      },
+      {
+        "input": {
+          "dataHex": "010507",
+          "reportId": null
+        },
+        "keys": [
+          "left",
+          "ok"
+        ]
+      },
+      {
+        "input": {
+          "dataHex": "0708",
+          "reportId": null
+        },
+        "keys": []
+      },
+      {
+        "input": {
+          "dataHex": "0507",
+          "reportId": null
+        },
+        "keys": []
+      },
+      {
+        "input": {
+          "dataHex": "2000",
+          "reportId": null
+        },
+        "keys": []
+      },
+      {
+        "input": {
+          "dataHex": "8900",
+          "reportId": null
+        },
+        "keys": [
+          "input"
+        ]
+      },
+      {
+        "input": {
+          "dataHex": "9e01",
+          "reportId": null
+        },
+        "keys": [
+          "power"
+        ]
+      },
+      {
+        "input": {
+          "dataHex": "41004200",
+          "reportId": null
+        },
+        "keys": [
+          "ok",
+          "up"
+        ]
+      },
+      {
+        "input": {
+          "dataHex": "4100",
+          "reportId": 1
+        },
+        "keys": []
+      }
+    ],
+    "edgesOfCases": [
+      {
+        "previous": [
+          "ok",
+          "up"
+        ],
+        "next": [
+          "up",
+          "down"
+        ],
+        "edges": [
+          {
+            "key": "ok",
+            "kind": "up"
+          },
+          {
+            "key": "down",
+            "kind": "down"
+          }
+        ]
+      },
+      {
+        "previous": [
+          "ok"
+        ],
+        "next": [
+          "ok"
+        ],
+        "edges": []
+      },
+      {
+        "previous": [],
+        "next": [
+          "ok"
+        ],
+        "edges": [
+          {
+            "key": "ok",
+            "kind": "down"
+          }
+        ]
+      },
+      {
+        "previous": [
+          "ok",
+          "mute"
+        ],
+        "next": [],
+        "edges": [
+          {
+            "key": "ok",
+            "kind": "up"
+          },
+          {
+            "key": "mute",
+            "kind": "up"
+          }
+        ]
+      }
+    ]
+  },
+  "frameClassifier": {
+    "maxControlBytes": 14,
+    "cases": [
+      {
+        "length": 0,
+        "frameSize": null,
+        "expected": "unknown"
+      },
+      {
+        "length": 1,
+        "frameSize": null,
+        "expected": "control"
+      },
+      {
+        "length": 5,
+        "frameSize": null,
+        "expected": "control"
+      },
+      {
+        "length": 6,
+        "frameSize": null,
+        "expected": "control"
+      },
+      {
+        "length": 14,
+        "frameSize": null,
+        "expected": "control"
+      },
+      {
+        "length": 15,
+        "frameSize": null,
+        "expected": "audio"
+      },
+      {
+        "length": 0,
+        "frameSize": 5,
+        "expected": "unknown"
+      },
+      {
+        "length": 1,
+        "frameSize": 5,
+        "expected": "control"
+      },
+      {
+        "length": 5,
+        "frameSize": 5,
+        "expected": "control"
+      },
+      {
+        "length": 6,
+        "frameSize": 5,
+        "expected": "audio"
+      },
+      {
+        "length": 14,
+        "frameSize": 5,
+        "expected": "audio"
+      },
+      {
+        "length": 15,
+        "frameSize": 5,
+        "expected": "audio"
+      },
+      {
+        "length": 0,
+        "frameSize": 120,
+        "expected": "unknown"
+      },
+      {
+        "length": 1,
+        "frameSize": 120,
+        "expected": "control"
+      },
+      {
+        "length": 5,
+        "frameSize": 120,
+        "expected": "control"
+      },
+      {
+        "length": 6,
+        "frameSize": 120,
+        "expected": "control"
+      },
+      {
+        "length": 14,
+        "frameSize": 120,
+        "expected": "control"
+      },
+      {
+        "length": 15,
+        "frameSize": 120,
+        "expected": "audio"
+      },
+      {
+        "length": 0,
+        "frameSize": 247,
+        "expected": "unknown"
+      },
+      {
+        "length": 1,
+        "frameSize": 247,
+        "expected": "control"
+      },
+      {
+        "length": 5,
+        "frameSize": 247,
+        "expected": "control"
+      },
+      {
+        "length": 6,
+        "frameSize": 247,
+        "expected": "control"
+      },
+      {
+        "length": 14,
+        "frameSize": 247,
+        "expected": "control"
+      },
+      {
+        "length": 15,
+        "frameSize": 247,
+        "expected": "audio"
+      }
+    ]
+  },
+  "deviceAssignment": {
+    "addressCases": [
+      {
+        "input": "AA:BB:CC:DD:EE:FF",
+        "normalized": "AA:BB:CC:DD:EE:FF"
+      },
+      {
+        "input": "aa-bb-cc-dd-ee-ff",
+        "normalized": "AA:BB:CC:DD:EE:FF"
+      },
+      {
+        "input": "aabbccddeeff",
+        "normalized": "AA:BB:CC:DD:EE:FF"
+      },
+      {
+        "input": "AA:BB:CC:DD:EE",
+        "normalized": null
+      },
+      {
+        "input": "AA:BB:CC:DD:EE:FF:00",
+        "normalized": null
+      },
+      {
+        "input": "zz",
+        "normalized": null
+      },
+      {
+        "input": null,
+        "normalized": null
+      }
+    ],
+    "belongsCases": [
+      {
+        "selected": "AA:BB:CC:DD:EE:FF",
+        "source": null,
+        "belongs": true
+      },
+      {
+        "selected": "AA:BB:CC:DD:EE:FF",
+        "source": {
+          "address": "aa:bb:cc:dd:ee:ff"
+        },
+        "belongs": true
+      },
+      {
+        "selected": "AA:BB:CC:DD:EE:FF",
+        "source": {
+          "address": "11:22:33:44:55:66"
+        },
+        "belongs": false
+      },
+      {
+        "selected": "AA:BB:CC:DD:EE:FF",
+        "source": {
+          "address": "not-an-address"
+        },
+        "belongs": false
+      },
+      {
+        "selected": "not-an-address",
+        "source": {
+          "address": "not-an-address"
+        },
+        "belongs": false
+      },
+      {
+        "selected": "AA-BB-CC-DD-EE-FF",
+        "source": {
+          "address": "aabbccddeeff"
+        },
+        "belongs": true
+      }
+    ]
+  }
+}

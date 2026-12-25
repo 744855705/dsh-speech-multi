@@ -11,3 +11,4 @@ ime/dist/
 ime/windows/dist/
 /build/
 .worktrees/
+/rust/target
