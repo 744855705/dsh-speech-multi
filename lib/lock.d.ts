@@ -1,4 +1,4 @@
-import { type ModelId } from './catalog.ts';
+import { type ModelId } from './config.ts';
 /** Lock behaviour: `soft` reasserts the target, `hard` also blocks other selections. */
 export type LockMode = 'soft' | 'hard';
 /** Validated lock file. */

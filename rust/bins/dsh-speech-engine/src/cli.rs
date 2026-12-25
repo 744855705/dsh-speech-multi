@@ -8,7 +8,7 @@ use speech_engine::catalog::{
     catalog_json, find_provider_descriptor, provider_info, visible_providers, ResolvedProvider,
 };
 use speech_engine::local_inspect::inspect_provider_local;
-use speech_engine::selection::{release_client_selection, switch_selection};
+use speech_engine::selection::{release_client_selection, switch_selection_with_pid};
 use speech_protocol::PlatformId;
 
 use crate::{serve, worker};
@@ -34,6 +34,7 @@ enum Command {
         client_id: String,
         role: String,
         provider: String,
+        pid: Option<u32>,
     },
     ReleaseSelection {
         data_root: String,
@@ -120,17 +121,33 @@ fn parse_args(args: &[String]) -> Result<Command, String> {
         "select" => {
             let flags = parse_flags(
                 rest,
-                &["--data-root", "--client-id", "--role", "--provider"],
+                &[
+                    "--data-root",
+                    "--client-id",
+                    "--role",
+                    "--provider",
+                    "--pid",
+                ],
             )?;
             let role = required(&flags, "--role")?;
             if role != "plugin" && role != "ime" {
                 return Err(format!("invalid role: {role}"));
             }
+            let pid = match flags.get("--pid") {
+                None => None,
+                Some(text) => Some(
+                    text.parse::<u32>()
+                        .ok()
+                        .filter(|value| *value > 0)
+                        .ok_or_else(|| format!("invalid pid: {text}"))?,
+                ),
+            };
             Ok(Command::Select {
                 data_root: required(&flags, "--data-root")?,
                 client_id: required(&flags, "--client-id")?,
                 role,
                 provider: required(&flags, "--provider")?,
+                pid,
             })
         }
         "release-selection" => {
@@ -223,6 +240,7 @@ pub async fn run() -> Result<(), String> {
             client_id,
             role,
             provider,
+            pid,
         } => {
             let host_facts = speech_engine::current_host_facts();
             let config = speech_engine::load_shared_config(Path::new(&data_root), &host_facts)
@@ -256,13 +274,14 @@ pub async fn run() -> Result<(), String> {
             } else {
                 None
             };
-            let outcome = switch_selection(
+            let outcome = switch_selection_with_pid(
                 Path::new(&data_root),
                 &client_id,
                 &role,
                 &provider,
                 expected_gpu_bytes,
                 gpu,
+                pid,
             )
             .await
             .map_err(|error| error.to_string())?;

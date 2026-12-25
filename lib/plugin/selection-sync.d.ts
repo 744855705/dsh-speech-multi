@@ -1,14 +1,6 @@
-/**
- * Keep one client's selection hold and GPU pre-check in step with the provider chosen by its UI.
- *
- * DeepSeek Harness owns the plugin selection and exposes changes through its official `follow()`
- * stream; the plugin does not wrap `configure()` to make this work. The IME calls the same engine
- * selection logic when its own setting changes.
- */
 import type { Context } from '@deepseek-ai/cordis';
 import type { Config } from '../config.ts';
-import type { VisibleProviders } from '../engine/catalog.ts';
-import type { EngineSpeechProvider } from './engine-provider.ts';
+import type { EngineSpeechProvider, VisibleProviders } from './engine-provider.ts';
 /** Keeps the plugin's selected provider held and pre-checked. */
 export declare class SelectionSync {
     private readonly ctx;
@@ -23,8 +15,10 @@ export declare class SelectionSync {
     constructor(ctx: Context, config: Config, visible: VisibleProviders, providers: ReadonlyMap<string, EngineSpeechProvider>, clientId: string);
     /** Start observing the host's selection. */
     start(): void;
-    private unloadProvider;
-    /** Re-run the VRAM pre-check for the currently selected provider (e.g. after another client freed GPU memory). */
+    private select;
+    private release;
+    private markUnavailable;
+    /** Re-run the selection and VRAM pre-check for the currently selected provider. */
     recheck(providerId: string): Promise<void>;
     private follow;
     private apply;

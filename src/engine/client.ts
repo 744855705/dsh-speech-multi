@@ -2,18 +2,15 @@
  * Client for one provider backend.
  *
  * The client never starts a worker or a model server itself. It connects to the provider's local
- * socket, starting the backend only when no live instance owns the run lock, and speaks the small
- * JSON protocol. Closing a client never stops the backend: another plugin, the IME or an idle
- * period decides when the provider may release its resources.
+ * socket, starting the native `dsh-speech-engine serve` backend only when no live instance owns
+ * the run lock, and speaks the JSON protocol. Closing a client never stops the backend: another
+ * plugin, the IME or an idle period decides when the provider may release its resources.
  */
 import { spawn, type ChildProcess } from 'node:child_process'
 import { connect as connectSocket, type Socket } from 'node:net'
-import { mkdir } from 'node:fs/promises'
-import { dirname } from 'node:path'
-import { createRequire } from 'node:module'
-import { fileURLToPath } from 'node:url'
-import { lockOwnerAlive, readLockFile } from './file-lock.ts'
-import { logTail } from './backend-log.ts'
+import { mkdir, open, readFile } from 'node:fs/promises'
+import { hostname } from 'node:os'
+import { resolveEngineBinary } from './binary.ts'
 import {
   decodeMessages,
   encodeMessage,
@@ -44,10 +41,8 @@ export interface EngineClientOptions {
   readonly providerId: string
   readonly role?: EngineClientRole | undefined
   readonly clientId?: string | undefined
-  /** Node executable used to start a backend; defaults to this process. */
-  readonly nodePath?: string | undefined
-  /** Backend entry path; defaults beside this module. */
-  readonly entryPath?: string | undefined
+  /** Engine binary override; defaults to the bundled native binary. */
+  readonly binaryPath?: string | undefined
   /** Extra environment for the spawned backend. */
   readonly env?: Readonly<Record<string, string | undefined>> | undefined
   /** How long to wait for a backend to accept connections. */
@@ -68,21 +63,78 @@ interface Connection {
   closed: boolean
 }
 
+interface LockRecord {
+  readonly pid: number
+  readonly host?: string | undefined
+  readonly token: string
+  readonly address: string
+}
+
+const MAX_LOG_TAIL_BYTES = 16 * 1024
+
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms))
 }
 
-function backendEntry(): { readonly path: string; readonly argv: readonly string[] } {
-  const fromSource = import.meta.url.endsWith('.ts')
-  const url = new URL(fromSource ? './backend-entry.ts' : './backend-entry.js', import.meta.url)
+function errorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : String(error)
+}
+
+/** Read the run lock written by the backend; malformed or missing files mean no owner. */
+async function readLock(path: string): Promise<LockRecord | undefined> {
+  let text: string
+  try {
+    text = await readFile(path, 'utf8')
+  } catch {
+    return undefined
+  }
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(text)
+  } catch {
+    return undefined
+  }
+  if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) return undefined
+  const record = parsed as Record<string, unknown>
+  if (typeof record.pid !== 'number' || !Number.isInteger(record.pid) || record.pid <= 0) return undefined
+  if (typeof record.token !== 'string' || record.token.length === 0) return undefined
+  if (typeof record.address !== 'string' || record.address.length === 0) return undefined
   return {
-    path: fileURLToPath(url),
-    argv: fromSource ? ['--import', createRequire(import.meta.url).resolve('tsx/esm')] : [],
+    pid: record.pid,
+    host: typeof record.host === 'string' ? record.host : undefined,
+    token: record.token,
+    address: record.address,
   }
 }
 
-function errorMessage(error: unknown): string {
-  return error instanceof Error ? error.message : String(error)
+function lockOwnerAlive(lock: LockRecord): boolean {
+  if (lock.host !== undefined && lock.host !== hostname()) return false
+  try {
+    process.kill(lock.pid, 0)
+    return true
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === 'EPERM'
+  }
+}
+
+/** Last bytes of the backend log, used to explain a startup timeout. */
+async function logTail(path: string): Promise<string> {
+  let handle
+  try {
+    handle = await open(path, 'r')
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') return ''
+    return ''
+  }
+  try {
+    const info = await handle.stat()
+    const length = Math.min(info.size, MAX_LOG_TAIL_BYTES)
+    const buffer = Buffer.alloc(length)
+    await handle.read(buffer, 0, length, info.size - length)
+    return buffer.toString('utf8')
+  } finally {
+    await handle.close()
+  }
 }
 
 /** One client connection to a provider backend. */
@@ -94,22 +146,18 @@ export class EngineClient {
   private nextId = 1
   private readonly listeners = new Set<(event: EngineEvent) => void>()
   private lastEvent: EngineEvent | undefined
-  private readonly nodePath: string
-  private readonly entry: { readonly path: string; readonly argv: readonly string[] }
+  private readonly binary: string
+  private readonly env: Readonly<Record<string, string | undefined>> | undefined
   private readonly role: EngineClientRole
   private readonly clientId: string
 
   constructor(private readonly options: EngineClientOptions) {
     this.endpoint = engineEndpoint(options.dataRoot, options.providerId, options.platform)
-    this.nodePath = options.nodePath ?? process.execPath
-    this.entry = options.entryPath === undefined
-      ? backendEntry()
-      : {
-        path: options.entryPath,
-        argv: options.entryPath.endsWith('.ts')
-          ? ['--import', createRequire(import.meta.url).resolve('tsx/esm')]
-          : [],
-      }
+    this.env = options.env
+    this.binary = options.binaryPath ?? resolveEngineBinary({
+      env: { ...process.env, ...options.env },
+      platform: options.platform,
+    })
     this.role = options.role ?? 'plugin'
     this.clientId = options.clientId ?? `${this.role}:${process.pid}:${Math.random().toString(36).slice(2, 10)}`
   }
@@ -154,30 +202,35 @@ export class EngineClient {
     await mkdir(this.endpoint.runDirectory, { recursive: true })
     if (await this.connectExisting()) return
     if (this.closed) throw new EngineClientError('speech-multi client is closed')
-    let spawnFailed = false
-    let lastSpawn = Date.now()
-    let child = this.spawnBackend(() => {
-      spawnFailed = true
-    })
     const timeout = this.options.startTimeoutMs ?? 20_000
     const deadline = Date.now() + timeout
+    let child: ChildProcess | undefined
+    let spawnedAt = 0
+    let spawnFailed = false
+    const spawnBackend = (): void => {
+      spawnedAt = Date.now()
+      spawnFailed = false
+      const backend = spawn(this.binary, ['serve', '--data-root', this.options.dataRoot, '--provider', this.options.providerId], {
+        env: { ...process.env, ...this.env },
+        stdio: 'ignore',
+        windowsHide: true,
+      })
+      backend.once('error', () => {
+        spawnFailed = true
+      })
+      backend.unref()
+      child = backend
+    }
     for (;;) {
       if (this.closed) throw new EngineClientError('speech-multi client is closed')
       if (await this.connectExisting()) return
       if (this.closed) throw new EngineClientError('speech-multi client is closed')
-      // A backend that was already closing when we spawned can exit with LockHeldError while
-      // still owning the run lock. Once it disappears, start a fresh one instead of waiting out
-      // the whole timeout against a dead socket.
-      const read = await readLockFile(this.endpoint.lockPath)
-      const liveOwner = read.owner !== undefined && lockOwnerAlive(read.owner)
-      const exited = child.exitCode !== null || child.signalCode !== null || spawnFailed
-      if (!liveOwner && exited && Date.now() - lastSpawn >= 250) {
-        spawnFailed = false
-        lastSpawn = Date.now()
-        child = this.spawnBackend(() => {
-          spawnFailed = true
-        })
-      }
+      // A backend that was already closing when we spawned can exit while another still owns
+      // the lock; wait for a live owner's socket instead of respawning every tick.
+      const lock = await readLock(this.endpoint.lockPath)
+      const liveOwner = lock !== undefined && lockOwnerAlive(lock)
+      const exited = child === undefined || spawnFailed || child.exitCode !== null || child.signalCode !== null
+      if (!liveOwner && exited && Date.now() - spawnedAt >= 250) spawnBackend()
       if (Date.now() >= deadline) {
         const tail = await logTail(this.endpoint.logPath)
         throw new EngineClientError(`speech-multi could not start backend for ${this.options.providerId}: ${tail.trim().split('\n').slice(-4).join(' | ') || 'no readiness output'}`)
@@ -188,12 +241,12 @@ export class EngineClient {
 
   private async connectExisting(): Promise<boolean> {
     if (this.closed) return false
-    const read = await readLockFile(this.endpoint.lockPath)
-    if (read.owner === undefined || !lockOwnerAlive(read.owner)) return false
+    const lock = await readLock(this.endpoint.lockPath)
+    if (lock === undefined || !lockOwnerAlive(lock)) return false
     let socket: Socket
     try {
       socket = await new Promise<Socket>((resolve, reject) => {
-        const candidate = connectSocket(this.endpoint.address)
+        const candidate = connectSocket(lock.address)
         const timer = setTimeout(() => {
           candidate.destroy()
           reject(new Error('connect timeout'))
@@ -211,7 +264,7 @@ export class EngineClient {
       return false
     }
     try {
-      await this.establish(socket, read.owner.token)
+      await this.establish(socket, lock.token)
       if (this.closed) {
         socket.destroy()
         return false
@@ -223,30 +276,6 @@ export class EngineClient {
       if (error instanceof EngineClientError && (error.code === 'protocol-mismatch' || error.code === 'unauthorized')) throw error
       return false
     }
-  }
-
-  private spawnBackend(onError?: () => void): ChildProcess {
-    const argv = [
-      this.nodePath,
-      ...this.entry.argv,
-      this.entry.path,
-      this.options.providerId,
-      this.options.dataRoot,
-    ]
-    const child = spawn(argv[0] ?? this.nodePath, argv.slice(1), {
-      // Source runs need the loader resolvable from the working directory; the built layout has
-      // its dependencies beside the entry instead.
-      cwd: dirname(this.entry.path),
-      env: { ...process.env, ...this.options.env },
-      stdio: 'ignore',
-      windowsHide: true,
-    })
-    child.once('error', () => {
-      // The connection loop reports a startup failure with the backend log tail.
-      onError?.()
-    })
-    child.unref()
-    return child
   }
 
   private async establish(socket: Socket, token: string): Promise<void> {
@@ -381,7 +410,7 @@ export class EngineClient {
   }
 
   /**
-   * Ask an already-running backend to release its resident model.
+   * Ask an already-running backend to release its resident model via a short connection.
    * Never starts a backend: an absent one has nothing to unload.
    */
   async unloadExisting(): Promise<boolean> {

@@ -1,32 +1,18 @@
 import { afterEach, describe, expect, it } from 'vitest'
-import { mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises'
+import { execFileSync, spawnSync } from 'node:child_process'
+import { existsSync, readFileSync } from 'node:fs'
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { acquireFileLock, LockHeldError, readLockFile } from '../src/engine/file-lock.ts'
-import {
-  acquirePrepareLock,
-  clearPrepareLock,
-  listPrepareLocks,
-  prepareLockPath,
-} from '../src/engine/prepare-lock.ts'
-import {
-  InsufficientVramError,
-  precheckVram,
-  readVramReservations,
-  releaseVram,
-  reserveVram,
-  vramReservationOf,
-} from '../src/engine/gpu-ledger.ts'
-import {
-  readSelections,
-  releaseClientSelection,
-  selectionHolders,
-  switchSelection,
-} from '../src/engine/selection.ts'
+import { Config } from '../src/config.ts'
+import { resolveEngineBinary } from '../src/engine/binary.ts'
+import { writeSharedConfigSync } from '../src/engine/shared-config.ts'
 
 const created: string[] = []
 afterEach(async () => {
-  await Promise.all(created.splice(0).map(async (dir) => await rm(dir, { recursive: true, force: true })))
+  await Promise.all(created.splice(0).map(async (dir) => {
+    await rm(dir, { recursive: true, force: true })
+  }))
 })
 
 async function tempDir(): Promise<string> {
@@ -35,234 +21,143 @@ async function tempDir(): Promise<string> {
   return dir
 }
 
-describe('file locks', () => {
-  it('lets only one holder in and releases by owner token', async () => {
+function engine(args: readonly string[]): unknown {
+  const env = { ...process.env }
+  const output = execFileSync(resolveEngineBinary({ env }), [...args], { encoding: 'utf8', env })
+  return JSON.parse(output) as unknown
+}
+
+function writeConfig(dir: string, overrides: Record<string, unknown> = {}): void {
+  const config = Config({ dataRoot: dir, gpuEnabled: false, mimoEnabled: false, ...overrides }) as unknown as Parameters<typeof writeSharedConfigSync>[0]
+  writeSharedConfigSync(config)
+}
+
+interface SelectionEntry {
+  readonly clientId: string
+  readonly role: string
+  readonly providerId: string
+}
+
+function readSelections(dir: string): SelectionEntry[] {
+  const path = join(dir, 'gpu', 'selections.json')
+  if (!existsSync(path)) return []
+  const parsed = JSON.parse(readFileSync(path, 'utf8')) as { entries?: SelectionEntry[] }
+  return parsed.entries ?? []
+}
+
+describe('resolveEngineBinary', () => {
+  it('prefers an existing DSH_SPEECH_ENGINE_BIN', async () => {
     const dir = await tempDir()
-    const path = join(dir, 'a.lock')
-    const first = await acquireFileLock(path, { purpose: 'test' })
-    expect((await readLockFile(path)).owner?.purpose).toBe('test')
-    await expect(acquireFileLock(path)).rejects.toBeInstanceOf(LockHeldError)
-    await first.release()
-    const second = await acquireFileLock(path)
-    await second.release()
-    expect((await readLockFile(path)).missing).toBe(true)
+    const binary = join(dir, 'custom-engine')
+    await writeFile(binary, '#!/bin/sh\n')
+    expect(resolveEngineBinary({ env: { DSH_SPEECH_ENGINE_BIN: binary }, platform: 'linux', arch: 'x64', packageRoot: join(dir, 'missing') })).toBe(binary)
   })
 
-  it('waits for a live owner and obtains the lock after release', async () => {
+  it('falls back to the bundled binary and appends .exe on Windows', async () => {
     const dir = await tempDir()
-    const path = join(dir, 'a.lock')
-    const first = await acquireFileLock(path)
-    let waited = 0
-    const second = acquireFileLock(path, {
-      waitMs: 2_000,
-      pollMs: 5,
-      onWait: () => { waited += 1 },
-    })
-    await new Promise((resolve) => setTimeout(resolve, 30))
-    expect(waited).toBeGreaterThan(0)
-    await first.release()
-    const lock = await second
-    await lock.release()
+    const linux = join(dir, 'bin', 'linux-x64', 'dsh-speech-engine')
+    const windows = join(dir, 'bin', 'win32-x64', 'dsh-speech-engine.exe')
+    await mkdir(join(dir, 'bin', 'linux-x64'), { recursive: true })
+    await mkdir(join(dir, 'bin', 'win32-x64'), { recursive: true })
+    await writeFile(linux, 'binary')
+    await writeFile(windows, 'binary')
+    expect(resolveEngineBinary({ env: {}, platform: 'linux', arch: 'x64', packageRoot: dir })).toBe(linux)
+    expect(resolveEngineBinary({ env: {}, platform: 'win32', arch: 'x64', packageRoot: dir })).toBe(windows)
+    expect(resolveEngineBinary({ env: { DSH_SPEECH_ENGINE_BIN: join(dir, 'absent') }, platform: 'linux', arch: 'x64', packageRoot: dir })).toBe(linux)
   })
 
-  it('aborts a wait without taking the lock', async () => {
+  it('reports a diagnostic instead of downloading a missing engine', async () => {
     const dir = await tempDir()
-    const path = join(dir, 'a.lock')
-    const first = await acquireFileLock(path)
-    const abort = new AbortController()
-    const waiting = acquireFileLock(path, { waitMs: 60_000, pollMs: 5, signal: abort.signal })
-    setTimeout(() => abort.abort(new Error('stop')), 20)
-    await expect(waiting).rejects.toThrow(/stop/u)
-    await first.release()
-  })
-
-  it('clears a stale lock automatically for plain locks', async () => {
-    const dir = await tempDir()
-    const path = join(dir, 'stale.lock')
-    await writeFile(path, JSON.stringify({ pid: 2_147_483_600, host: 'host', startedAt: 1, token: 'old' }))
-    const lock = await acquireFileLock(path)
-    await lock.release()
-  })
-
-  it('refuses to take over a stale lock when the caller wants it reported', async () => {
-    const dir = await tempDir()
-    const path = join(dir, 'stale.lock')
-    await writeFile(path, JSON.stringify({ pid: 2_147_483_600, host: 'host', startedAt: 1, token: 'old' }))
-    const error = await acquireFileLock(path, { stale: 'error' }).catch((reason: unknown) => reason)
-    expect(error).toBeInstanceOf(LockHeldError)
-    expect((error as LockHeldError).stale).toBe(true)
-    expect((await readLockFile(path)).owner?.token).toBe('old')
-  })
-
-  it('clears an incomplete lock file after the writer grace even with waitMs 0', async () => {
-    const dir = await tempDir()
-    const path = join(dir, 'broken.lock')
-    await writeFile(path, '')
-    const lock = await acquireFileLock(path, { waitMs: 0 })
-    expect(lock.owner.pid).toBe(process.pid)
-    await lock.release()
+    expect(() => resolveEngineBinary({ env: {}, platform: 'linux', arch: 'x64', packageRoot: dir }))
+      .toThrow(/never downloads the engine at runtime/u)
+    expect(() => resolveEngineBinary({ env: { DSH_SPEECH_ENGINE_BIN: join(dir, 'absent') }, platform: 'linux', arch: 'x64', packageRoot: dir }))
+      .toThrow(/bin\/linux-x64\/dsh-speech-engine/u)
   })
 })
 
 describe('preparation locks', () => {
-  it('reports a live preparer while waiting and then acquires the lock', async () => {
-    const dir = await tempDir()
-    const first = await acquirePrepareLock(dir, 'provider-a', { purpose: 'prepare provider-a' })
-    let sawWaiting = false
-    const waiting = acquirePrepareLock(dir, 'provider-a', {
-      pollMs: 5,
-      onWaiting: (owner) => {
-        sawWaiting = owner?.purpose === 'prepare provider-a'
-      },
-    })
-    await new Promise((resolve) => setTimeout(resolve, 30))
-    expect(sawWaiting).toBe(true)
-    await first.release()
-    const second = await waiting
-    await second.release()
-  })
-
   it('lists stale preparation locks and clears only on explicit request', async () => {
     const dir = await tempDir()
+    writeConfig(dir)
     await mkdir(join(dir, 'locks'), { recursive: true })
-    const path = prepareLockPath(dir, 'runtime-llama')
-    await writeFile(path, JSON.stringify({ pid: 2_147_483_600, host: 'other-host', startedAt: 1, token: 'dead', purpose: 'compile' }))
-    const views = await listPrepareLocks(dir)
+    await writeFile(join(dir, 'locks', 'runtime-llama.lock'), JSON.stringify({
+      pid: 2_147_483_600, host: 'other-host', startedAt: 1, token: 'dead', purpose: 'compile',
+    }))
+    const views = engine(['locks', 'list', '--data-root', dir]) as Array<{ name: string; stale: boolean; purpose?: string }>
     expect(views).toHaveLength(1)
+    expect(views[0]?.name).toBe('runtime-llama')
     expect(views[0]?.stale).toBe(true)
     expect(views[0]?.purpose).toBe('compile')
-    expect(await clearPrepareLock(dir, 'runtime-llama')).toBe(true)
-    expect(await listPrepareLocks(dir)).toEqual([])
-    expect(await clearPrepareLock(dir, 'runtime-llama')).toBe(false)
+    expect(engine(['locks', 'clear', '--data-root', dir, '--key', 'runtime-llama'])).toEqual({ ok: true, removed: true })
+    expect(engine(['locks', 'list', '--data-root', dir])).toEqual([])
+    expect(engine(['locks', 'clear', '--data-root', dir, '--key', 'runtime-llama'])).toEqual({ ok: true, removed: false })
   })
 
-  it('rejects lock names that could escape the lock directory', () => {
-    expect(() => prepareLockPath('/data', '../escape')).toThrow(/invalid preparation lock name/u)
-    expect(() => prepareLockPath('/data', 'a/b')).toThrow(/invalid preparation lock name/u)
-  })
-
-  it('reports an incomplete preparation lock as stale after the grace', async () => {
+  it('rejects lock names that could escape the lock directory', async () => {
     const dir = await tempDir()
-    await mkdir(join(dir, 'locks'), { recursive: true })
-    await writeFile(prepareLockPath(dir, 'broken'), '')
-    expect((await listPrepareLocks(dir))[0]?.stale).toBe(true)
-    const error = await acquirePrepareLock(dir, 'broken').catch((reason: unknown) => reason)
-    expect(error).toBeInstanceOf(LockHeldError)
-    expect((error as LockHeldError).stale).toBe(true)
+    writeConfig(dir)
+    const result = spawnSync(resolveEngineBinary(), ['locks', 'clear', '--data-root', dir, '--key', '../escape'], { encoding: 'utf8' })
+    expect(result.status).not.toBe(0)
+    expect(result.stderr).toMatch(/invalid preparation lock name/u)
   })
 })
 
-describe('GPU memory ledger', () => {
-  it('reserves, rejects an overcommit, and releases', async () => {
+describe('client selections', () => {
+  it('records multi-client holds and releases only the named client', async () => {
     const dir = await tempDir()
-    const first = await reserveVram(dir, { providerId: 'model-a', bytes: 6_000_000_000, capacityBytes: 10_000_000_000 })
-    expect(await readVramReservations(dir)).toHaveLength(1)
-    const second = await reserveVram(dir, { providerId: 'model-b', bytes: 5_000_000_000, capacityBytes: 10_000_000_000 })
-      .catch((reason: unknown) => reason)
-    expect(second).toBeInstanceOf(InsufficientVramError)
-    expect((second as InsufficientVramError).code).toBe('insufficient-vram')
-    expect((second as InsufficientVramError).holders.map((entry) => entry.providerId)).toEqual(['model-a'])
-    await first.release()
-    expect(await readVramReservations(dir)).toEqual([])
+    writeConfig(dir)
+    const pid = String(process.pid)
+    expect(engine(['select', '--data-root', dir, '--client-id', 'plugin-1', '--role', 'plugin', '--provider', 'multi-xasr', '--pid', pid])).toEqual({ ok: true })
+    expect(engine(['select', '--data-root', dir, '--client-id', 'ime-1', '--role', 'ime', '--provider', 'multi-xasr', '--pid', pid])).toEqual({ ok: true })
+    expect(readSelections(dir).map((entry) => entry.clientId).sort()).toEqual(['ime-1', 'plugin-1'])
+    expect(readSelections(dir).every((entry) => entry.providerId === 'multi-xasr')).toBe(true)
+    expect(engine(['release-selection', '--data-root', dir, '--client-id', 'plugin-1'])).toEqual({ ok: true })
+    expect(readSelections(dir).map((entry) => entry.clientId)).toEqual(['ime-1'])
+    expect(engine(['release-selection', '--data-root', dir, '--client-id', 'ime-1'])).toEqual({ ok: true })
+    expect(readSelections(dir)).toEqual([])
   })
 
-  it('replaces the same provider/pid entry instead of double-counting it', async () => {
+  it('reports a hidden or unknown provider without recording a hold', async () => {
     const dir = await tempDir()
-    const first = await reserveVram(dir, { providerId: 'model-a', bytes: 6_000_000_000, capacityBytes: 10_000_000_000 })
-    const second = await reserveVram(dir, { providerId: 'model-a', bytes: 6_000_000_000, capacityBytes: 10_000_000_000 })
-    expect(await readVramReservations(dir)).toHaveLength(1)
-    await first.release()
-    // The first release removed its own entry; the replacement entry is still the second's.
-    await second.release()
-    expect(await readVramReservations(dir)).toEqual([])
-  })
-
-  it('keeps the replacement reservation when the previous handle is released', async () => {
-    const dir = await tempDir()
-    const first = await reserveVram(dir, { providerId: 'model-a', bytes: 6_000_000_000, capacityBytes: 10_000_000_000 })
-    const second = await reserveVram(dir, { providerId: 'model-a', bytes: 6_000_000_000, capacityBytes: 10_000_000_000 })
-    await first.release()
-    expect((await vramReservationOf(dir, 'model-a'))?.id).toBe(second.entry.id)
-    await second.release()
-    expect(await vramReservationOf(dir, 'model-a')).toBeUndefined()
-  })
-
-  it('ignores and prunes entries owned by dead processes', async () => {
-    const dir = await tempDir()
-    const first = await reserveVram(dir, { providerId: 'model-a', bytes: 9_000_000_000, capacityBytes: 10_000_000_000, pid: 2_147_483_600 })
-    expect(await readVramReservations(dir)).toEqual([])
-    const second = await reserveVram(dir, { providerId: 'model-b', bytes: 5_000_000_000, capacityBytes: 10_000_000_000 })
-    await second.release()
-    expect(await readVramReservations(dir)).toEqual([])
-    void first
-  })
-
-  it('pre-checks against holders of other providers', async () => {
-    const dir = await tempDir()
-    const reservation = await reserveVram(dir, { providerId: 'model-a', bytes: 6_000_000_000, capacityBytes: 10_000_000_000 })
-    expect((await precheckVram(dir, 'model-b', 5_000_000_000, 10_000_000_000)).fits).toBe(false)
-    expect((await precheckVram(dir, 'model-b', 4_000_000_000, 10_000_000_000)).fits).toBe(true)
-    await releaseVram(dir, 'model-a')
-    expect(await readFile(join(dir, 'gpu', 'vram-ledger.json'), 'utf8')).toContain('"entries": []')
-    void reservation
+    writeConfig(dir)
+    const hidden = engine(['select', '--data-root', dir, '--client-id', 'plugin-1', '--role', 'plugin', '--provider', 'multi-funasr']) as { ok: boolean; error?: string }
+    expect(hidden.ok).toBe(false)
+    expect(hidden.error).toMatch(/not available/u)
+    const unknown = engine(['select', '--data-root', dir, '--client-id', 'plugin-1', '--role', 'plugin', '--provider', 'multi-ghost']) as { ok: boolean; error?: string }
+    expect(unknown.ok).toBe(false)
+    expect(unknown.error).toMatch(/not available/u)
+    expect(readSelections(dir)).toEqual([])
   })
 })
 
-describe('selection holds and switching', () => {
-  it('releases the old provider hold on switch and unloads it only when nobody holds it', async () => {
+describe('shared GPU memory ledger', () => {
+  it('keeps a failed selection hold and explains the insufficient VRAM', async () => {
     const dir = await tempDir()
-    const unloaded: string[] = []
-    await switchSelection({ dataRoot: dir, clientId: 'plugin-1', role: 'plugin', providerId: 'cpu-a' })
-    await switchSelection({ dataRoot: dir, clientId: 'ime-1', role: 'ime', providerId: 'cpu-a' })
-    await switchSelection({
-      dataRoot: dir,
-      clientId: 'plugin-1',
-      role: 'plugin',
-      providerId: 'cpu-b',
-      unload: async (providerId) => { unloaded.push(providerId) },
-    })
-    expect(unloaded).toEqual([])
-    expect((await selectionHolders(dir, 'cpu-a')).map((entry) => entry.clientId)).toEqual(['ime-1'])
-    await switchSelection({
-      dataRoot: dir,
-      clientId: 'ime-1',
-      role: 'ime',
-      providerId: 'cpu-b',
-      unload: async (providerId) => { unloaded.push(providerId) },
-    })
-    expect(unloaded).toEqual(['cpu-a'])
-    expect((await readSelections(dir)).filter((entry) => entry.providerId === 'cpu-a')).toEqual([])
-  })
-
-  it('keeps the new selection and reports an unavailable state when VRAM pre-check fails', async () => {
-    const dir = await tempDir()
-    const reservation = await reserveVram(dir, { providerId: 'held-model', bytes: 6_000_000_000, capacityBytes: 10_000_000_000 })
-    await switchSelection({ dataRoot: dir, clientId: 'ime-1', role: 'ime', providerId: 'held-model' })
-    const result = await switchSelection({
-      dataRoot: dir,
-      clientId: 'ime-1',
-      role: 'ime',
-      providerId: 'new-model',
-      gpu: { requiredBytes: 5_000_000_000, capacityBytes: 10_000_000_000 },
-    })
-    expect(result.ok).toBe(false)
-    if (!result.ok) {
-      expect(result.code).toBe('insufficient-vram')
-      expect(result.error).toContain('new-model')
-      expect(result.error).toContain('held-model')
+    writeConfig(dir, { gpuEnabled: true })
+    const catalog = engine(['catalog', '--data-root', dir]) as {
+      all: Array<{ descriptor: { id: string; requiredBytes?: number }; device?: { vramBytes?: number } }>
     }
-    expect((await selectionHolders(dir, 'new-model')).map((entry) => entry.clientId)).toEqual(['ime-1'])
-    const next = await switchSelection({ dataRoot: dir, clientId: 'ime-1', role: 'ime', providerId: 'cpu-c' })
-    expect(next.ok).toBe(true)
-    await reservation.release()
-  })
-
-  it('releases a client hold and unloads a provider nobody else holds', async () => {
-    const dir = await tempDir()
-    const unloaded: string[] = []
-    await switchSelection({ dataRoot: dir, clientId: 'ime-1', role: 'ime', providerId: 'cpu-a' })
-    await releaseClientSelection(dir, 'ime-1', async (providerId) => { unloaded.push(providerId) })
-    expect(unloaded).toEqual(['cpu-a'])
-    expect(await readSelections(dir)).toEqual([])
+    const gpuEntry = catalog.all.find((entry) => (entry.descriptor.requiredBytes ?? 0) > 0)
+    if (gpuEntry === undefined) {
+      // Hosts without a runnable GPU advertise only CPU providers; the Rust suite covers the ledger math.
+      expect(catalog.all.some((entry) => entry.descriptor.id === 'multi-xasr')).toBe(true)
+      return
+    }
+    const capacity = gpuEntry.device?.vramBytes ?? 0
+    if (capacity > 0) {
+      await mkdir(join(dir, 'gpu'), { recursive: true })
+      await writeFile(join(dir, 'gpu', 'vram-ledger.json'), JSON.stringify({
+        version: 1,
+        entries: [{ id: 'held-reservation', providerId: 'held-model', bytes: capacity, pid: process.pid, startedAt: 1 }],
+      }))
+    }
+    const outcome = engine(['select', '--data-root', dir, '--client-id', 'gpu-client', '--role', 'plugin', '--provider', gpuEntry.descriptor.id, '--pid', String(process.pid)]) as { ok: boolean; error?: string }
+    expect(outcome.ok).toBe(false)
+    expect(outcome.error).toMatch(/insufficient GPU memory/u)
+    expect(outcome.error).toContain(gpuEntry.descriptor.id)
+    if (capacity > 0) expect(outcome.error).toContain('held-model')
+    expect(readSelections(dir).map((entry) => entry.clientId)).toContain('gpu-client')
+    expect(engine(['release-selection', '--data-root', dir, '--client-id', 'gpu-client'])).toEqual({ ok: true })
+    expect(readSelections(dir).filter((entry) => entry.clientId === 'gpu-client')).toEqual([])
   })
 })

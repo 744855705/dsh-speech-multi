@@ -2,15 +2,15 @@
  * Keep one client's selection hold and GPU pre-check in step with the provider chosen by its UI.
  *
  * DeepSeek Harness owns the plugin selection and exposes changes through its official `follow()`
- * stream; the plugin does not wrap `configure()` to make this work. The IME calls the same engine
- * selection logic when its own setting changes.
+ * stream; the plugin does not wrap `configure()` to make this work. The native engine owns the
+ * selection ledger and VRAM pre-check: this adapter only calls `dsh-speech-engine select` and
+ * `release-selection`.
  */
+import { execFile } from 'node:child_process'
 import type { Context } from '@deepseek-ai/cordis'
 import type { Config } from '../config.ts'
-import type { VisibleProviders } from '../engine/catalog.ts'
-import { EngineClient } from '../engine/client.ts'
-import { releaseClientSelection, switchSelection } from '../engine/selection.ts'
-import type { EngineSpeechProvider } from './engine-provider.ts'
+import { resolveEngineBinary } from '../engine/binary.ts'
+import type { EngineSpeechProvider, VisibleProviders } from './engine-provider.ts'
 
 interface SelectionSnapshot {
   readonly selection: { readonly providerId: string }
@@ -19,6 +19,25 @@ interface SelectionSnapshot {
 interface FollowService {
   follow(caller: AbortSignal): AsyncIterable<SelectionSnapshot>
   snapshot(): SelectionSnapshot
+}
+
+interface SelectionOutcome {
+  readonly ok: boolean
+  readonly error?: string | undefined
+}
+
+/** Run one engine CLI command and collect its output. */
+function runEngineCli(args: readonly string[]): Promise<string> {
+  const binary = resolveEngineBinary()
+  return new Promise((resolvePromise, rejectPromise) => {
+    execFile(binary, [...args], { encoding: 'utf8', env: process.env, timeout: 60_000 }, (error, stdout, stderr) => {
+      if (error !== null) {
+        rejectPromise(new Error(stderr.trim() || error.message))
+        return
+      }
+      resolvePromise(stdout)
+    })
+  })
 }
 
 /** Keeps the plugin's selected provider held and pre-checked. */
@@ -58,53 +77,47 @@ export class SelectionSync {
     })
   }
 
-  private async unloadProvider(id: string): Promise<void> {
-    const known = this.providers.get(id)
-    if (known !== undefined) {
-      await known.unloadExisting()
-      return
-    }
-    const client = new EngineClient({
-      dataRoot: this.config.dataRoot,
-      providerId: id,
-      role: 'plugin',
-      clientId: `${this.clientId}:unload`,
-    })
+  private async select(providerId: string): Promise<SelectionOutcome> {
+    const output = await runEngineCli([
+      'select', '--data-root', this.config.dataRoot, '--client-id', this.clientId,
+      '--role', 'plugin', '--provider', providerId, '--pid', String(process.pid),
+    ])
+    let parsed: unknown
     try {
-      await client.unloadExisting()
+      parsed = JSON.parse(output)
     } catch {
-      // Best-effort unload when the provider is outside this client's registered map.
-    } finally {
-      client.close()
+      return { ok: false, error: `speech-multi engine returned an unreadable selection result for ${providerId}` }
+    }
+    if (typeof parsed !== 'object' || parsed === null) return { ok: false, error: `speech-multi engine returned an unreadable selection result for ${providerId}` }
+    const record = parsed as { readonly ok?: unknown; readonly error?: unknown }
+    return {
+      ok: record.ok === true,
+      error: typeof record.error === 'string' ? record.error : undefined,
     }
   }
 
-  /** Re-run the VRAM pre-check for the currently selected provider (e.g. after another client freed GPU memory). */
+  private async release(): Promise<void> {
+    await runEngineCli(['release-selection', '--data-root', this.config.dataRoot, '--client-id', this.clientId])
+  }
+
+  private markUnavailable(providerId: string, message: string): void {
+    this.providers.get(providerId)?.setUnavailable(message)
+    this.ctx.logger.warn(message)
+  }
+
+  /** Re-run the selection and VRAM pre-check for the currently selected provider. */
   async recheck(providerId: string): Promise<void> {
-    if (this.disposed || this.current !== providerId) return
-    const target = this.visible.byId.get(providerId)
-    if (target === undefined) return
-    const requiredBytes = target.descriptor.requiredBytes
-    const capacity = target.device?.vramBytes
-    const gpu = target.descriptor.device === 'gpu' && requiredBytes !== undefined && capacity !== undefined && capacity > 0
-      ? { requiredBytes, capacityBytes: capacity }
-      : undefined
-    const result = await switchSelection({
-      dataRoot: this.config.dataRoot,
-      clientId: this.clientId,
-      role: 'plugin',
-      providerId,
-      ...gpu === undefined ? {} : { gpu },
-      unload: async (id) => {
-        await this.unloadProvider(id)
-      },
-    })
-    if (this.disposed || this.current !== providerId) return
-    if (result.ok) {
-      this.providers.get(providerId)?.setUnavailable(undefined)
-    } else {
-      this.providers.get(providerId)?.setUnavailable(result.error)
-      this.ctx.logger.warn(result.error)
+    if (this.disposed || this.current !== providerId || !this.visible.byId.has(providerId)) return
+    try {
+      const result = await this.select(providerId)
+      if (this.disposed || this.current !== providerId) return
+      if (result.ok) {
+        this.providers.get(providerId)?.setUnavailable(undefined)
+      } else {
+        this.markUnavailable(providerId, result.error ?? `speech-multi provider ${providerId} is unavailable`)
+      }
+    } catch (error) {
+      if (!this.disposed) this.ctx.logger.warn(`speech-multi could not re-check ${providerId}: ${String(error)}`)
     }
   }
 
@@ -121,35 +134,15 @@ export class SelectionSync {
     this.current = providerId
     try {
       for (const provider of this.providers.values()) provider.setUnavailable(undefined)
-      const target = this.visible.byId.get(providerId)
-      if (target === undefined) {
-        await releaseClientSelection(this.config.dataRoot, this.clientId, async (id) => {
-          await this.unloadProvider(id)
-        })
+      if (!this.visible.byId.has(providerId)) {
+        await this.release()
         if (previous !== undefined) this.providers.get(previous)?.disconnect?.()
         return
       }
-      const requiredBytes = target.descriptor.requiredBytes
-      const capacity = target.device?.vramBytes
-      const gpu = target.descriptor.device === 'gpu' && requiredBytes !== undefined && capacity !== undefined && capacity > 0
-        ? { requiredBytes, capacityBytes: capacity }
-        : undefined
-      const result = await switchSelection({
-        dataRoot: this.config.dataRoot,
-        clientId: this.clientId,
-        role: 'plugin',
-        providerId,
-        ...gpu === undefined ? {} : { gpu },
-        unload: async (id) => {
-          await this.unloadProvider(id)
-        },
-      })
-      if (previous !== undefined && previous !== providerId) {
-        this.providers.get(previous)?.disconnect?.()
-      }
+      const result = await this.select(providerId)
+      if (previous !== undefined && previous !== providerId) this.providers.get(previous)?.disconnect?.()
       if (!result.ok && !this.disposed) {
-        this.providers.get(providerId)?.setUnavailable(result.error)
-        this.ctx.logger.warn(result.error)
+        this.markUnavailable(providerId, result.error ?? `speech-multi provider ${providerId} is unavailable`)
       }
     } catch (error) {
       this.current = undefined
@@ -163,8 +156,10 @@ export class SelectionSync {
     for (const provider of this.providers.values()) provider.setRecheckHandler?.(undefined)
     this.abort.abort(new Error('speech-multi selection observer disposed'))
     await this.task?.catch(() => undefined)
-    await releaseClientSelection(this.config.dataRoot, this.clientId, async (id) => {
-      await this.unloadProvider(id)
-    })
+    try {
+      await this.release()
+    } catch (error) {
+      this.ctx.logger.warn(`speech-multi could not release the selection hold: ${String(error)}`)
+    }
   }
 }

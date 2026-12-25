@@ -14,10 +14,6 @@
       "types": "./lib/index.d.ts",
       "default": "./lib/index.js"
     },
-    "./worker": {
-      "types": "./lib/worker/entry.d.ts",
-      "default": "./lib/worker/entry.js"
-    },
     "./package.json": "./package.json",
     "./cordis.patch.yml": "./cordis.patch.yml",
     "./locale/*.json": "./locale/*.json",
@@ -35,20 +31,16 @@
     "LICENSE",
     "NOTICE",
     "THIRD_PARTY_NOTICES.md",
+    "bin/**",
     "src"
   ],
   "scripts": {
     "build": "tsc -p tsconfig.json",
-    "build:ime": "tsc -p ime/tsconfig.json",
-    "typecheck": "tsc -p tsconfig.json --noEmit && tsc -p ime/tsconfig.json --noEmit",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
     "test": "vitest run --config vitest.config.ts"
   },
   "dependencies": {
-    "@deepseek-ai/schemastery": "^3.19.0",
-    "onnxruntime-web": "^1.31.1",
-    "sherpa-onnx-node": "1.13.8",
-    "tokenizers": "^0.23.2",
-    "zod": "4.6.6"
+    "@deepseek-ai/schemastery": "^3.19.0"
   },
   "peerDependencies": {
     "@deepseek-ai/cordis": ">=4.1.0 <5.0.0",

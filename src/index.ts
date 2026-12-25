@@ -1,27 +1,64 @@
 /**
  * Registers one DSH provider per visible engine provider.
  *
- * Activation resolves the shared visible catalog, mirrors the machine-level settings into
- * `<dataRoot>/config.json`, and registers thin client adapters. No model is downloaded and no
- * worker or GPU server is started here; preparation and transcription are routed by the provider
- * backends, so the plugin and the system IME share the same backend for a provider.
+ * Activation asks the bundled `dsh-speech-engine catalog` for the visible providers, mirrors the
+ * machine-level settings into `<dataRoot>/config.json`, and registers thin client adapters. No
+ * model is downloaded and no worker or GPU server is started here; preparation and transcription
+ * are routed by the native provider backends, so the plugin and the system IME share the same
+ * backend for a provider.
  */
 import { randomBytes } from 'node:crypto'
+import { execFileSync } from 'node:child_process'
+import { existsSync } from 'node:fs'
 import type { Context } from '@deepseek-ai/cordis'
 import type {} from '@deepseek-ai/dsh-experimental-speech-to-text'
 import type {} from '@deepseek-ai/dsh-subprocess'
-import type { ModelId } from './catalog.ts'
-import { Config, validateConfig } from './config.ts'
-import { resolveVisibleProviders } from './engine/catalog.ts'
+import { Config, validateConfig, type ModelId } from './config.ts'
+import { resolveEngineBinary } from './engine/binary.ts'
 import { writeSharedConfigSync } from './engine/shared-config.ts'
-import { withSuppliedRuntime } from './gpu/host.ts'
 import { installLock, readLock } from './lock.ts'
-import { EngineSpeechProvider } from './plugin/engine-provider.ts'
+import {
+  EngineSpeechProvider,
+  type ResolvedProvider,
+  type VisibleProviders,
+} from './plugin/engine-provider.ts'
 import { SelectionSync } from './plugin/selection-sync.ts'
 
 export { Config } from './config.ts'
 export const name = 'dsh-speech-multi'
 export const inject = ['speechToText', 'subprocess']
+
+interface CatalogResponse {
+  readonly tier: string
+  readonly maxRecordingSeconds: number
+  readonly defaultImeProviderId?: string | null | undefined
+  readonly all: readonly ResolvedProvider[]
+}
+
+/** Android hosts receive their GPU runtime from the app instead of compiling one locally. */
+function withSuppliedRuntime(given: Config): Config {
+  if (given.gpuRuntimeDir !== undefined) return given
+  if (process.platform !== 'linux') return given
+  if (!existsSync('/system/lib64/libc.so') || !existsSync('/vendor/lib64/hw')) return given
+  const supplied = process.env.DSH_GPU_RUNTIME?.trim()
+  if (supplied === undefined || supplied.length === 0) return given
+  return { ...given, gpuRuntimeDir: supplied }
+}
+
+/** Resolve the visible provider catalog through the native engine. */
+function resolveCatalog(dataRoot: string): VisibleProviders {
+  const binary = resolveEngineBinary()
+  const output = execFileSync(binary, ['catalog', '--data-root', dataRoot], { encoding: 'utf8', env: process.env })
+  const parsed = JSON.parse(output) as CatalogResponse
+  if (!Array.isArray(parsed.all)) throw new Error('speech-multi engine catalog returned no provider list')
+  return {
+    all: parsed.all,
+    byId: new Map(parsed.all.map((entry) => [entry.descriptor.id, entry])),
+    defaultImeProviderId: parsed.defaultImeProviderId ?? undefined,
+    tier: parsed.tier,
+    maxRecordingSeconds: parsed.maxRecordingSeconds,
+  }
+}
 
 /**
  * Register the visible providers as separate DSH providers and install the selection lock.
@@ -39,14 +76,14 @@ export function apply(ctx: Context, given: Config): void {
   } catch (error) {
     ctx.logger.warn(`speech-multi could not write the shared configuration: ${String(error)}`)
   }
-  const visible = resolveVisibleProviders(config, { logger: ctx.logger, platform: process.platform })
+  const visible = resolveCatalog(config.dataRoot)
   const pluginClientId = `plugin:${process.pid}:${randomBytes(6).toString('hex')}`
   const providers = new Map<string, EngineSpeechProvider>()
   const refreshAll = (): void => {
     for (const provider of providers.values()) void provider.refreshLocal()
   }
   for (const resolved of visible.all) {
-    const provider = new EngineSpeechProvider(ctx, config, resolved.descriptor, resolved, {
+    const provider = new EngineSpeechProvider(ctx, config, resolved, {
       role: 'plugin',
       clientId: `${pluginClientId}:${resolved.descriptor.id}`,
       onReady: refreshAll,
