@@ -7,3 +7,15 @@ publish = false
 
 [lints]
 workspace = true
+
+[dependencies]
+async-trait = "0.1.92"
+futures-util = { version = "0.3.34", default-features = false, features = ["std"] }
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+zbus.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2.191"
