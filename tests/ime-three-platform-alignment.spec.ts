@@ -10,7 +10,6 @@
  */
 import { describe, expect, it } from 'vitest'
 import { existsSync, readFileSync } from 'node:fs'
-import { DEFAULT_UI_SPEC } from '../ime/helper/ui-spec.ts'
 
 interface FloatingMicStateSpec {
   readonly bg: string
@@ -105,7 +104,7 @@ const windowsRgbTuple = (hex: string): string => {
 }
 
 describe('three-platform IME alignment', () => {
-  it('keeps ime/shared/ui-spec.json and its TypeScript mirror as one visual contract', () => {
+  it('keeps ime/shared/ui-spec.json as the single visual contract embedded in the Rust helper', () => {
     expect(uiSpec.version).toBe(1)
     expect(uiSpec.floatingMic.shape).toBe('rounded-square')
     expect(uiSpec.floatingMic.cornerRadiusRatio).toBe(0.28)
@@ -140,8 +139,9 @@ describe('three-platform IME alignment', () => {
     for (const label of MENU_LABELS) expect(menuLabels).toContain(label)
     for (const label of menuLabels) expect(label.trim().length).toBeGreaterThan(0)
 
-    // The TS mirror must not drift from the JSON source of truth.
-    expect(DEFAULT_UI_SPEC).toEqual(uiSpec)
+    // The Rust helper embeds the JSON source of truth at compile time; the retired TS mirror is gone.
+    expect(repoFile('rust/crates/ime-helper/src/ui_spec.rs')).toContain('include_bytes!("../../../../ime/shared/ui-spec.json")')
+    expect(repoHas('ime/helper/ui-spec.ts')).toBe(false)
   })
 
   it('bakes the 28% squircle, six state colours, dark HUD card and unified menu into all three shells', () => {
@@ -170,56 +170,56 @@ describe('three-platform IME alignment', () => {
   it('consumes the shared control protocol on every platform and in the helper', () => {
     const consumers: ReadonlyArray<{
       readonly field: string
-      readonly helperFiles: readonly string[]
+      readonly rustFiles: readonly string[]
       readonly macFiles: readonly string[]
       readonly linuxFiles: readonly string[]
       readonly windowsFiles: readonly string[]
     }> = [
       {
         field: 'hudEnabled',
-        helperFiles: ['ime/helper/server.ts', 'ime/helper/session.ts', 'ime/helper/settings.ts'],
+        rustFiles: ['rust/crates/ime-helper/src/server.rs', 'rust/crates/ime-helper/src/session.rs', 'rust/crates/ime-helper/src/settings.rs'],
         macFiles: ['ime/macos/Sources/DSHRuntime.swift'],
         linuxFiles: ['ime/linux/overlay/main.cpp', 'ime/linux/overlay/overlayhudwindow.cpp'],
         windowsFiles: ['ime/windows/src/tray-helper.cpp'],
       },
       {
         field: 'floatingMicPosition',
-        helperFiles: ['ime/helper/server.ts', 'ime/helper/session.ts', 'ime/helper/settings.ts'],
+        rustFiles: ['rust/crates/ime-helper/src/server.rs', 'rust/crates/ime-helper/src/session.rs', 'rust/crates/ime-helper/src/settings.rs'],
         macFiles: ['ime/macos/Sources/DSHRuntime.swift'],
         linuxFiles: ['ime/linux/overlay/main.cpp'],
         windowsFiles: ['ime/windows/src/tray-helper.cpp'],
       },
       {
         field: 'set-mic-position',
-        helperFiles: ['ime/helper/server.ts'],
+        rustFiles: ['rust/crates/ime-helper/src/server.rs'],
         macFiles: ['ime/macos/Sources/DSHFloatingMic.swift'],
         linuxFiles: ['ime/linux/overlay/main.cpp'],
         windowsFiles: ['ime/windows/src/tray-helper.cpp'],
       },
       {
         field: 'triggerSource',
-        helperFiles: ['ime/helper/session.ts', 'ime/helper/status-notifier.ts'],
+        rustFiles: ['rust/crates/ime-helper/src/session.rs'],
         macFiles: ['ime/macos/Sources/DSHRuntime.swift'],
         linuxFiles: ['ime/linux/overlay/main.cpp'],
         windowsFiles: ['ime/windows/src/tray-helper.cpp'],
       },
       {
         field: 'providerName',
-        helperFiles: ['ime/helper/server.ts', 'ime/helper/session.ts'],
+        rustFiles: ['rust/crates/ime-helper/src/server.rs'],
         macFiles: ['ime/macos/Sources/DSHRuntime.swift'],
         linuxFiles: ['ime/linux/overlay/main.cpp'],
         windowsFiles: ['ime/windows/src/tray-helper.cpp'],
       },
       {
         field: 'preserveError',
-        helperFiles: ['ime/helper/session.ts', 'ime/helper/status-notifier.ts'],
+        rustFiles: ['rust/crates/ime-helper/src/session.rs'],
         macFiles: ['ime/macos/Sources/DSHRuntime.swift'],
         linuxFiles: ['ime/linux/overlay/main.cpp'],
         windowsFiles: ['ime/windows/src/tray-helper.cpp'],
       },
       {
         field: 'shutdown',
-        helperFiles: ['ime/helper/server.ts', 'ime/helper/cli.ts'],
+        rustFiles: ['rust/crates/ime-helper/src/server.rs', 'rust/crates/ime-helper/src/cli.rs'],
         macFiles: ['ime/macos/Sources/DSHRuntime.swift'],
         linuxFiles: ['ime/linux/overlay/helperclient.cpp'],
         windowsFiles: ['ime/windows/src/tray-helper.cpp'],
@@ -227,7 +227,7 @@ describe('three-platform IME alignment', () => {
     ]
 
     for (const consumer of consumers) {
-      for (const file of consumer.helperFiles) {
+      for (const file of consumer.rustFiles) {
         expect(stripComments(repoFile(file)), file + ' must consume ' + consumer.field).toContain(consumer.field)
       }
       for (const file of consumer.macFiles) {
@@ -242,7 +242,7 @@ describe('three-platform IME alignment', () => {
     }
   })
 
-  it('supports --device and --list-devices in all three recorders', () => {
+  it('supports --device and --list-devices in the native recorders', () => {
     const macRecorder = stripComments(repoFile('ime/macos/Sources/DSHRecorder.swift'))
     const macMain = stripComments(repoFile('ime/macos/Sources/main.swift'))
     expect(macMain).toContain('--list-devices')
@@ -250,13 +250,16 @@ describe('three-platform IME alignment', () => {
     expect(macRecorder).toMatch(/func listDevices\(/u)
     expect(macRecorder).toContain('deviceUID')
 
-    const windowsRecorder = stripComments(repoFile('ime/windows/src/wasapi-recorder.cpp'))
-    expect(windowsRecorder).toContain('L"--list-devices"')
-    expect(windowsRecorder).toContain('L"--device"')
-
-    const helperRecorder = stripComments(repoFile('ime/helper/recorder.ts'))
-    expect(helperRecorder).toContain('--list-devices')
-    expect(helperRecorder).toContain('--device')
+    const writer = stripComments(repoFile('rust/crates/ime-helper/src/recorder.rs'))
+    expect(writer).toContain('--list-devices')
+    expect(writer).toContain('--device')
+    // Windows records in-process through the Rust WASAPI backend: capture endpoints are
+    // enumerated with the windows crate instead of a separate recorder executable.
+    const windowsWasapi = stripComments(repoFile('rust/crates/ime-helper/src/wasapi.rs'))
+    expect(windowsWasapi).toContain('EnumAudioEndpoints')
+    expect(windowsWasapi).toContain('--device')
+    expect(repoHas('ime/windows/src/wasapi-recorder.cpp')).toBe(false)
+    expect(repoHas('ime/helper/recorder.ts')).toBe(false)
   })
 
   it('has removed the competing settings entries and keeps one Linux ExternalOption', () => {
@@ -270,4 +273,3 @@ describe('three-platform IME alignment', () => {
     expect(externalOptions, 'the fcitx5 addon must expose exactly one settings button').toHaveLength(1)
   })
 })
-

@@ -198,11 +198,10 @@ a successful build. Source archives and their SHA-256 digests are pinned in `run
 are fetched from the `mimo-v1` release, and are cached under `<dataRoot>/.cache`. Linux and
 Windows HIP are the exercised source-build platforms; CUDA and Vulkan use the same flow but were
 not exercised here. On Windows HIP, hipcc strips the quotes from string-valued `-D` definitions
-and links with `-nostdlib`; preparation therefore runs hipcc through a Node launcher that
-re-escapes those definitions, and appends clang's compiler-rt builtins archive to the C++ standard
-libraries so the host code's `__builtin_cpu_supports` can resolve `__cpu_model`. Other platforms
-and backends keep the plain compiler command line. Android and macOS are out of scope for this
-provider.
+and links with `-nostdlib`; the native engine re-escapes those definitions in the generated build
+command, and appends clang's compiler-rt builtins archive to the C++ standard libraries so the host
+code's `__builtin_cpu_supports` can resolve `__cpu_model`. Other platforms and backends keep the
+plain compiler command line. Android and macOS are out of scope for this provider.
 
 ### Hidden X-ASR CrispASR providers
 
@@ -232,8 +231,9 @@ github:744855705/dsh-speech-multi
 ```
 
 That is the same form the previous FireRed plugin used. `lib/` is committed and there is no
-build step, so the tarball works as-is. Installing requires Node 22 or newer, because the worker
-uses `zlib` zstd decompression and WebAssembly.
+build step, so the tarball works as-is. Installing requires Node 22 or newer for the DSH host; the
+plugin is a thin TypeScript bridge and the speech engine is a bundled native Rust binary
+(`bin/<platform>-<arch>/dsh-speech-engine`) with no runtime download.
 
 The manifest declares `engines.dsh: >=0.2.2-rc.1 <=0.5.0`, the same floor the previous FireRed
 plugin used. This plugin calls a subset of that plugin's DSH surface — it registers providers and
@@ -369,7 +369,7 @@ behaviour with no disk write, so removing the plugin restores whatever was selec
 
 ## Shared engine and system IME
 
-- **Providers and visibility**: `src/engine/catalog.ts` is the single source for all providers.
+- **Providers and visibility**: `rust/crates/speech-engine/src/catalog.rs` is the single source for all providers.
   The visible set is `multi-xasr`, four Qwen3 GPU providers and two MiMo providers; `multi-funasr`
   and the three CrispASR X-ASR providers are hidden by the catalog's `hidden` flag and have no
   runtime switch. The plugin applies its own `enabledModels` filter on top; the IME does not inherit
@@ -384,8 +384,8 @@ behaviour with no disk write, so removing the plugin restores whatever was selec
   states (`idle` `#1F6FEB`, `recording` `#CF222E`, `busy` `#6E7781`, `preview` `#1A7F37`, `error`
   `#D97706`, `disconnected` `#57606A`), the dark status HUD card (`#1C1C20` at 92%, 10 px radius,
   five states, 5 s error window) and the unified menu copy. macOS (AppKit/CoreGraphics), Linux
-  (Qt6) and Windows (GDI+) render from that table, and `ime/helper/ui-spec.ts` mirrors it for the
-  helper and the Web settings page.
+  (Qt6) and Windows (GDI+) render from that table, while the Rust IME helper embeds the JSON and
+  the Web settings page at compile time.
 - **Unified local Web settings center**: one loopback page (`ime/settings-web/`, opened with
   `dsh-speech-ime-helper settings-web`) serves all three platforms from the same native menus and
   desktop entries: model preparation and preparation-lock management, the microphone picker,
@@ -410,22 +410,27 @@ behaviour with no disk write, so removing the plugin restores whatever was selec
   left-click `toggle-dictation`/preview-confirm behavior, state colours, right-click menu, tray icon
   and `floatingMicSize` live sizing as Windows. It starts when the fcitx5 input method activates or
   from its desktop entry (no login autostart), stays running when switching input methods, and
-  exits only from 退出; its watchdog restarts the Node helper with 2/4/8/15 s backoff. The overlay
+  exits only from 退出; its watchdog restarts the native helper with 2/4/8/15 s backoff. The overlay
   needs `qt6-base` and `layer-shell-qt`. It draws the same dark status/preview/error HUD as the
   other platforms (`OverlayHudWindow`, `#1C1C20` at 92%): on Wayland it anchors above the floating
   button or bottom-centre, on X11 near the pointer/caret, while the fcitx5 preedit keeps the inline
   status and notifications stay a fallback.
-  A lightweight Node helper (`ime/helper/`, built into `lib/ime/helper/entry.js`) reuses the engine
-  client logic and records through `pw-record`, `parecord` or `arecord` at 16 kHz mono PCM16. The
-  Web settings page is `dsh-speech-ime-helper settings-web`; build the payload with
-  `node ime/build-linux-package.mjs` (it does not install anything). `ime/linux/PKGBUILD` packages
-  that payload.
+  The native Rust helper (`dsh-speech-ime-helper`, built from `rust/crates/ime-helper`) owns the
+  control socket, provider selection and recording through `pw-record`, `parecord` or `arecord`
+  at 16 kHz mono PCM16, and launches the sibling `dsh-speech-engine`. The Web settings page is
+  `dsh-speech-ime-helper settings-web`; build the payload with `node ime/build-linux-package.mjs`
+  (it does not install anything). The builder compiles the Rust helper/engine, installs them with
+  the `sherpa-onnx`/`onnxruntime` shared libraries under `/usr/lib/dsh-speech-ime` plus a
+  `/usr/bin/dsh-speech-ime-helper` symlink, and embeds no Node runtime or `node_modules`.
+  `ime/linux/PKGBUILD` packages that payload; `python` is only an optional IBus frontend dependency.
 - **Windows IME**: `ime/windows/` contains the tray helper (single global hotkey source,
-  microphone icon), a WASAPI recorder, a TSF text service that commits final transcripts,
-  and a Web settings entry. The tray's **设置...** menu opens the shared Web
-  settings page via `node entry.js settings-web` (no PowerShell); the installer also adds a
-  Start Menu shortcut **DSH 语音输入设置** to the same page. The tray reads the parsed hotkey
-  from the Node helper's `hello`/`settings` events so changes apply without a restart; when a
+  microphone icon), a TSF text service that commits final transcripts, and a Web settings entry.
+  Microphone capture uses the in-process native WASAPI implementation of
+  `dsh-speech-ime-helper.exe` (no separate recorder executable). The tray's **设置...** menu opens
+  the shared Web settings page via `dsh-speech-ime-helper.exe settings-web` (no PowerShell); the
+  installer also adds a Start Menu shortcut **DSH 语音输入设置** to the same page. The tray reads
+  the parsed hotkey from the native helper's `hello`/`settings` events so changes apply without a
+  restart; when a
   TSF context owns the focus the helper marks text events for that socket only and the tray
   skips SendInput, otherwise the tray inserts with SendInput Unicode. In every input-method
   mode the tray shows one unified topmost click-through HUD below the text caret with
@@ -452,17 +457,22 @@ behaviour with no disk write, so removing the plugin restores whatever was selec
   (取消录音 while recording; 确认上屏/取消预览 while previewing; 打开设置…, 隐藏/显示麦克风悬浮窗,
   打开配置目录, 退出). The six-state colours show idle/recording/busy/preview/error/disconnected.
   The installer sets
-  `CloseApplications=no`/`RestartApplications=no`, stops only input-method-owned processes under
-  `{app}`, and registers a per-build content-hashed TSF DLL (`dsh-speech-ime-tsf-<hash>.dll`) that
-  is never overwritten on upgrade (`onlyifdoesntexist`), so upgrading never asks to close
-  DeepSeek Harness or unrelated apps.
-  `node ime/build-windows-package.mjs` builds the MSVC/CMake native targets and stages the payload;
+  `CloseApplications=no`/`RestartApplications=no`, `SolidCompression=no`, stops only
+  input-method-owned processes under `{app}` through
+  `dsh-speech-ime-helper.exe stop-self --app-dir "{app}"` (skipped when the helper is not
+  installed yet, and never extracted to `%TEMP%`), and registers a per-build content-hashed TSF
+  DLL (`dsh-speech-ime-tsf-<hash>.dll`) that is never overwritten on upgrade
+  (`onlyifdoesntexist`), so upgrading never asks to close DeepSeek Harness or unrelated apps.
+  An optional Authenticode signing hook is available through `ISCC /DDSH_SIGN_TOOL_NAME=...`.
+  `node ime/build-windows-package.mjs --lib-dir <dir>` builds the Rust helper/engine and the
+  MSVC/CMake native targets and stages the payload together with the sherpa-onnx/ONNX Runtime
+  DLLs; no Node runtime is bundled.
   `ime/windows/installer.iss` is compiled with Inno Setup into
   `ime/windows/dist/dsh-speech-ime-setup.exe`. The Windows host build and installer compile were
   run here; installing and live testing TSF composition/microphone/remote are left to the user.
   See `ime/windows/README.md`.
 - **macOS IME (InputMethodKit)**: `ime/macos/` contains a Swift input method bundle whose server
-  talks to the same Node IME helper over its control socket. The app process carries the IMK
+  talks to the same native Rust IME helper over its control socket. The app process carries the IMK
   controller plus the macOS desktop surfaces: a global `CGEventTap` hotkey (with IMK fallback
   that releases on modifier polling or a second press and helper-side queued release),
   menu-bar and CoreGraphics 28%-rounded-square floating microphone controls, the unified dark
@@ -472,18 +482,22 @@ behaviour with no disk write, so removing the plugin restores whatever was selec
   IMK client is active and falls back to CGEvent injection otherwise. The helper's single
   instance is decided by the OS socket binding, not a file lock. The bundle executable also
   implements `--record` (AVAudioEngine → 16 kHz mono PCM16 WAV), `--inject-key`/`--inject-media`/
-  `--inject-text` (CGEvent) and `--access` (Accessibility probe), and the Node helper's macOS
+  `--inject-text` (CGEvent) and `--access` (Accessibility probe), and the Rust helper's macOS
   branches call those modes. Build a staged `.app` on macOS with
   `node ime/build-macos-package.mjs`; it defaults to the host architecture (Intel x86_64 on an
-  Intel Mac) and supports `--universal`, which compiles both `-target` slices and merges them with
-  `xcrun lipo -create`, when both Node runtimes are supplied. The macOS remote
+  Intel Mac) and supports `--universal`, which builds both Swift and Rust slices and merges them
+  with `xcrun lipo -create`. The per-slice sherpa-onnx/ONNX Runtime dylibs are supplied through
+  `--lib-dir-x64`/`--lib-dir-arm64` (or `DSH_SHERPA_LIB_DIR_X64`/`DSH_SHERPA_LIB_DIR_ARM64`);
+  the bundle contains no Node runtime or `node_modules`. The macOS remote
   layer follows the latest address ↔ CoreBluetooth UUID identity binding and per-frame/report
   source filtering from the DSH remote plugin. The app and remote helper were compiled, signed
   and exercised locally on this Mac; installing the input source, TCC grants, real dictation and
   a physical remote remain manual. See `ime/macos/README.md` and `ime/README.md`.
-- **Triggers and remote controls**: `ime/helper/triggers.ts` defines a `TriggerSource` that
-  emits press/release/cancel/confirm. The keyboard addon is the first source; the optional G9N9N
-  remote adds its own capture path under `ime/remote/` without changing the local recording path.
+- **Triggers and remote controls**: `rust/crates/ime-helper/src/triggers.rs` defines the trigger
+  hub that emits press/release/cancel/confirm. The keyboard addon is the first source; the optional
+  G9N9N remote adds its own capture path in `rust/crates/ime-remote/` (the Win32 and Darwin
+  native helper sources remain under `ime/remote/host/platform/`) without changing the local
+  recording path.
   The remote is off by default, must be bound to one explicitly selected remote, and never
   auto-selects or checks for another process using it. Its microphone key always uses the remote
   microphone; every other trigger (hotkey and mapped IME functions) uses the system default
@@ -561,7 +575,7 @@ default.
 
 - The fcitx5 addon was compiled as a module and the helper socket protocol was exercised, but the
   addon was not installed into a live fcitx5 session or typed into real applications here.
-- The Windows tray helper, WASAPI recorder, TSF text service and remote helper were built on the
+- The Windows tray helper, in-process Rust WASAPI recording, TSF text service and remote helper were built on the
   Windows host and the Inno Setup package was produced, but the text service was not registered or
   installed in this task; live TSF composition, microphone capture and the physical remote paths
   remain the user's install test. The Windows 10 path for the 26.2 ETW key transport is unvalidated.

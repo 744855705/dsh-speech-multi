@@ -2,9 +2,9 @@
 
 `ime/macos/` is the macOS system input method for DSH Speech Multi. It is an
 InputMethodKit app bundle (`LSUIElement` accessory) that owns no speech engine of
-its own: it connects to the same Node IME helper as the Linux fcitx5 addon and
-Windows tray helper, and the shared speech engine remains under `src/engine/`
-and the voice/remote-control work remains in `ime/helper/` and `ime/remote/`.
+its own: it launches the same native Rust IME helper (`dsh-speech-ime-helper`) as the Linux
+fcitx5 addon and Windows tray helper, and the shared speech engine, voice and remote-control
+work live in `rust/crates/` (`speech-engine`, `ime-helper`, `ime-remote`).
 
 The input-method process also carries the native desktop surfaces: the menu-bar
 item, the floating microphone button, the caret-following HUD, the global hotkey
@@ -38,34 +38,36 @@ the app bundle under `Contents/Resources/app/build/darwin/`.
 
 ## Build (on macOS)
 
-Requirements: macOS 11+, Xcode command line tools (`xcrun`, `swiftc`), Node.js
-and pnpm, and the workspace dependencies installed (`pnpm install`).
+Requirements: macOS 11+, Xcode command line tools (`xcrun`, `swiftc`), Rust stable with the
+requested targets (`rustup target add x86_64-apple-darwin aarch64-apple-darwin` for universal),
+Node.js and pnpm for the staging scripts, the workspace dependencies installed (`pnpm install`),
+and per-slice sherpa-onnx/ONNX Runtime dylibs from the `sherpa-onnx-darwin-x64` /
+`sherpa-onnx-darwin-arm64` packages.
 
 ```bash
 # Host architecture: x86_64 on an Intel Mac, arm64 on Apple Silicon.
-node ime/build-macos-package.mjs
+node ime/build-macos-package.mjs --lib-dir /path/to/darwin-<arch>/package
 
-# Explicit slices (a non-host slice needs DSH_SPEECH_IME_NODE_BIN pointing at
-# a matching Node executable).
-node ime/build-macos-package.mjs --arch x64
-node ime/build-macos-package.mjs --arch arm64
+# Explicit slices; each needs the matching Rust target and dylibs.
+node ime/build-macos-package.mjs --arch x64 --lib-dir-x64 /path/to/darwin-x64/package
+node ime/build-macos-package.mjs --arch arm64 --lib-dir-arm64 /path/to/darwin-arm64/package
 
-# Universal Swift slices: each slice is compiled with an explicit -target and the main
-# binary is merged with `xcrun lipo -create`. Both architectures' Node runtimes must be supplied:
-DSH_SPEECH_IME_NODE_X64=/path/to/x64/node \
-DSH_SPEECH_IME_NODE_ARM64=/path/to/arm64/node \
-node ime/build-macos-package.mjs --universal
+# Universal: both Swift and Rust slices are compiled with an explicit -target and merged
+# with `xcrun lipo -create`; the dylibs for both slices are merged the same way.
+node ime/build-macos-package.mjs --universal \
+  --lib-dir-x64 /path/to/darwin-x64/package \
+  --lib-dir-arm64 /path/to/darwin-arm64/package
 ```
+
+`DSH_SHERPA_LIB_DIR` (single slice) and `DSH_SHERPA_LIB_DIR_X64` /
+`DSH_SHERPA_LIB_DIR_ARM64` (universal/slice) are accepted instead of the flags.
 
 In a sandbox that denies the default compiler module cache, point the cache at a
 writable directory, for example
 `CLANG_MODULE_CACHE_PATH=.dsh/.tmp/clang-module-cache` and
 `SWIFT_MODULECACHE_PATH=.dsh/.tmp/swift-module-cache`.
 
-Universal mode also needs the optional native runtime packages for both
-architectures (for example `sherpa-onnx-darwin-x64` and
-`sherpa-onnx-darwin-arm64`) installed on the build host; `manifest.json`
-records the packages it copied and any optional ones it could not find.
+`manifest.json` records the architecture, Rust slices, libraries and signing identity.
 
 The builder writes a staged tree to `ime/dist/macos/`:
 
@@ -78,20 +80,23 @@ ime/dist/macos/
 │       ├── Resources/DSH.tiff
 │       ├── Resources/*.lproj/InfoPlist.strings
 │       └── Resources/app/
-│           ├── node              (or node-x64 + node-arm64 in universal mode)
-│           ├── lib/ime/...       (tsc output: helper + remote + shared engine)
+│           ├── dsh-speech-ime-helper      (Rust helper, universal in universal mode)
+│           ├── dsh-speech-engine          (Rust engine, universal in universal mode)
+│           ├── libsherpa-onnx-c-api.dylib (universal in universal mode)
+│           ├── libonnxruntime.dylib       (universal in universal mode)
+│           ├── profiles/bluetooth-logging.mobileconfig
 │           ├── ime/settings-web/ (local settings page)
 │           ├── runtime/          (runtime/assets.json)
-│           ├── build/darwin/g9n9n-helper
-│           └── node_modules/     (runtime package closure)
+│           └── build/darwin/g9n9n-helper
 └── manifest.json
 ```
 
-It runs `pnpm build:ime`, compiles the Swift sources with
+It builds the Rust helper and engine for the requested architectures (universal mode merges the
+slices with `xcrun lipo -create`), compiles the Swift sources with
 `swiftc -swift-version 5` (universal mode compiles both `-target` slices and merges them with
-`xcrun lipo -create`), builds `g9n9n-helper` via
-`ime/scripts/build-darwin-helper.mjs`, copies the settings page and runtime
-assets, verifies the packaged engine/helper/profile files, and signs the app.
+`xcrun lipo -create`), builds `g9n9n-helper` via `ime/scripts/build-darwin-helper.mjs`, stages
+the shared settings assets and the Bluetooth profile, verifies the native payload, and signs
+every nested binary and the bundle.
 `DSH_SPEECH_MACOS_SIGN_IDENTITY` selects a Developer ID identity when present;
 otherwise it applies an ad-hoc signature (`codesign --sign -`), which is enough
 for local use and gives the bundle a stable identity for TCC. Nothing is
@@ -131,14 +136,16 @@ subsequent updates no longer require re-granting.
   the DSH input source.
 - The default chord is **Control+Option+Space** on macOS (the shared config stores
   it as `Ctrl+Alt+Space`; Alt is Option on macOS).
-- The helper is started (`node lib/ime/helper/entry.js serve`) with
+- The helper is started (`Contents/Resources/app/dsh-speech-ime-helper serve`) with
   `DSH_SPEECH_IME_SOCKET` pointing at
   `~/Library/Application Support/dsh-speech-ime/control.sock` (override with
   `DSH_SPEECH_IME_SOCKET` or `DSH_SPEECH_IME_APP_SUPPORT`). If a helper is
   already listening, the app attaches without starting another; a helper that
   exits is restarted with a 1 s watchdog and 2/4/8/15 s backoff, reset after 15 s
   of health. Helper stdout/stderr go to
-  `~/Library/Application Support/dsh-speech-ime/helper.log`.
+  `~/Library/Application Support/dsh-speech-ime/helper.log`. The app sets
+  `DSH_SPEECH_ENGINE_BIN` to the sibling `dsh-speech-engine` and `G9N9N_HELPER_PATH` to the
+  bundled remote helper.
 - State, preview, commit and error events arrive on the reader connection;
   triggers, `toggle-dictation` and settings commands go on a separate write-only
   connection marked `{"type":"writer"}` so it never receives broadcasts.
@@ -162,7 +169,7 @@ subsequent updates no longer require re-granting.
   preparation and preparation-lock management, the microphone picker, hotkey recording,
   HUD/floating-microphone appearance, position reset, a standalone permission/diagnostics card
   and the optional G9N9N remote. The IMK input-method menu opens it via
-  `node lib/ime/helper/entry.js settings-web` (`打开语音输入设置…`), and the status-bar menu has
+  `dsh-speech-ime-helper settings-web` (`打开语音输入设置…`), and the status-bar menu has
   `打开设置…`.
 - The HUD paints the unified dark card from `ime/shared/ui-spec.json` (`#1C1C20` at 92%, 10 px
   rounded corners, a 1 px white border, accent-coloured title) and follows the focused caret
@@ -340,7 +347,7 @@ settings itself.
   its default designated requirement is pinned to the bundle identifier so TCC
   grants survive rebuilds once the pre-0.1.6 cdhash-pinned entry is replaced.
   There is no login-item autostart and no DMG/PKG installer. TCC attribution
-  between the app, the Node helper and `g9n9n-helper` must be checked on the
+  between the app, the native helper and `g9n9n-helper` must be checked on the
   target Mac.
 - Real remote microphone/key validation with a physical G9N9N and simultaneous
   use by the DSH remote plugin are hardware-dependent and remain a manual check.
