@@ -10,3 +10,4 @@ workspace = true
 
 [dependencies]
 ime-helper = { path = "../../crates/ime-helper" }
+tokio = { workspace = true }
