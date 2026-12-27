@@ -1,0 +1,52 @@
+# Shared Cargo workspace for the Rust unification of dsh-speech-multi.
+
+[workspace]
+resolver = "2"
+members = [
+    "crates/speech-protocol",
+    "crates/speech-platform",
+    "crates/speech-assets",
+    "crates/speech-audio",
+    "crates/speech-sherpa",
+    "crates/speech-gpu",
+    "crates/speech-crisp",
+    "crates/speech-engine",
+    "crates/ime-remote",
+    "crates/ime-helper",
+    "bins/dsh-speech-engine",
+    "bins/dsh-speech-ime-helper",
+]
+
+[workspace.package]
+edition = "2021"
+version = "0.4.0-alpha.1"
+license = "Apache-2.0"
+
+[workspace.lints.rust]
+unsafe_code = "warn"
+
+[workspace.lints.clippy]
+unwrap_used = "warn"
+
+# The unified dependencies are declared before the parallel follow-up crates use them.
+[workspace.lints.cargo]
+unused_workspace_dependencies = "allow"
+
+# Unified dependency versions for every crate in the workspace.
+# reqwest uses rustls only so no system TLS library is ever linked.
+[workspace.dependencies]
+anyhow = "1.0.104"
+flate2 = { version = "1.1.10", default-features = false, features = ["rust_backend"] }
+getrandom = "0.2.17"
+libc = "0.2.191"
+libloading = "0.8.9"
+ort = { version = "2.0.0-rc.15", default-features = false, features = ["load-dynamic"] }
+reqwest = { version = "0.12.28", default-features = false, features = ["rustls-tls", "json", "stream", "multipart"] }
+ruzstd = "0.9.1"
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = { version = "1.0.154", features = ["preserve_order"] }
+sha2 = "0.11.3"
+tar = { version = "0.4.46", default-features = false }
+thiserror = "2.0.21"
+tokio = { version = "1.53.3", features = ["macros", "rt-multi-thread", "net", "process", "sync", "time", "fs", "io-util", "signal"] }
+zbus = "5.19.0"

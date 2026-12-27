@@ -1,0 +1,16 @@
+node_modules/
+*.tsbuildinfo
+.DS_Store
+*.tgz
+.dsh/
+.dsh-code-index/
+.tasks/
+.agents/
+mimo-v2.5-asr-gguf/
+ime/dist/
+ime/windows/dist/
+/build/
+.worktrees/
+/rust/target
+/bin/
+/lib/

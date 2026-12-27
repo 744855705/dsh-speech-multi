@@ -1,0 +1,79 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CFBundleDevelopmentRegion</key>
+  <string>zh_CN</string>
+  <key>CFBundleDisplayName</key>
+  <string>DSH 语音输入法</string>
+  <key>CFBundleExecutable</key>
+  <string>DSH Speech IME</string>
+  <key>CFBundleIdentifier</key>
+  <string>io.github.inputmethod.dshspeechime.macos</string>
+  <key>CFBundleInfoDictionaryVersion</key>
+  <string>6.0</string>
+  <key>CFBundleName</key>
+  <string>DSH Speech IME</string>
+  <key>CFBundlePackageType</key>
+  <string>APPL</string>
+  <key>CFBundleShortVersionString</key>
+  <string>0.1.8</string>
+  <key>CFBundleSignature</key>
+  <string>????</string>
+  <key>CFBundleVersion</key>
+  <string>12</string>
+  <key>InputMethodConnectionName</key>
+  <string>io.github.inputmethod.dshspeechime.macos_Connection</string>
+  <key>InputMethodServerControllerClass</key>
+  <string>DSHSpeechInputController</string>
+  <key>TISInputSourceID</key>
+  <string>io.github.inputmethod.dshspeechime.macos</string>
+  <key>TISIntendedLanguage</key>
+  <string>zh-Hans</string>
+  <key>TISIconIsTemplate</key>
+  <true/>
+  <key>tsInputMethodIconFileKey</key>
+  <string>DSH.tiff</string>
+  <key>ComponentInputModeDict</key>
+  <dict>
+    <key>tsInputModeListKey</key>
+    <dict>
+      <key>io.github.inputmethod.dshspeechime.macos.mode</key>
+      <dict>
+        <key>TISInputSourceID</key>
+        <string>io.github.inputmethod.dshspeechime.macos.mode</string>
+        <key>TISIntendedLanguage</key>
+        <string>zh-Hans</string>
+        <key>tsInputModeDefaultStateKey</key>
+        <true/>
+        <key>tsInputModeIsVisibleKey</key>
+        <true/>
+        <key>tsInputModePrimaryInScriptKey</key>
+        <true/>
+        <key>tsInputModeScriptKey</key>
+        <string>smUnicodeScript</string>
+        <key>tsInputModeMenuIconFileKey</key>
+        <string>DSH.tiff</string>
+      </dict>
+    </dict>
+    <key>tsVisibleInputModeOrderedArrayKey</key>
+    <array>
+      <string>io.github.inputmethod.dshspeechime.macos.mode</string>
+    </array>
+  </dict>
+  <key>LSMinimumSystemVersion</key>
+  <string>11.0</string>
+  <key>LSUIElement</key>
+  <true/>
+  <key>NSHighResolutionCapable</key>
+  <true/>
+  <key>NSPrincipalClass</key>
+  <string>NSApplication</string>
+  <key>NSMicrophoneUsageDescription</key>
+  <string>DSH 语音输入法需要使用麦克风录制语音并交给共享语音引擎识别。</string>
+  <key>NSInputMonitoringUsageDescription</key>
+  <string>DSH 语音输入法需要输入监控权限才能接收遥控器按键。</string>
+  <key>NSBluetoothAlwaysUsageDescription</key>
+  <string>DSH 语音输入法需要蓝牙权限才能连接遥控器的语音与按键通道。</string>
+</dict>
+</plist>

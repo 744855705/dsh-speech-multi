@@ -1,0 +1,5 @@
+/* Localized names for the DSH input method and its single mode. */
+CFBundleDisplayName = "DSH 语音输入法";
+CFBundleName = "DSH 语音输入法";
+"io.github.inputmethod.dshspeechime.macos" = "DSH 语音输入法";
+"io.github.inputmethod.dshspeechime.macos.mode" = "DSH 语音输入法";

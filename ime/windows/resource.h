@@ -1,0 +1,6 @@
+#pragma once
+
+#define IDI_APP_ICON 101
+#define IDI_APP_ICON_RECORDING 102
+#define IDI_APP_ICON_BUSY 103
+#define IDI_APP_ICON_PREVIEW 104

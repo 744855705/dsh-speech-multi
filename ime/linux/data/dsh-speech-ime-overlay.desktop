@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=DSH 语音输入
+Comment=启动 DSH 语音输入悬浮球与托盘
+Exec=/usr/bin/dsh-speech-ime-overlay
+Icon=audio-input-microphone
+Terminal=false
+Categories=Utility;

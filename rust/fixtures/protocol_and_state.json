@@ -1,0 +1,762 @@
+{
+  "description": "Golden protocol and persisted-state samples from src/engine/{protocol,shared-config,gpu-ledger,selection}.ts.",
+  "engineProtocolVersion": 1,
+  "endpoints": [
+    {
+      "dataRoot": "/data/dsh-speech",
+      "providerId": "multi-xasr",
+      "platform": "linux",
+      "endpoint": {
+        "dataRoot": "/data/dsh-speech",
+        "providerId": "multi-xasr",
+        "hash": "34011539a3c85782451c166f",
+        "runDirectory": "/data/dsh-speech/run",
+        "address": "/data/dsh-speech/run/34011539a3c85782451c166f.sock",
+        "lockPath": "/data/dsh-speech/run/34011539a3c85782451c166f.lock",
+        "logPath": "/data/dsh-speech/logs/engine-multi-xasr.log"
+      }
+    },
+    {
+      "dataRoot": "/data/dsh-speech",
+      "providerId": "multi-xasr",
+      "platform": "darwin",
+      "endpoint": {
+        "dataRoot": "/data/dsh-speech",
+        "providerId": "multi-xasr",
+        "hash": "34011539a3c85782451c166f",
+        "runDirectory": "/data/dsh-speech/run",
+        "address": "/data/dsh-speech/run/34011539a3c85782451c166f.sock",
+        "lockPath": "/data/dsh-speech/run/34011539a3c85782451c166f.lock",
+        "logPath": "/data/dsh-speech/logs/engine-multi-xasr.log"
+      }
+    },
+    {
+      "dataRoot": "/data/dsh-speech",
+      "providerId": "multi-xasr",
+      "platform": "win32",
+      "endpoint": {
+        "dataRoot": "/data/dsh-speech",
+        "providerId": "multi-xasr",
+        "hash": "34011539a3c85782451c166f",
+        "runDirectory": "/data/dsh-speech/run",
+        "address": "\\\\.\\pipe\\dsh-speech-34011539a3c85782451c166f",
+        "lockPath": "/data/dsh-speech/run/34011539a3c85782451c166f.lock",
+        "logPath": "/data/dsh-speech/logs/engine-multi-xasr.log"
+      }
+    },
+    {
+      "dataRoot": "/data/dsh-speech",
+      "providerId": "multi:gpu/qwen",
+      "platform": "linux",
+      "endpoint": {
+        "dataRoot": "/data/dsh-speech",
+        "providerId": "multi:gpu/qwen",
+        "hash": "8e8a20bb20ea6ac834e06400",
+        "runDirectory": "/data/dsh-speech/run",
+        "address": "/data/dsh-speech/run/8e8a20bb20ea6ac834e06400.sock",
+        "lockPath": "/data/dsh-speech/run/8e8a20bb20ea6ac834e06400.lock",
+        "logPath": "/data/dsh-speech/logs/engine-multi_gpu_qwen.log"
+      }
+    },
+    {
+      "dataRoot": "/data/dsh-speech-to-text/very/long/profile-directory-used-for-endpoint-fallback",
+      "providerId": "multi-gpu-qwen3-1.7b-bf16",
+      "platform": "linux",
+      "endpoint": {
+        "dataRoot": "/data/dsh-speech-to-text/very/long/profile-directory-used-for-endpoint-fallback",
+        "providerId": "multi-gpu-qwen3-1.7b-bf16",
+        "hash": "9c88c8e8c0f56b07d8fcad12",
+        "runDirectory": "/data/dsh-speech-to-text/very/long/profile-directory-used-for-endpoint-fallback/run",
+        "address": "/tmp/dsh-e-1000/9c88c8e8c0f56b07.sock",
+        "lockPath": "/data/dsh-speech-to-text/very/long/profile-directory-used-for-endpoint-fallback/run/9c88c8e8c0f56b07d8fcad12.lock",
+        "logPath": "/data/dsh-speech-to-text/very/long/profile-directory-used-for-endpoint-fallback/logs/engine-multi-gpu-qwen3-1.7b-bf16.log"
+      }
+    },
+    {
+      "dataRoot": "/data/dsh-speech-to-text/very/long/profile-directory-used-for-endpoint-fallback",
+      "providerId": "multi-gpu-qwen3-1.7b-bf16",
+      "platform": "darwin",
+      "endpoint": {
+        "dataRoot": "/data/dsh-speech-to-text/very/long/profile-directory-used-for-endpoint-fallback",
+        "providerId": "multi-gpu-qwen3-1.7b-bf16",
+        "hash": "9c88c8e8c0f56b07d8fcad12",
+        "runDirectory": "/data/dsh-speech-to-text/very/long/profile-directory-used-for-endpoint-fallback/run",
+        "address": "/tmp/dsh-e-1000/9c88c8e8c0f56b07.sock",
+        "lockPath": "/data/dsh-speech-to-text/very/long/profile-directory-used-for-endpoint-fallback/run/9c88c8e8c0f56b07d8fcad12.lock",
+        "logPath": "/data/dsh-speech-to-text/very/long/profile-directory-used-for-endpoint-fallback/logs/engine-multi-gpu-qwen3-1.7b-bf16.log"
+      }
+    }
+  ],
+  "messages": {
+    "hello": {
+      "value": {
+        "type": "hello",
+        "id": 1,
+        "token": "tok-abc",
+        "protocol": 1,
+        "clientId": "client-1",
+        "role": "plugin"
+      },
+      "canonicalJson": "{\"type\":\"hello\",\"id\":1,\"token\":\"tok-abc\",\"protocol\":1,\"clientId\":\"client-1\",\"role\":\"plugin\"}",
+      "encodedLine": "{\"type\":\"hello\",\"id\":1,\"token\":\"tok-abc\",\"protocol\":1,\"clientId\":\"client-1\",\"role\":\"plugin\"}\n",
+      "decodedMessages": [
+        {
+          "type": "hello",
+          "id": 1,
+          "token": "tok-abc",
+          "protocol": 1,
+          "clientId": "client-1",
+          "role": "plugin"
+        }
+      ],
+      "rest": ""
+    },
+    "status": {
+      "value": {
+        "type": "status",
+        "id": 2
+      },
+      "canonicalJson": "{\"type\":\"status\",\"id\":2}",
+      "encodedLine": "{\"type\":\"status\",\"id\":2}\n",
+      "decodedMessages": [
+        {
+          "type": "status",
+          "id": 2
+        }
+      ],
+      "rest": ""
+    },
+    "prepare": {
+      "value": {
+        "type": "prepare",
+        "id": 3
+      },
+      "canonicalJson": "{\"type\":\"prepare\",\"id\":3}",
+      "encodedLine": "{\"type\":\"prepare\",\"id\":3}\n",
+      "decodedMessages": [
+        {
+          "type": "prepare",
+          "id": 3
+        }
+      ],
+      "rest": ""
+    },
+    "cancel": {
+      "value": {
+        "type": "cancel",
+        "id": 4
+      },
+      "canonicalJson": "{\"type\":\"cancel\",\"id\":4}",
+      "encodedLine": "{\"type\":\"cancel\",\"id\":4}\n",
+      "decodedMessages": [
+        {
+          "type": "cancel",
+          "id": 4
+        }
+      ],
+      "rest": ""
+    },
+    "unload": {
+      "value": {
+        "type": "unload",
+        "id": 5
+      },
+      "canonicalJson": "{\"type\":\"unload\",\"id\":5}",
+      "encodedLine": "{\"type\":\"unload\",\"id\":5}\n",
+      "decodedMessages": [
+        {
+          "type": "unload",
+          "id": 5
+        }
+      ],
+      "rest": ""
+    },
+    "subscribe": {
+      "value": {
+        "type": "subscribe",
+        "id": 6
+      },
+      "canonicalJson": "{\"type\":\"subscribe\",\"id\":6}",
+      "encodedLine": "{\"type\":\"subscribe\",\"id\":6}\n",
+      "decodedMessages": [
+        {
+          "type": "subscribe",
+          "id": 6
+        }
+      ],
+      "rest": ""
+    },
+    "shutdown": {
+      "value": {
+        "type": "shutdown",
+        "id": 7
+      },
+      "canonicalJson": "{\"type\":\"shutdown\",\"id\":7}",
+      "encodedLine": "{\"type\":\"shutdown\",\"id\":7}\n",
+      "decodedMessages": [
+        {
+          "type": "shutdown",
+          "id": 7
+        }
+      ],
+      "rest": ""
+    },
+    "transcribe": {
+      "value": {
+        "type": "transcribe",
+        "id": 8,
+        "audio": "UklGRg==",
+        "language": "zh",
+        "hotwords": [
+          "热词",
+          "Rust"
+        ]
+      },
+      "canonicalJson": "{\"type\":\"transcribe\",\"id\":8,\"audio\":\"UklGRg==\",\"language\":\"zh\",\"hotwords\":[\"热词\",\"Rust\"]}",
+      "encodedLine": "{\"type\":\"transcribe\",\"id\":8,\"audio\":\"UklGRg==\",\"language\":\"zh\",\"hotwords\":[\"热词\",\"Rust\"]}\n",
+      "decodedMessages": [
+        {
+          "type": "transcribe",
+          "id": 8,
+          "audio": "UklGRg==",
+          "language": "zh",
+          "hotwords": [
+            "热词",
+            "Rust"
+          ]
+        }
+      ],
+      "rest": ""
+    },
+    "responseOk": {
+      "value": {
+        "type": "response",
+        "id": 8,
+        "ok": true,
+        "result": {
+          "text": "你好",
+          "audioSeconds": 1.25,
+          "inferenceSeconds": 0.5
+        }
+      },
+      "canonicalJson": "{\"type\":\"response\",\"id\":8,\"ok\":true,\"result\":{\"text\":\"你好\",\"audioSeconds\":1.25,\"inferenceSeconds\":0.5}}",
+      "encodedLine": "{\"type\":\"response\",\"id\":8,\"ok\":true,\"result\":{\"text\":\"你好\",\"audioSeconds\":1.25,\"inferenceSeconds\":0.5}}\n",
+      "decodedMessages": [
+        {
+          "type": "response",
+          "id": 8,
+          "ok": true,
+          "result": {
+            "text": "你好",
+            "audioSeconds": 1.25,
+            "inferenceSeconds": 0.5
+          }
+        }
+      ],
+      "rest": ""
+    },
+    "responseError": {
+      "value": {
+        "type": "response",
+        "id": 8,
+        "ok": false,
+        "error": {
+          "message": "boom",
+          "code": "insufficient-vram"
+        }
+      },
+      "canonicalJson": "{\"type\":\"response\",\"id\":8,\"ok\":false,\"error\":{\"message\":\"boom\",\"code\":\"insufficient-vram\"}}",
+      "encodedLine": "{\"type\":\"response\",\"id\":8,\"ok\":false,\"error\":{\"message\":\"boom\",\"code\":\"insufficient-vram\"}}\n",
+      "decodedMessages": [
+        {
+          "type": "response",
+          "id": 8,
+          "ok": false,
+          "error": {
+            "message": "boom",
+            "code": "insufficient-vram"
+          }
+        }
+      ],
+      "rest": ""
+    },
+    "eventState": {
+      "value": {
+        "type": "event",
+        "event": "state",
+        "data": {
+          "busy": false,
+          "preparing": false
+        }
+      },
+      "canonicalJson": "{\"type\":\"event\",\"event\":\"state\",\"data\":{\"busy\":false,\"preparing\":false}}",
+      "encodedLine": "{\"type\":\"event\",\"event\":\"state\",\"data\":{\"busy\":false,\"preparing\":false}}\n",
+      "decodedMessages": [
+        {
+          "type": "event",
+          "event": "state",
+          "data": {
+            "busy": false,
+            "preparing": false
+          }
+        }
+      ],
+      "rest": ""
+    },
+    "helloResult": {
+      "value": {
+        "protocol": 1,
+        "providerId": "multi-xasr",
+        "engineVersion": "0.4.0-alpha.1",
+        "capabilities": [
+          "transcribe",
+          "prepare"
+        ]
+      },
+      "canonicalJson": "{\"protocol\":1,\"providerId\":\"multi-xasr\",\"engineVersion\":\"0.4.0-alpha.1\",\"capabilities\":[\"transcribe\",\"prepare\"]}",
+      "encodedLine": "{\"protocol\":1,\"providerId\":\"multi-xasr\",\"engineVersion\":\"0.4.0-alpha.1\",\"capabilities\":[\"transcribe\",\"prepare\"]}\n",
+      "decodedMessages": [
+        {
+          "protocol": 1,
+          "providerId": "multi-xasr",
+          "engineVersion": "0.4.0-alpha.1",
+          "capabilities": [
+            "transcribe",
+            "prepare"
+          ]
+        }
+      ],
+      "rest": ""
+    },
+    "statusResult": {
+      "value": {
+        "providerId": "multi-xasr",
+        "preparation": {
+          "state": "ready"
+        },
+        "busy": false,
+        "preparing": false
+      },
+      "canonicalJson": "{\"providerId\":\"multi-xasr\",\"preparation\":{\"state\":\"ready\"},\"busy\":false,\"preparing\":false}",
+      "encodedLine": "{\"providerId\":\"multi-xasr\",\"preparation\":{\"state\":\"ready\"},\"busy\":false,\"preparing\":false}\n",
+      "decodedMessages": [
+        {
+          "providerId": "multi-xasr",
+          "preparation": {
+            "state": "ready"
+          },
+          "busy": false,
+          "preparing": false
+        }
+      ],
+      "rest": ""
+    },
+    "transcribeResult": {
+      "value": {
+        "text": "你好",
+        "audioSeconds": 1.25,
+        "inferenceSeconds": 0.5
+      },
+      "canonicalJson": "{\"text\":\"你好\",\"audioSeconds\":1.25,\"inferenceSeconds\":0.5}",
+      "encodedLine": "{\"text\":\"你好\",\"audioSeconds\":1.25,\"inferenceSeconds\":0.5}\n",
+      "decodedMessages": [
+        {
+          "text": "你好",
+          "audioSeconds": 1.25,
+          "inferenceSeconds": 0.5
+        }
+      ],
+      "rest": ""
+    }
+  },
+  "stream": {
+    "partialLength": 30,
+    "joined": "{\"type\":\"hello\",\"id\":1,\"token\":\"tok-abc\",\"protocol\":1,\"clientId\":\"client-1\",\"role\":\"plugin\"}\n\n{\"type\":\"status\",\"id\":2}\n{\"type\":\"response\",\"id\":8,\"ok\":true,\"result\":{\"text\":\"你好\",\"audioSeconds\":1.25,\"inferenceSeconds\":0.5}}\n{\"type\":\"transcribe\",\"id\":8,\"a",
+    "splits": [
+      {
+        "split": 0,
+        "messages": [],
+        "rest": ""
+      },
+      {
+        "split": 5,
+        "messages": [],
+        "rest": "{\"typ"
+      },
+      {
+        "split": 93,
+        "messages": [
+          {
+            "type": "hello",
+            "id": 1,
+            "token": "tok-abc",
+            "protocol": 1,
+            "clientId": "client-1",
+            "role": "plugin"
+          }
+        ],
+        "rest": ""
+      },
+      {
+        "split": 94,
+        "messages": [
+          {
+            "type": "hello",
+            "id": 1,
+            "token": "tok-abc",
+            "protocol": 1,
+            "clientId": "client-1",
+            "role": "plugin"
+          }
+        ],
+        "rest": ""
+      },
+      {
+        "split": 119,
+        "messages": [
+          {
+            "type": "hello",
+            "id": 1,
+            "token": "tok-abc",
+            "protocol": 1,
+            "clientId": "client-1",
+            "role": "plugin"
+          },
+          {
+            "type": "status",
+            "id": 2
+          }
+        ],
+        "rest": ""
+      },
+      {
+        "split": 124,
+        "messages": [
+          {
+            "type": "hello",
+            "id": 1,
+            "token": "tok-abc",
+            "protocol": 1,
+            "clientId": "client-1",
+            "role": "plugin"
+          },
+          {
+            "type": "status",
+            "id": 2
+          }
+        ],
+        "rest": "{\"typ"
+      },
+      {
+        "split": 222,
+        "messages": [
+          {
+            "type": "hello",
+            "id": 1,
+            "token": "tok-abc",
+            "protocol": 1,
+            "clientId": "client-1",
+            "role": "plugin"
+          },
+          {
+            "type": "status",
+            "id": 2
+          },
+          {
+            "type": "response",
+            "id": 8,
+            "ok": true,
+            "result": {
+              "text": "你好",
+              "audioSeconds": 1.25,
+              "inferenceSeconds": 0.5
+            }
+          }
+        ],
+        "rest": ""
+      },
+      {
+        "split": 252,
+        "messages": [
+          {
+            "type": "hello",
+            "id": 1,
+            "token": "tok-abc",
+            "protocol": 1,
+            "clientId": "client-1",
+            "role": "plugin"
+          },
+          {
+            "type": "status",
+            "id": 2
+          },
+          {
+            "type": "response",
+            "id": 8,
+            "ok": true,
+            "result": {
+              "text": "你好",
+              "audioSeconds": 1.25,
+              "inferenceSeconds": 0.5
+            }
+          }
+        ],
+        "rest": "{\"type\":\"transcribe\",\"id\":8,\"a"
+      }
+    ],
+    "full": {
+      "messages": [
+        {
+          "type": "hello",
+          "id": 1,
+          "token": "tok-abc",
+          "protocol": 1,
+          "clientId": "client-1",
+          "role": "plugin"
+        },
+        {
+          "type": "status",
+          "id": 2
+        },
+        {
+          "type": "response",
+          "id": 8,
+          "ok": true,
+          "result": {
+            "text": "你好",
+            "audioSeconds": 1.25,
+            "inferenceSeconds": 0.5
+          }
+        }
+      ],
+      "rest": "{\"type\":\"transcribe\",\"id\":8,\"a"
+    },
+    "emptyLines": {
+      "messages": [],
+      "rest": ""
+    }
+  },
+  "sharedConfig": {
+    "version": 1,
+    "pathForDataRoot": {
+      "dataRoot": "/data/dsh-speech",
+      "path": "/data/dsh-speech/config.json"
+    },
+    "hostFacts": {
+      "cpus": 16,
+      "totalMemBytes": 98459795456
+    },
+    "default": {
+      "dataRoot": "/data/dsh-speech",
+      "releaseBaseUrl": "https://github.com/744855705/dsh-speech-multi/releases/download/models-v1",
+      "deviceTier": "auto",
+      "threads": 8,
+      "vadThreshold": 0.5,
+      "minSilenceSeconds": 0.8,
+      "minSpeechSeconds": 0.1,
+      "maxSpeechSeconds": 29.45,
+      "maxAudioBytes": 16777216,
+      "prepareTimeoutMs": 3600000,
+      "inferenceTimeoutMs": 600000,
+      "idleTimeoutMs": 7200000,
+      "maxPending": 2,
+      "graceMs": 1000,
+      "maxLogBytes": 65536,
+      "maxResponseBytes": 262144,
+      "progressIntervalMs": 150,
+      "downloadSegments": 8,
+      "buildJobs": 16,
+      "gpuEnabled": true,
+      "keepAliveSeconds": 0,
+      "gpuDeviceClass": "auto",
+      "mimoEnabled": true
+    },
+    "fromPlugin": {
+      "dataRoot": "/data/dsh-speech",
+      "releaseBaseUrl": "https://example.invalid/releases/download/models-v1",
+      "deviceTier": "standard",
+      "threads": 6,
+      "vadThreshold": 0.5,
+      "minSilenceSeconds": 0.8,
+      "minSpeechSeconds": 0.1,
+      "maxSpeechSeconds": 29.45,
+      "maxAudioBytes": 16777216,
+      "prepareTimeoutMs": 3600000,
+      "inferenceTimeoutMs": 600000,
+      "idleTimeoutMs": 7200000,
+      "maxPending": 2,
+      "graceMs": 1000,
+      "maxLogBytes": 65536,
+      "maxResponseBytes": 262144,
+      "progressIntervalMs": 150,
+      "downloadSegments": 8,
+      "buildJobs": 4,
+      "gpuEnabled": true,
+      "gpuLocalRoot": "/data/models/gpu",
+      "keepAliveSeconds": 0,
+      "gpuDeviceClass": "auto",
+      "gpuVramOverrideBytes": 8000000000,
+      "mimoEnabled": false,
+      "mimoLocalRoot": "/data/models/mimo"
+    },
+    "sharedToConfigSelected": {
+      "dataRoot": "/data/dsh-speech",
+      "enabledModels": [
+        "multi-xasr",
+        "multi-funasr"
+      ],
+      "hotwords": [],
+      "hotwordsEnabled": true,
+      "hotwordsModels": [
+        "funasr"
+      ]
+    },
+    "pluginOnlyKeysExcluded": true
+  },
+  "vramLedger": {
+    "stateDirectoryForDataRoot": "/data/dsh-speech/gpu",
+    "ledgerPathForDataRoot": "/data/dsh-speech/gpu/vram-ledger.json",
+    "seededEntries": [
+      {
+        "id": "111111111111111111111111",
+        "providerId": "multi-gpu-qwen3-06b-q8",
+        "bytes": 2010000000,
+        "pid": 1,
+        "startedAt": 1700000000000
+      },
+      {
+        "id": "222222222222222222222222",
+        "providerId": "multi-gpu-cohere2-q8",
+        "bytes": 3360000000,
+        "pid": 999999,
+        "startedAt": 1700000001000
+      },
+      {
+        "id": "333333333333333333333333",
+        "providerId": "multi-mimo-q6",
+        "bytes": 7700000000,
+        "pid": 1,
+        "startedAt": 1700000002000
+      }
+    ],
+    "liveReservations": [
+      {
+        "id": "111111111111111111111111",
+        "providerId": "multi-gpu-qwen3-06b-q8",
+        "bytes": 2010000000,
+        "pid": 1,
+        "startedAt": 1700000000000
+      },
+      {
+        "id": "333333333333333333333333",
+        "providerId": "multi-mimo-q6",
+        "bytes": 7700000000,
+        "pid": 1,
+        "startedAt": 1700000002000
+      }
+    ],
+    "precheck": {
+      "insufficientForCohere2Q8": {
+        "fits": false,
+        "neededBytes": 3360000000,
+        "availableBytes": 2290000000,
+        "holders": [
+          {
+            "id": "111111111111111111111111",
+            "providerId": "multi-gpu-qwen3-06b-q8",
+            "bytes": 2010000000,
+            "pid": 1,
+            "startedAt": 1700000000000
+          },
+          {
+            "id": "333333333333333333333333",
+            "providerId": "multi-mimo-q6",
+            "bytes": 7700000000,
+            "pid": 1,
+            "startedAt": 1700000002000
+          }
+        ]
+      },
+      "fitsSameProvider": {
+        "fits": true,
+        "neededBytes": 2010000000,
+        "availableBytes": 4300000000,
+        "holders": [
+          {
+            "id": "333333333333333333333333",
+            "providerId": "multi-mimo-q6",
+            "bytes": 7700000000,
+            "pid": 1,
+            "startedAt": 1700000002000
+          }
+        ]
+      }
+    },
+    "reservationOfQwen06bQ8": {
+      "id": "111111111111111111111111",
+      "providerId": "multi-gpu-qwen3-06b-q8",
+      "bytes": 2010000000,
+      "pid": 1,
+      "startedAt": 1700000000000
+    },
+    "errorMessages": {
+      "insufficientWithHolders": "speech-multi insufficient GPU memory for multi-gpu-cohere2-q8: needs 3.4 GB, 2.3 GB available; held by multi-gpu-qwen3-06b-q8 (pid 1, 2.0 GB), multi-mimo-q6 (pid 1, 7.7 GB)",
+      "insufficientNoHolders": "speech-multi insufficient GPU memory for multi-gpu-cohere2-q8: needs 3.4 GB, 2.3 GB available; held by no other resident provider"
+    },
+    "reserveFlow": {
+      "reserved": {
+        "providerId": "multi-gpu-qwen3-06b-q8",
+        "bytes": 1500000000,
+        "pid": 1
+      },
+      "overflowError": "speech-multi insufficient GPU memory for multi-gpu-cohere2-q8: needs 1.0 GB, 0.5 GB available; held by multi-gpu-qwen3-06b-q8 (pid 1, 1.5 GB)",
+      "invalidBytesError": "speech-multi GPU reservation must be positive",
+      "invalidCapacityError": "speech-multi GPU capacity is unavailable",
+      "afterRelease": []
+    }
+  },
+  "selection": {
+    "pathForDataRoot": "/data/dsh-speech/gpu/selections.json",
+    "switchInsufficient": {
+      "ok": false,
+      "code": "insufficient-vram",
+      "error": "speech-multi insufficient GPU memory for multi-gpu-cohere2-q8: needs 3.4 GB, 2.3 GB available; held by multi-gpu-qwen3-06b-q8 (pid 1, 2.0 GB), multi-mimo-q6 (pid 1, 7.7 GB)",
+      "neededBytes": 3360000000,
+      "availableBytes": 2290000000
+    },
+    "switchFits": {
+      "ok": true
+    },
+    "entriesAfterSwitches": [
+      {
+        "clientId": "ime-main",
+        "role": "ime",
+        "providerId": "multi-gpu-cohere2-q8"
+      },
+      {
+        "clientId": "plugin-main",
+        "role": "plugin",
+        "providerId": "multi-gpu-qwen3-06b-q8"
+      }
+    ],
+    "holdersOfCohere2Q8": [
+      {
+        "clientId": "ime-main",
+        "role": "ime",
+        "providerId": "multi-gpu-cohere2-q8"
+      }
+    ],
+    "releasedEntry": {
+      "clientId": "ime-main",
+      "role": "ime",
+      "providerId": "multi-gpu-cohere2-q8"
+    },
+    "entriesAfterRelease": [
+      {
+        "clientId": "plugin-main",
+        "role": "plugin",
+        "providerId": "multi-gpu-qwen3-06b-q8"
+      }
+    ]
+  }
+}

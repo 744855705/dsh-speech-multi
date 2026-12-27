@@ -1,0 +1,42 @@
+{
+  "generatedAt": "2026-12-25T16:33:34.678Z",
+  "baseCommit": "b56a1bc",
+  "generator": "rust/scripts/export-golden-fixtures.ts",
+  "files": {
+    "wav_and_fbank.json": {
+      "path": "rust/fixtures/wav_and_fbank.json",
+      "sha256": "5b99e0b7ff937a23a7ad17dac860a6fa72e320ca1e5ead0196e1c9735ecfad77",
+      "bytes": 1578805
+    },
+    "chunking_and_health.json": {
+      "path": "rust/fixtures/chunking_and_health.json",
+      "sha256": "6094fcf33cd4c64be2160ab6276803c797035551bf98a32d1dde40997fca9440",
+      "bytes": 77199
+    },
+    "vad_energy.json": {
+      "path": "rust/fixtures/vad_energy.json",
+      "sha256": "0e9578047fd41d149248bda090f606ed238fb03ef4fdf426a1fa85ac384b1bab",
+      "bytes": 225259
+    },
+    "protocol_and_state.json": {
+      "path": "rust/fixtures/protocol_and_state.json",
+      "sha256": "60b6192a6a5827b6c8c23d1c1dc9e4afc3264050e714b35b2ab091c837237046",
+      "bytes": 22070
+    },
+    "remote_adpcm_and_frames.json": {
+      "path": "rust/fixtures/remote_adpcm_and_frames.json",
+      "sha256": "7df635ac5db4641b3c13c5bca408cdd46abe6880b59c909858804fea0b93fdae",
+      "bytes": 18374
+    },
+    "remote_chords_and_hotkeys.json": {
+      "path": "rust/fixtures/remote_chords_and_hotkeys.json",
+      "sha256": "1551c1b9e31b7fbeac261d04054b0a83cbc0edbaa7222b26c04de8d80fe9ff71",
+      "bytes": 33402
+    },
+    "catalog_and_assets.json": {
+      "path": "rust/fixtures/catalog_and_assets.json",
+      "sha256": "f71c6e82aa319ee36d0294724fcdd6006cc0d8220a1c5df417e38dd0461bfca8",
+      "bytes": 30860
+    }
+  }
+}

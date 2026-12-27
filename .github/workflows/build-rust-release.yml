@@ -1,0 +1,253 @@
+name: Build Rust Release
+
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  SHERPA_ONNX_VERSION: 1.13.8
+  NODE_VERSION: '22'
+
+jobs:
+  linux:
+    name: Linux (${{ matrix.arch }})
+    runs-on: ubuntu-22.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x64
+            target: x86_64-unknown-linux-gnu
+            zig_target: x86_64-unknown-linux-gnu.2.31
+            platform: linux-x64
+            sherpa_package: sherpa-onnx-linux-x64
+            with_libraries: true
+          - arch: arm64
+            target: aarch64-unknown-linux-gnu
+            zig_target: aarch64-unknown-linux-gnu.2.31
+            platform: linux-arm64
+            sherpa_package: sherpa-onnx-linux-arm64
+            with_libraries: false
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: linux-${{ matrix.target }}
+      - name: Install cross-build tooling
+        run: |
+          python3 -m pip install --user 'cargo-zigbuild==0.25.1' 'ziglang==0.17.1'
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+      - name: Build Rust helper and engine (glibc 2.31)
+        run: |
+          cargo zigbuild --release --manifest-path rust/Cargo.toml --target "${{ matrix.zig_target }}" -p dsh-speech-engine -p dsh-speech-ime-helper
+      - name: Stage plugin binaries
+        run: |
+          if [ "${{ matrix.with_libraries }}" = "true" ]; then
+            npm pack "${{ matrix.sherpa_package }}@${SHERPA_ONNX_VERSION}" --pack-destination "$RUNNER_TEMP"
+            mkdir -p "$RUNNER_TEMP/sherpa"
+            tar -xzf "$RUNNER_TEMP/${{ matrix.sherpa_package }}-${SHERPA_ONNX_VERSION}.tgz" -C "$RUNNER_TEMP/sherpa"
+            node scripts/stage-plugin-binaries.mjs --targets "${{ matrix.platform }}" --lib-dir "$RUNNER_TEMP/sherpa/package"
+          else
+            node scripts/stage-plugin-binaries.mjs --targets "${{ matrix.platform }}"
+          fi
+      - name: Upload plugin binary
+        uses: actions/upload-artifact@v4
+        with:
+          name: plugin-${{ matrix.platform }}
+          path: bin/${{ matrix.platform }}
+          if-no-files-found: error
+      - name: Install Linux IME build dependencies
+        if: matrix.arch == 'x64'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y cmake g++ ninja-build libfcitx5core-dev libfcitx5utils-dev qt6-base-dev qt6-base-dev-tools libnlohmann-json3-dev
+          sudo apt-get install -y liblayershellqtinterface-dev || true
+      - name: Build Linux IME staging payload
+        if: matrix.arch == 'x64'
+        run: |
+          npm pack "${{ matrix.sherpa_package }}@${SHERPA_ONNX_VERSION}" --pack-destination "$RUNNER_TEMP"
+          mkdir -p "$RUNNER_TEMP/sherpa"
+          tar -xzf "$RUNNER_TEMP/${{ matrix.sherpa_package }}-${SHERPA_ONNX_VERSION}.tgz" -C "$RUNNER_TEMP/sherpa"
+          node ime/build-linux-package.mjs --lib-dir "$RUNNER_TEMP/sherpa/package"
+      - name: Upload Linux IME payload
+        if: matrix.arch == 'x64'
+        uses: actions/upload-artifact@v4
+        with:
+          name: ime-linux
+          path: ime/dist/linux
+          if-no-files-found: error
+
+  windows:
+    name: Windows (x64)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: windows
+      - name: Install Inno Setup
+        run: choco install innosetup --no-progress -y
+      - name: Resolve sherpa-onnx Windows libraries
+        shell: pwsh
+        run: |
+          npm pack "sherpa-onnx-win-x64@${{ env.SHERPA_ONNX_VERSION }}" --pack-destination "$env:RUNNER_TEMP"
+          New-Item -ItemType Directory -Force -Path "$env:RUNNER_TEMP\sherpa" | Out-Null
+          tar -xzf "$env:RUNNER_TEMP\sherpa-onnx-win-x64-${{ env.SHERPA_ONNX_VERSION }}.tgz" -C "$env:RUNNER_TEMP\sherpa"
+          "SHERPA_LIB_DIR=$env:RUNNER_TEMP\sherpa\package" | Out-File -Append -FilePath $env:GITHUB_ENV
+      - name: Build Windows IME payload
+        run: node ime/build-windows-package.mjs --lib-dir "${{ env.SHERPA_LIB_DIR }}"
+      - name: Compile the Inno Setup installer
+        shell: pwsh
+        env:
+          SIGN_TOOL: ${{ secrets.SIGN_TOOL }}
+        run: |
+          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          if ($env:SIGN_TOOL) {
+            & $iscc "/Sdshsign=$env:SIGN_TOOL" "/DDSH_SIGN_TOOL_NAME=dshsign" "ime\windows\installer.iss"
+          } else {
+            & $iscc "ime\windows\installer.iss"
+          }
+      - name: Upload Windows installer
+        uses: actions/upload-artifact@v4
+        with:
+          name: ime-windows
+          path: |
+            ime/windows/dist/dsh-speech-ime-setup.exe
+            ime/dist/windows
+          if-no-files-found: error
+      - name: Stage plugin binaries
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path "bin\win32-x64" | Out-Null
+          Copy-Item "rust\target\release\dsh-speech-engine.exe" "bin\win32-x64\dsh-speech-engine.exe"
+          Copy-Item "$env:SHERPA_LIB_DIR\sherpa-onnx-c-api.dll" "bin\win32-x64\"
+          Copy-Item "$env:SHERPA_LIB_DIR\onnxruntime.dll" "bin\win32-x64\"
+      - name: Upload plugin binary
+        uses: actions/upload-artifact@v4
+        with:
+          name: plugin-win32-x64
+          path: bin/win32-x64
+          if-no-files-found: error
+
+  macos:
+    name: macOS (Universal)
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-apple-darwin,aarch64-apple-darwin
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: macos-universal
+      - name: Resolve sherpa-onnx macOS libraries
+        run: |
+          npm pack "sherpa-onnx-darwin-x64@${SHERPA_ONNX_VERSION}" --pack-destination "$RUNNER_TEMP"
+          npm pack "sherpa-onnx-darwin-arm64@${SHERPA_ONNX_VERSION}" --pack-destination "$RUNNER_TEMP"
+          mkdir -p "$RUNNER_TEMP/sherpa-x64" "$RUNNER_TEMP/sherpa-arm64"
+          tar -xzf "$RUNNER_TEMP/sherpa-onnx-darwin-x64-${SHERPA_ONNX_VERSION}.tgz" -C "$RUNNER_TEMP/sherpa-x64"
+          tar -xzf "$RUNNER_TEMP/sherpa-onnx-darwin-arm64-${SHERPA_ONNX_VERSION}.tgz" -C "$RUNNER_TEMP/sherpa-arm64"
+      - name: Build universal macOS app
+        env:
+          DSH_SPEECH_MACOS_SIGN_IDENTITY: ${{ secrets.DSH_SPEECH_MACOS_SIGN_IDENTITY }}
+        run: |
+          node ime/build-macos-package.mjs --universal \
+            --lib-dir-x64 "$RUNNER_TEMP/sherpa-x64/package" \
+            --lib-dir-arm64 "$RUNNER_TEMP/sherpa-arm64/package"
+      - name: Upload macOS app
+        uses: actions/upload-artifact@v4
+        with:
+          name: ime-macos
+          path: ime/dist/macos
+          if-no-files-found: error
+      - name: Stage plugin binaries
+        run: |
+          for arch in x64 arm64; do
+            mkdir -p "bin/darwin-${arch}"
+            cp "ime/dist/macos/DSH Speech IME.app/Contents/Resources/app/dsh-speech-engine" "bin/darwin-${arch}/dsh-speech-engine"
+            cp "ime/dist/macos/DSH Speech IME.app/Contents/Resources/app/libsherpa-onnx-c-api.dylib" "bin/darwin-${arch}/"
+            cp "ime/dist/macos/DSH Speech IME.app/Contents/Resources/app/libonnxruntime.dylib" "bin/darwin-${arch}/"
+          done
+      - name: Upload plugin binaries
+        uses: actions/upload-artifact@v4
+        with:
+          name: plugin-darwin
+          path: bin/darwin-*
+          if-no-files-found: error
+
+  assemble-plugin:
+    name: Assemble DSH plugin package
+    runs-on: ubuntu-22.04
+    needs: [linux, windows, macos]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - uses: actions/download-artifact@v4
+        with:
+          name: plugin-linux-x64
+          path: bin/linux-x64
+      - uses: actions/download-artifact@v4
+        with:
+          name: plugin-linux-arm64
+          path: bin/linux-arm64
+      - uses: actions/download-artifact@v4
+        with:
+          name: plugin-win32-x64
+          path: bin/win32-x64
+      - uses: actions/download-artifact@v4
+        with:
+          name: plugin-darwin
+          path: bin
+      - run: pnpm typecheck && pnpm build && pnpm test
+      - name: Pack the multi-platform plugin
+        run: |
+          mkdir -p dist
+          pnpm pack --pack-destination dist
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dsh-speech-multi-plugin
+          path: dist/*.tgz
+          if-no-files-found: error

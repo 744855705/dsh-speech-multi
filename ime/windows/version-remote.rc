@@ -1,0 +1,30 @@
+#include <winver.h>
+
+VS_VERSION_INFO VERSIONINFO
+ FILEVERSION 0,4,0,1
+ PRODUCTVERSION 0,4,0,1
+ FILEFLAGSMASK 0x3fL
+ FILEFLAGS 0x0L
+ FILEOS VOS_NT_WINDOWS32
+ FILETYPE VFT_APP
+ FILESUBTYPE 0x0L
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040904b0"
+        BEGIN
+            VALUE "CompanyName", "dsh-speech-multi"
+            VALUE "FileDescription", "DSH Speech IME Remote Controller Helper"
+            VALUE "FileVersion", "0.4.0-alpha.1"
+            VALUE "InternalName", "g9n9n-helper"
+            VALUE "LegalCopyright", "Copyright (c) 2026 dsh-speech-multi"
+            VALUE "OriginalFilename", "g9n9n-helper.exe"
+            VALUE "ProductName", "DSH Speech IME"
+            VALUE "ProductVersion", "0.4.0-alpha.1"
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x409, 1200
+    END
+END

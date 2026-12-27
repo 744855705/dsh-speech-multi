@@ -1,0 +1,1039 @@
+{
+  "description": "Golden provider catalog, GPU/MiMo/X-ASR specs and runtime/assets.json validation summary.",
+  "assets": {
+    "rawSha256": "1f05658215290c3abe969f004b44bf011552b6b7d6812e00c1d988110106744b",
+    "version": 2,
+    "fileCount": 16,
+    "totalBytes": 33062435706,
+    "files": [
+      {
+        "name": "xasr-zh-en-punct-int8.tar.zst",
+        "sha256": "a98ed06245240c4cca63e17f5f53d9f9c80f418369b083a3dbd8e0dcb44eb964",
+        "bytes": 127024168,
+        "release": null,
+        "parts": null,
+        "partsCount": 0,
+        "validatedByAssetFor": {
+          "sha256": "a98ed06245240c4cca63e17f5f53d9f9c80f418369b083a3dbd8e0dcb44eb964",
+          "bytes": 127024168
+        }
+      },
+      {
+        "name": "funasr-nano-1024-int8.tar.zst",
+        "sha256": "8f47b0e7000d2caef4e33d2e64664b2bfddedce324d749549ea8f6f3a4d76e80",
+        "bytes": 760556827,
+        "release": null,
+        "parts": null,
+        "partsCount": 0,
+        "validatedByAssetFor": {
+          "sha256": "8f47b0e7000d2caef4e33d2e64664b2bfddedce324d749549ea8f6f3a4d76e80",
+          "bytes": 760556827
+        }
+      },
+      {
+        "name": "vad.tar.zst",
+        "sha256": "48ddf76b5a12391d55cac1206ed8ab4e575173fe14c67c01dd5b3017ecb28f88",
+        "bytes": 3805039,
+        "release": null,
+        "parts": null,
+        "partsCount": 0,
+        "validatedByAssetFor": {
+          "sha256": "48ddf76b5a12391d55cac1206ed8ab4e575173fe14c67c01dd5b3017ecb28f88",
+          "bytes": 3805039
+        }
+      },
+      {
+        "name": "qwen3-asr-1.7b-bf16.tar.zst",
+        "sha256": "eb6880e97d0f2903078f4774bc5f8a62ba9625f8a03234c12bb78cb1d5f4442f",
+        "bytes": 3678244432,
+        "release": "models-v2",
+        "parts": [
+          {
+            "name": "qwen3-asr-1.7b-bf16.tar.zst.part1",
+            "sha256": "bdbb0d84434a15449d0f74317b552ae072f3c14b7c7fd28c0d6e33cf4e572b17",
+            "bytes": 1887436800
+          },
+          {
+            "name": "qwen3-asr-1.7b-bf16.tar.zst.part2",
+            "sha256": "fe44b54ba8ddd704c236d7c660ebfa0af2b38017edfa0674fa35309dfedfa61d",
+            "bytes": 1790807632
+          }
+        ],
+        "partsCount": 2,
+        "validatedByAssetFor": {
+          "sha256": "eb6880e97d0f2903078f4774bc5f8a62ba9625f8a03234c12bb78cb1d5f4442f",
+          "bytes": 3678244432,
+          "release": "models-v2",
+          "parts": [
+            {
+              "name": "qwen3-asr-1.7b-bf16.tar.zst.part1",
+              "sha256": "bdbb0d84434a15449d0f74317b552ae072f3c14b7c7fd28c0d6e33cf4e572b17",
+              "bytes": 1887436800
+            },
+            {
+              "name": "qwen3-asr-1.7b-bf16.tar.zst.part2",
+              "sha256": "fe44b54ba8ddd704c236d7c660ebfa0af2b38017edfa0674fa35309dfedfa61d",
+              "bytes": 1790807632
+            }
+          ]
+        }
+      },
+      {
+        "name": "qwen3-asr-1.7b-q8_0.tar.zst",
+        "sha256": "10d4257a0d8f17841601dec862b4ac8f70bddf56a1e042407fbb4408d471f692",
+        "bytes": 2404131709,
+        "release": "models-v2",
+        "parts": [
+          {
+            "name": "qwen3-asr-1.7b-q8_0.tar.zst.part1",
+            "sha256": "6c81bdbf5d76635bd8130ef4a4ae2b9554dae640424cf9b7c7be271fd0eb3ca1",
+            "bytes": 1887436800
+          },
+          {
+            "name": "qwen3-asr-1.7b-q8_0.tar.zst.part2",
+            "sha256": "1399cca38d7e8e2a6edc92279bc14ac08a4a8690d91768d03f7ceff6d5f5249f",
+            "bytes": 516694909
+          }
+        ],
+        "partsCount": 2,
+        "validatedByAssetFor": {
+          "sha256": "10d4257a0d8f17841601dec862b4ac8f70bddf56a1e042407fbb4408d471f692",
+          "bytes": 2404131709,
+          "release": "models-v2",
+          "parts": [
+            {
+              "name": "qwen3-asr-1.7b-q8_0.tar.zst.part1",
+              "sha256": "6c81bdbf5d76635bd8130ef4a4ae2b9554dae640424cf9b7c7be271fd0eb3ca1",
+              "bytes": 1887436800
+            },
+            {
+              "name": "qwen3-asr-1.7b-q8_0.tar.zst.part2",
+              "sha256": "1399cca38d7e8e2a6edc92279bc14ac08a4a8690d91768d03f7ceff6d5f5249f",
+              "bytes": 516694909
+            }
+          ]
+        }
+      },
+      {
+        "name": "qwen3-asr-06b-bf16.tar.zst",
+        "sha256": "68dcc1089c5695551faeb2a19272d35c04c7863a20f00e2252936b2d07a18163",
+        "bytes": 1470796801,
+        "release": "models-v2",
+        "parts": null,
+        "partsCount": 0,
+        "validatedByAssetFor": {
+          "sha256": "68dcc1089c5695551faeb2a19272d35c04c7863a20f00e2252936b2d07a18163",
+          "bytes": 1470796801,
+          "release": "models-v2"
+        }
+      },
+      {
+        "name": "qwen3-asr-06b-q8_0.tar.zst",
+        "sha256": "1238fa26ce6c01fed9ba5a3118e2b9687f37438906da312526f809938466768c",
+        "bytes": 966435062,
+        "release": "models-v2",
+        "parts": null,
+        "partsCount": 0,
+        "validatedByAssetFor": {
+          "sha256": "1238fa26ce6c01fed9ba5a3118e2b9687f37438906da312526f809938466768c",
+          "bytes": 966435062,
+          "release": "models-v2"
+        }
+      },
+      {
+        "name": "llama.cpp-1.2.0.zip",
+        "sha256": "83a43532ffdcd7558339159a0428a56aef928fab89f31bb39e0b04a11db6b84a",
+        "bytes": 44050669,
+        "release": "cohere-v1",
+        "parts": null,
+        "partsCount": 0,
+        "validatedByAssetFor": {
+          "sha256": "83a43532ffdcd7558339159a0428a56aef928fab89f31bb39e0b04a11db6b84a",
+          "bytes": 44050669,
+          "release": "cohere-v1"
+        }
+      },
+      {
+        "name": "cohere-transcribe-2-bf16.tar.zst",
+        "sha256": "929d5d0934deb5000bdaa33cf164c18282c3a943b56c7e1d97fa556b2c4829e8",
+        "bytes": 3326895633,
+        "release": "cohere-v1",
+        "parts": [
+          {
+            "name": "cohere-transcribe-2-bf16.tar.zst.part1",
+            "sha256": "efe5cf5c97232b25a2b6dd77d23ffc9e907b54c293a234c36b56e29890c7cf74",
+            "bytes": 1887436800
+          },
+          {
+            "name": "cohere-transcribe-2-bf16.tar.zst.part2",
+            "sha256": "5461aa3aadd0f714f38ebc35700014bef1388ef590702627dc78e27da52e27f9",
+            "bytes": 1439458833
+          }
+        ],
+        "partsCount": 2,
+        "validatedByAssetFor": {
+          "sha256": "929d5d0934deb5000bdaa33cf164c18282c3a943b56c7e1d97fa556b2c4829e8",
+          "bytes": 3326895633,
+          "release": "cohere-v1",
+          "parts": [
+            {
+              "name": "cohere-transcribe-2-bf16.tar.zst.part1",
+              "sha256": "efe5cf5c97232b25a2b6dd77d23ffc9e907b54c293a234c36b56e29890c7cf74",
+              "bytes": 1887436800
+            },
+            {
+              "name": "cohere-transcribe-2-bf16.tar.zst.part2",
+              "sha256": "5461aa3aadd0f714f38ebc35700014bef1388ef590702627dc78e27da52e27f9",
+              "bytes": 1439458833
+            }
+          ]
+        }
+      },
+      {
+        "name": "cohere-transcribe-2-q8_0.tar.zst",
+        "sha256": "6ebcda5e59289f0c6a47f465bf0d09097fb3cb0e62f93b4fdc6175074a591f43",
+        "bytes": 2178748810,
+        "release": "cohere-v1",
+        "parts": [
+          {
+            "name": "cohere-transcribe-2-q8_0.tar.zst.part1",
+            "sha256": "00bd722c8c58d29add69fbfd795730b5c6c15c22f9f25703b616f325488db84f",
+            "bytes": 1887436800
+          },
+          {
+            "name": "cohere-transcribe-2-q8_0.tar.zst.part2",
+            "sha256": "d16c56f9a92fd199d35b174a04e1394ea33a9784d52c3ca6fedbde3442397954",
+            "bytes": 291312010
+          }
+        ],
+        "partsCount": 2,
+        "validatedByAssetFor": {
+          "sha256": "6ebcda5e59289f0c6a47f465bf0d09097fb3cb0e62f93b4fdc6175074a591f43",
+          "bytes": 2178748810,
+          "release": "cohere-v1",
+          "parts": [
+            {
+              "name": "cohere-transcribe-2-q8_0.tar.zst.part1",
+              "sha256": "00bd722c8c58d29add69fbfd795730b5c6c15c22f9f25703b616f325488db84f",
+              "bytes": 1887436800
+            },
+            {
+              "name": "cohere-transcribe-2-q8_0.tar.zst.part2",
+              "sha256": "d16c56f9a92fd199d35b174a04e1394ea33a9784d52c3ca6fedbde3442397954",
+              "bytes": 291312010
+            }
+          ]
+        }
+      },
+      {
+        "name": "cohere-transcribe-2-q4_k_m.tar.zst",
+        "sha256": "63980c0ee7dd4e01730ee18feacf698269895424756e9471e1fa9d7e53e6ef38",
+        "bytes": 2116914452,
+        "release": "cohere-v1",
+        "parts": [
+          {
+            "name": "cohere-transcribe-2-q4_k_m.tar.zst.part1",
+            "sha256": "ab5329a201916ba765e3fdaa48872c351f8918a92fb17410cb5f568c34bd4d59",
+            "bytes": 1887436800
+          },
+          {
+            "name": "cohere-transcribe-2-q4_k_m.tar.zst.part2",
+            "sha256": "1943b780930affb85053d4469da7efb6d5fc9d2cbdd7215e6b3693cd8556a4a4",
+            "bytes": 229477652
+          }
+        ],
+        "partsCount": 2,
+        "validatedByAssetFor": {
+          "sha256": "63980c0ee7dd4e01730ee18feacf698269895424756e9471e1fa9d7e53e6ef38",
+          "bytes": 2116914452,
+          "release": "cohere-v1",
+          "parts": [
+            {
+              "name": "cohere-transcribe-2-q4_k_m.tar.zst.part1",
+              "sha256": "ab5329a201916ba765e3fdaa48872c351f8918a92fb17410cb5f568c34bd4d59",
+              "bytes": 1887436800
+            },
+            {
+              "name": "cohere-transcribe-2-q4_k_m.tar.zst.part2",
+              "sha256": "1943b780930affb85053d4469da7efb6d5fc9d2cbdd7215e6b3693cd8556a4a4",
+              "bytes": 229477652
+            }
+          ]
+        }
+      },
+      {
+        "name": "mimo-v2.5-asr-q8_0.tar.zst",
+        "sha256": "70c8df37b67b86425902f5082e6f9bc3c6fb24940dbc10cf7bb4056d9ff150a7",
+        "bytes": 8830583585,
+        "release": "mimo-v1",
+        "parts": [
+          {
+            "name": "mimo-v2.5-asr-q8_0.tar.zst.part1",
+            "sha256": "27afa4f99a6bfc29fb0bfafc2892fee03cf827888f46c1af552b41d2a814c89c",
+            "bytes": 1887436800
+          },
+          {
+            "name": "mimo-v2.5-asr-q8_0.tar.zst.part2",
+            "sha256": "f739f863a14b96e1e9d9b6a881948b5df8f36b875d43907e2d5149b5f838a311",
+            "bytes": 1887436800
+          },
+          {
+            "name": "mimo-v2.5-asr-q8_0.tar.zst.part3",
+            "sha256": "b7edc4d513beeceb98d6f657382f4a0483a1aa49f612d63d115627f396f92688",
+            "bytes": 1887436800
+          },
+          {
+            "name": "mimo-v2.5-asr-q8_0.tar.zst.part4",
+            "sha256": "c782ee9d598afba87a501bc2569051d5b6a8343176be99c278dd23e0a25a1708",
+            "bytes": 1887436800
+          },
+          {
+            "name": "mimo-v2.5-asr-q8_0.tar.zst.part5",
+            "sha256": "f1c425c5cd099d2f6fda466b04a5c0ee43936a75ae32852a59c7e488b01c3109",
+            "bytes": 1280836385
+          }
+        ],
+        "partsCount": 5,
+        "validatedByAssetFor": {
+          "sha256": "70c8df37b67b86425902f5082e6f9bc3c6fb24940dbc10cf7bb4056d9ff150a7",
+          "bytes": 8830583585,
+          "release": "mimo-v1",
+          "parts": [
+            {
+              "name": "mimo-v2.5-asr-q8_0.tar.zst.part1",
+              "sha256": "27afa4f99a6bfc29fb0bfafc2892fee03cf827888f46c1af552b41d2a814c89c",
+              "bytes": 1887436800
+            },
+            {
+              "name": "mimo-v2.5-asr-q8_0.tar.zst.part2",
+              "sha256": "f739f863a14b96e1e9d9b6a881948b5df8f36b875d43907e2d5149b5f838a311",
+              "bytes": 1887436800
+            },
+            {
+              "name": "mimo-v2.5-asr-q8_0.tar.zst.part3",
+              "sha256": "b7edc4d513beeceb98d6f657382f4a0483a1aa49f612d63d115627f396f92688",
+              "bytes": 1887436800
+            },
+            {
+              "name": "mimo-v2.5-asr-q8_0.tar.zst.part4",
+              "sha256": "c782ee9d598afba87a501bc2569051d5b6a8343176be99c278dd23e0a25a1708",
+              "bytes": 1887436800
+            },
+            {
+              "name": "mimo-v2.5-asr-q8_0.tar.zst.part5",
+              "sha256": "f1c425c5cd099d2f6fda466b04a5c0ee43936a75ae32852a59c7e488b01c3109",
+              "bytes": 1280836385
+            }
+          ]
+        }
+      },
+      {
+        "name": "mimo-v2.5-asr-q6_k.tar.zst",
+        "sha256": "1cbc0f3c88143ffafdb293b07de4cee2870aa2bbcf7e89094668f45e8a092fb6",
+        "bytes": 7109221523,
+        "release": "mimo-v1",
+        "parts": [
+          {
+            "name": "mimo-v2.5-asr-q6_k.tar.zst.part1",
+            "sha256": "20de87d03f8016f023ef25b262737559ff6fa2ca530fbd53a206384427c0fd71",
+            "bytes": 1887436800
+          },
+          {
+            "name": "mimo-v2.5-asr-q6_k.tar.zst.part2",
+            "sha256": "86aeae5e08359efb60752eb2f8a5ca8cf91e3bd74f5b725a33fec777d06fe9ed",
+            "bytes": 1887436800
+          },
+          {
+            "name": "mimo-v2.5-asr-q6_k.tar.zst.part3",
+            "sha256": "45a92b6231112ae59ae932e290d78254dad415338d3a8af016fc4631ef39406a",
+            "bytes": 1887436800
+          },
+          {
+            "name": "mimo-v2.5-asr-q6_k.tar.zst.part4",
+            "sha256": "1f55b14c85ac531b2b5f2c49f5b53370fdccac41d81c695d502126b34e5789e0",
+            "bytes": 1446911123
+          }
+        ],
+        "partsCount": 4,
+        "validatedByAssetFor": {
+          "sha256": "1cbc0f3c88143ffafdb293b07de4cee2870aa2bbcf7e89094668f45e8a092fb6",
+          "bytes": 7109221523,
+          "release": "mimo-v1",
+          "parts": [
+            {
+              "name": "mimo-v2.5-asr-q6_k.tar.zst.part1",
+              "sha256": "20de87d03f8016f023ef25b262737559ff6fa2ca530fbd53a206384427c0fd71",
+              "bytes": 1887436800
+            },
+            {
+              "name": "mimo-v2.5-asr-q6_k.tar.zst.part2",
+              "sha256": "86aeae5e08359efb60752eb2f8a5ca8cf91e3bd74f5b725a33fec777d06fe9ed",
+              "bytes": 1887436800
+            },
+            {
+              "name": "mimo-v2.5-asr-q6_k.tar.zst.part3",
+              "sha256": "45a92b6231112ae59ae932e290d78254dad415338d3a8af016fc4631ef39406a",
+              "bytes": 1887436800
+            },
+            {
+              "name": "mimo-v2.5-asr-q6_k.tar.zst.part4",
+              "sha256": "1f55b14c85ac531b2b5f2c49f5b53370fdccac41d81c695d502126b34e5789e0",
+              "bytes": 1446911123
+            }
+          ]
+        }
+      },
+      {
+        "name": "crispasr-v0.8.60.zip",
+        "sha256": "1cf5513c50d033af0123930ed9b2764e7cb4d241c2034b46fcf4cfc5528b8382",
+        "bytes": 38378654,
+        "release": "mimo-v1",
+        "parts": null,
+        "partsCount": 0,
+        "validatedByAssetFor": {
+          "sha256": "1cf5513c50d033af0123930ed9b2764e7cb4d241c2034b46fcf4cfc5528b8382",
+          "bytes": 38378654,
+          "release": "mimo-v1"
+        }
+      },
+      {
+        "name": "ggml-b2c04a7.zip",
+        "sha256": "e7b0df9cfd89a3a11660fbe12c51922d7f924661b3919b072d1e7322ea701012",
+        "bytes": 6360693,
+        "release": "mimo-v1",
+        "parts": null,
+        "partsCount": 0,
+        "validatedByAssetFor": {
+          "sha256": "e7b0df9cfd89a3a11660fbe12c51922d7f924661b3919b072d1e7322ea701012",
+          "bytes": 6360693,
+          "release": "mimo-v1"
+        }
+      },
+      {
+        "name": "c2pa-audio-e40329b.zip",
+        "sha256": "91ee0b4fd765f1768dab79a70856c0653ff51b9b0ee60d4a7902257fcc6bee45",
+        "bytes": 287649,
+        "release": "mimo-v1",
+        "parts": null,
+        "partsCount": 0,
+        "validatedByAssetFor": {
+          "sha256": "91ee0b4fd765f1768dab79a70856c0653ff51b9b0ee60d4a7902257fcc6bee45",
+          "bytes": 287649,
+          "release": "mimo-v1"
+        }
+      }
+    ],
+    "archiveReferences": [
+      {
+        "source": "catalog:multi-xasr",
+        "archive": "xasr-zh-en-punct-int8.tar.zst"
+      },
+      {
+        "source": "catalog:multi-funasr",
+        "archive": "funasr-nano-1024-int8.tar.zst"
+      },
+      {
+        "source": "gpu:multi-gpu-cohere2-bf16",
+        "archive": "cohere-transcribe-2-bf16.tar.zst"
+      },
+      {
+        "source": "gpu:multi-gpu-qwen3-1.7b-bf16",
+        "archive": "qwen3-asr-1.7b-bf16.tar.zst"
+      },
+      {
+        "source": "gpu:multi-gpu-cohere2-q8",
+        "archive": "cohere-transcribe-2-q8_0.tar.zst"
+      },
+      {
+        "source": "gpu:multi-gpu-cohere2-q4",
+        "archive": "cohere-transcribe-2-q4_k_m.tar.zst"
+      },
+      {
+        "source": "gpu:multi-gpu-qwen3-1.7b-q8",
+        "archive": "qwen3-asr-1.7b-q8_0.tar.zst"
+      },
+      {
+        "source": "gpu:multi-gpu-qwen3-06b-bf16",
+        "archive": "qwen3-asr-06b-bf16.tar.zst"
+      },
+      {
+        "source": "gpu:multi-gpu-qwen3-06b-q8",
+        "archive": "qwen3-asr-06b-q8_0.tar.zst"
+      },
+      {
+        "source": "mimo:multi-mimo-q8",
+        "archive": "mimo-v2.5-asr-q8_0.tar.zst"
+      },
+      {
+        "source": "mimo:multi-mimo-q6",
+        "archive": "mimo-v2.5-asr-q6_k.tar.zst"
+      }
+    ],
+    "missingArchives": []
+  },
+  "catalog": {
+    "models": [
+      {
+        "id": "multi-xasr",
+        "family": "xasr",
+        "displayName": "X-ASR zh-en (int8, punctuation)",
+        "languages": [
+          "auto",
+          "zh",
+          "en"
+        ],
+        "priority": 1,
+        "chunking": {
+          "blockSeconds": 34,
+          "minBlockSeconds": 20,
+          "hardCapSeconds": 38
+        },
+        "punctuation": "builtin",
+        "expectedMemoryBytes": 1000000000,
+        "recommendedDiskBytes": 180000000,
+        "archive": "xasr-zh-en-punct-int8.tar.zst",
+        "root": "sherpa-onnx-x-asr-zipformer-transducer-zh-en-punct-int8-2026-06-03"
+      },
+      {
+        "id": "multi-funasr",
+        "family": "funasr",
+        "displayName": "Fun-ASR-Nano (int8, 1024 context)",
+        "languages": [
+          "auto",
+          "zh",
+          "en",
+          "ja"
+        ],
+        "priority": 2,
+        "chunking": {
+          "blockSeconds": 10,
+          "minBlockSeconds": 6,
+          "hardCapSeconds": 20
+        },
+        "punctuation": "builtin",
+        "expectedMemoryBytes": 2700000000,
+        "recommendedDiskBytes": 1000000000,
+        "archive": "funasr-nano-1024-int8.tar.zst",
+        "root": "funasr-nano-1024"
+      }
+    ],
+    "defaultModelId": "multi-xasr",
+    "modelIdsInPriorityOrder": [
+      "multi-xasr",
+      "multi-funasr"
+    ],
+    "modelsByPriority": [
+      "multi-xasr",
+      "multi-funasr"
+    ]
+  },
+  "gpu": {
+    "constants": {
+      "contextShort": 4096,
+      "contextLong": 8192,
+      "shortRecordingSeconds": 120,
+      "cohereLanguages": [
+        "auto",
+        "ar",
+        "de",
+        "el",
+        "en",
+        "es",
+        "fr",
+        "it",
+        "ja",
+        "ko",
+        "nl",
+        "pl",
+        "pt",
+        "vi",
+        "zh"
+      ]
+    },
+    "models": [
+      {
+        "id": "multi-gpu-cohere2-bf16",
+        "quant": "bf16",
+        "label": "Cohere Transcribe 2.0 BF16 (GPU)",
+        "archive": "cohere-transcribe-2-bf16.tar.zst",
+        "modelFile": "cohere-transcribe-2.0-BF16.gguf",
+        "mmprojFile": "mmproj-cohere-transcribe-2.0-BF16.gguf",
+        "protocol": "openai-transcription",
+        "languages": [
+          "auto",
+          "ar",
+          "de",
+          "el",
+          "en",
+          "es",
+          "fr",
+          "it",
+          "ja",
+          "ko",
+          "nl",
+          "pl",
+          "pt",
+          "vi",
+          "zh"
+        ],
+        "supportsHotwords": false,
+        "requiredBytes": 5400000000,
+        "expectedMemoryBytes": 6260000000,
+        "recommendedDiskBytes": 4260000000
+      },
+      {
+        "id": "multi-gpu-qwen3-1.7b-bf16",
+        "quant": "bf16",
+        "label": "Qwen3-ASR 1.7B BF16 (GPU)",
+        "archive": "qwen3-asr-1.7b-bf16.tar.zst",
+        "modelFile": "Qwen3-ASR-1.7B-BF16.gguf",
+        "mmprojFile": "mmproj-Qwen3-ASR-1.7B-BF16.gguf",
+        "protocol": "qwen3-completion",
+        "languages": [
+          "auto",
+          "zh",
+          "en"
+        ],
+        "supportsHotwords": true,
+        "requiredBytes": 4630000000,
+        "expectedMemoryBytes": 5200000000,
+        "recommendedDiskBytes": 4710000000
+      },
+      {
+        "id": "multi-gpu-cohere2-q8",
+        "quant": "q8_0",
+        "label": "Cohere Transcribe 2.0 Q8_0 (GPU)",
+        "archive": "cohere-transcribe-2-q8_0.tar.zst",
+        "modelFile": "cohere-transcribe-2.0-Q8_0.gguf",
+        "mmprojFile": "mmproj-cohere-transcribe-2.0-Q8_0.gguf",
+        "protocol": "openai-transcription",
+        "languages": [
+          "auto",
+          "ar",
+          "de",
+          "el",
+          "en",
+          "es",
+          "fr",
+          "it",
+          "ja",
+          "ko",
+          "nl",
+          "pl",
+          "pt",
+          "vi",
+          "zh"
+        ],
+        "supportsHotwords": false,
+        "requiredBytes": 3360000000,
+        "expectedMemoryBytes": 4160000000,
+        "recommendedDiskBytes": 2270000000
+      },
+      {
+        "id": "multi-gpu-cohere2-q4",
+        "quant": "q4_k_m",
+        "label": "Cohere Transcribe 2.0 Q4_K_M (GPU)",
+        "archive": "cohere-transcribe-2-q4_k_m.tar.zst",
+        "modelFile": "cohere-transcribe-2.0-Q4_K_M.gguf",
+        "mmprojFile": "mmproj-cohere-transcribe-2.0-Q8_0.gguf",
+        "protocol": "openai-transcription",
+        "languages": [
+          "auto",
+          "ar",
+          "de",
+          "el",
+          "en",
+          "es",
+          "fr",
+          "it",
+          "ja",
+          "ko",
+          "nl",
+          "pl",
+          "pt",
+          "vi",
+          "zh"
+        ],
+        "supportsHotwords": false,
+        "requiredBytes": 3340000000,
+        "expectedMemoryBytes": 4140000000,
+        "recommendedDiskBytes": 2200000000
+      },
+      {
+        "id": "multi-gpu-qwen3-1.7b-q8",
+        "quant": "q8_0",
+        "label": "Qwen3-ASR 1.7B Q8_0 (GPU)",
+        "archive": "qwen3-asr-1.7b-q8_0.tar.zst",
+        "modelFile": "Qwen3-ASR-1.7B-Q8_0.gguf",
+        "mmprojFile": "mmproj-Qwen3-ASR-1.7B-Q8_0.gguf",
+        "protocol": "qwen3-completion",
+        "languages": [
+          "auto",
+          "zh",
+          "en"
+        ],
+        "supportsHotwords": true,
+        "requiredBytes": 3120000000,
+        "expectedMemoryBytes": 3500000000,
+        "recommendedDiskBytes": 2520000000
+      },
+      {
+        "id": "multi-gpu-qwen3-06b-bf16",
+        "quant": "bf16",
+        "label": "Qwen3-ASR 0.6B BF16 (GPU)",
+        "archive": "qwen3-asr-06b-bf16.tar.zst",
+        "modelFile": "Qwen3-ASR-0.6B-BF16.gguf",
+        "mmprojFile": "mmproj-Qwen3-ASR-0.6B-BF16.gguf",
+        "protocol": "qwen3-completion",
+        "languages": [
+          "auto",
+          "zh",
+          "en"
+        ],
+        "supportsHotwords": true,
+        "requiredBytes": 2530000000,
+        "expectedMemoryBytes": 2850000000,
+        "recommendedDiskBytes": 1890000000
+      },
+      {
+        "id": "multi-gpu-qwen3-06b-q8",
+        "quant": "q8_0",
+        "label": "Qwen3-ASR 0.6B Q8_0 (GPU)",
+        "archive": "qwen3-asr-06b-q8_0.tar.zst",
+        "modelFile": "Qwen3-ASR-0.6B-Q8_0.gguf",
+        "mmprojFile": "mmproj-Qwen3-ASR-0.6B-Q8_0.gguf",
+        "protocol": "qwen3-completion",
+        "languages": [
+          "auto",
+          "zh",
+          "en"
+        ],
+        "supportsHotwords": true,
+        "requiredBytes": 2010000000,
+        "expectedMemoryBytes": 2200000000,
+        "recommendedDiskBytes": 1020000000
+      }
+    ],
+    "contextCases": [
+      {
+        "seconds": 30,
+        "context": 4096
+      },
+      {
+        "seconds": 60,
+        "context": 4096
+      },
+      {
+        "seconds": 120,
+        "context": 4096
+      },
+      {
+        "seconds": 121,
+        "context": 8192
+      },
+      {
+        "seconds": 300,
+        "context": 8192
+      }
+    ],
+    "runnableCases": [
+      {
+        "availableBytes": 12000000000,
+        "capabilities": null,
+        "runnableIds": [
+          "multi-gpu-cohere2-bf16",
+          "multi-gpu-qwen3-1.7b-bf16",
+          "multi-gpu-cohere2-q8",
+          "multi-gpu-cohere2-q4",
+          "multi-gpu-qwen3-1.7b-q8",
+          "multi-gpu-qwen3-06b-bf16",
+          "multi-gpu-qwen3-06b-q8"
+        ]
+      },
+      {
+        "availableBytes": 8000000000,
+        "capabilities": {
+          "integerDotProduct": false
+        },
+        "runnableIds": [
+          "multi-gpu-cohere2-bf16",
+          "multi-gpu-qwen3-1.7b-bf16",
+          "multi-gpu-qwen3-06b-bf16"
+        ]
+      },
+      {
+        "availableBytes": 8000000000,
+        "capabilities": {
+          "integerDotProduct": true
+        },
+        "runnableIds": [
+          "multi-gpu-cohere2-bf16",
+          "multi-gpu-qwen3-1.7b-bf16",
+          "multi-gpu-cohere2-q8",
+          "multi-gpu-cohere2-q4",
+          "multi-gpu-qwen3-1.7b-q8",
+          "multi-gpu-qwen3-06b-bf16",
+          "multi-gpu-qwen3-06b-q8"
+        ]
+      },
+      {
+        "availableBytes": 6000000000,
+        "capabilities": {},
+        "runnableIds": [
+          "multi-gpu-cohere2-bf16",
+          "multi-gpu-qwen3-1.7b-bf16",
+          "multi-gpu-cohere2-q8",
+          "multi-gpu-cohere2-q4",
+          "multi-gpu-qwen3-1.7b-q8",
+          "multi-gpu-qwen3-06b-bf16",
+          "multi-gpu-qwen3-06b-q8"
+        ]
+      }
+    ],
+    "supportCases": [
+      {
+        "id": "multi-gpu-cohere2-bf16",
+        "quant": "bf16",
+        "supportsDefault": true,
+        "supportsNoIdp": true,
+        "unsupportedReasonNoIdp": null
+      },
+      {
+        "id": "multi-gpu-qwen3-1.7b-bf16",
+        "quant": "bf16",
+        "supportsDefault": true,
+        "supportsNoIdp": true,
+        "unsupportedReasonNoIdp": null
+      },
+      {
+        "id": "multi-gpu-cohere2-q8",
+        "quant": "q8_0",
+        "supportsDefault": true,
+        "supportsNoIdp": false,
+        "unsupportedReasonNoIdp": "device lacks integer dot product"
+      },
+      {
+        "id": "multi-gpu-cohere2-q4",
+        "quant": "q4_k_m",
+        "supportsDefault": true,
+        "supportsNoIdp": false,
+        "unsupportedReasonNoIdp": "device lacks integer dot product"
+      },
+      {
+        "id": "multi-gpu-qwen3-1.7b-q8",
+        "quant": "q8_0",
+        "supportsDefault": true,
+        "supportsNoIdp": false,
+        "unsupportedReasonNoIdp": "device lacks integer dot product"
+      },
+      {
+        "id": "multi-gpu-qwen3-06b-bf16",
+        "quant": "bf16",
+        "supportsDefault": true,
+        "supportsNoIdp": true,
+        "unsupportedReasonNoIdp": null
+      },
+      {
+        "id": "multi-gpu-qwen3-06b-q8",
+        "quant": "q8_0",
+        "supportsDefault": true,
+        "supportsNoIdp": false,
+        "unsupportedReasonNoIdp": "device lacks integer dot product"
+      }
+    ]
+  },
+  "mimo": {
+    "languages": [
+      "auto",
+      "zh",
+      "en"
+    ],
+    "models": [
+      {
+        "id": "multi-mimo-q8",
+        "displayName": "MiMo-V2.5-ASR Q8_0",
+        "quant": "q8_0",
+        "mainFile": "mimo-asr-q8_0.gguf",
+        "tokenizerFile": "mimo-tokenizer-q8_0.gguf",
+        "archive": "mimo-v2.5-asr-q8_0.tar.zst",
+        "requiredBytes": 9700000000
+      },
+      {
+        "id": "multi-mimo-q6",
+        "displayName": "MiMo-V2.5-ASR Q6_K",
+        "quant": "q6_k",
+        "mainFile": "mimo-asr-q6_k.gguf",
+        "tokenizerFile": "mimo-tokenizer-q6_k.gguf",
+        "archive": "mimo-v2.5-asr-q6_k.tar.zst",
+        "requiredBytes": 7700000000
+      }
+    ],
+    "runnableCases": [
+      {
+        "availableBytes": 10000000000,
+        "capabilities": null,
+        "runnableIds": [
+          "multi-mimo-q8",
+          "multi-mimo-q6"
+        ]
+      },
+      {
+        "availableBytes": 10000000000,
+        "capabilities": {
+          "integerDotProduct": false
+        },
+        "runnableIds": []
+      },
+      {
+        "availableBytes": 8000000000,
+        "capabilities": null,
+        "runnableIds": [
+          "multi-mimo-q6"
+        ]
+      },
+      {
+        "availableBytes": 8000000000,
+        "capabilities": {
+          "integerDotProduct": false
+        },
+        "runnableIds": []
+      },
+      {
+        "availableBytes": 7000000000,
+        "capabilities": null,
+        "runnableIds": []
+      },
+      {
+        "availableBytes": 7000000000,
+        "capabilities": {
+          "integerDotProduct": false
+        },
+        "runnableIds": []
+      }
+    ],
+    "languageCases": [
+      {
+        "input": "auto",
+        "output": "auto"
+      },
+      {
+        "input": "zh",
+        "output": "zh"
+      },
+      {
+        "input": "en",
+        "output": "en"
+      },
+      {
+        "input": "ja",
+        "output": "auto"
+      },
+      {
+        "input": "",
+        "output": "auto"
+      }
+    ]
+  },
+  "xasr": {
+    "languages": [
+      "auto",
+      "zh",
+      "en"
+    ],
+    "models": [
+      {
+        "id": "multi-xasr-q8-cpu",
+        "displayName": "X-ASR zh-en Q8_0 (CPU, CrispASR)",
+        "quant": "q8_0",
+        "device": "cpu",
+        "file": "x-asr-zh-en-q8_0.gguf",
+        "recommendedDiskBytes": 168189920
+      },
+      {
+        "id": "multi-xasr-q8-gpu",
+        "displayName": "X-ASR zh-en Q8_0 (GPU, CrispASR)",
+        "quant": "q8_0",
+        "device": "gpu",
+        "file": "x-asr-zh-en-q8_0.gguf",
+        "requiredBytes": 512000000,
+        "recommendedDiskBytes": 168189920
+      },
+      {
+        "id": "multi-xasr-f16-gpu",
+        "displayName": "X-ASR zh-en F16 (GPU, CrispASR)",
+        "quant": "f16",
+        "device": "gpu",
+        "file": "x-asr-zh-en-f16.gguf",
+        "requiredBytes": 768000000,
+        "recommendedDiskBytes": 309797536
+      }
+    ],
+    "runnableCases": [
+      {
+        "availableBytes": 1000000000,
+        "capabilities": null,
+        "runnableIds": [
+          "multi-xasr-q8-gpu",
+          "multi-xasr-f16-gpu"
+        ]
+      },
+      {
+        "availableBytes": 1000000000,
+        "capabilities": {
+          "integerDotProduct": false
+        },
+        "runnableIds": [
+          "multi-xasr-f16-gpu"
+        ]
+      },
+      {
+        "availableBytes": 700000000,
+        "capabilities": null,
+        "runnableIds": [
+          "multi-xasr-q8-gpu"
+        ]
+      },
+      {
+        "availableBytes": 700000000,
+        "capabilities": {
+          "integerDotProduct": false
+        },
+        "runnableIds": []
+      },
+      {
+        "availableBytes": 500000000,
+        "capabilities": null,
+        "runnableIds": []
+      },
+      {
+        "availableBytes": 500000000,
+        "capabilities": {
+          "integerDotProduct": false
+        },
+        "runnableIds": []
+      }
+    ],
+    "languageCases": [
+      {
+        "input": "auto",
+        "output": "auto"
+      },
+      {
+        "input": "zh",
+        "output": "zh"
+      },
+      {
+        "input": "en",
+        "output": "en"
+      },
+      {
+        "input": "ja",
+        "output": "auto"
+      },
+      {
+        "input": "",
+        "output": "auto"
+      }
+    ]
+  }
+}
