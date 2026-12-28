@@ -282,6 +282,52 @@ describe('Windows protocol JSON contract', () => {
   })
 })
 
+describe('Windows HUD caret anchoring', () => {
+  it('refreshes UIA snapshots proactively without expiring same-window cache to mouse', () => {
+    expect(traySource).not.toContain('kUiaSnapshotMaxAgeMs')
+    const snapshot = sliceBetween(traySource, 'bool uiaSnapshotForWindow(', 'bool snapshotIntersectsWindow(')
+    expect(snapshot).toContain('gUiaSnapshot.hasRect')
+    expect(snapshot).toContain('gUiaSnapshot.foregroundHwnd != foreground')
+    expect(snapshot).toContain('gUiaSnapshot.foregroundPid != pid')
+    expect(snapshot).not.toContain('GetTickCount64()')
+
+    const anchor = sliceBetween(traySource, 'CaretAnchor caretAnchorPoint()', 'struct HudContent')
+    const hitIndex = anchor.indexOf('uiaSnapshotForWindow(foreground, processId')
+    const refreshIndex = anchor.indexOf('requestCaretUpdate(foreground, processId)', hitIndex)
+    const waitIndex = anchor.indexOf('anchor.holdPrevious = true')
+    expect(hitIndex).toBeGreaterThanOrEqual(0)
+    expect(refreshIndex).toBeGreaterThan(hitIndex)
+    expect(waitIndex).toBeGreaterThan(refreshIndex)
+    expect(anchor).toContain('anchor.deferShow = true')
+  })
+
+  it('binds UIA worker results to the foreground window and never downgrades TextCaret to ElementBox', () => {
+    const patterns = sliceBetween(traySource, 'bool caretRectFromPatterns(', 'bool uiaElementMatchesTarget(')
+    expect(patterns).toContain('UiaCaretQuality::TextCaret')
+    expect(patterns).toContain('UiaCaretQuality::ElementBox')
+
+    const worker = sliceBetween(traySource, 'bool uiaElementMatchesTarget(', 'void requestCaretUpdate(')
+    expect(worker).toContain('GetForegroundWindow() == target.hwnd')
+    expect(worker).toContain('uiaElementMatchesTarget(focused, target.hwnd, target.pid)')
+    expect(worker).toContain('gUiaSnapshot.quality != UiaCaretQuality::TextCaret')
+    expect(worker).toContain('PostMessageW(gWindow, kCaretReadyMessage, 0, 0)')
+    expect(worker).toContain('gUiaLastCompleted')
+
+    const windowProc = sliceBetween(traySource, 'LRESULT CALLBACK windowProc(', 'int WINAPI wWinMain(')
+    expect(windowProc).toContain('message == kCaretReadyMessage')
+  })
+
+  it('presents the layered HUD before showing it and bridges first-show/window-switch frames', () => {
+    const update = sliceBetween(traySource, 'void updatePreviewWindow()', 'std::wstring executableDirectory()')
+    expect(update).toContain('if (anchor.deferShow) return;')
+    expect(update).toContain('anchor.holdPrevious && gHudLastRenderValid')
+    const presentIndex = update.indexOf('presentLayeredWindow(gHudWindow, surface.dc, x, y, width, height)')
+    const showIndex = update.indexOf('ShowWindow(gHudWindow, SW_SHOWNOACTIVATE)', presentIndex)
+    expect(presentIndex).toBeGreaterThanOrEqual(0)
+    expect(showIndex).toBeGreaterThan(presentIndex)
+  })
+})
+
 describe('Per-Monitor DPI v2 manifest', () => {
   it('is well-formed XML with a PerMonitorV2 DPI awareness declaration', () => {
     expect(() => assertWellFormedXml(manifest, 'app.manifest')).not.toThrow()

@@ -64,6 +64,7 @@ constexpr UINT kPreviewMessage = WM_APP + 3;
 constexpr UINT kTrayMessage = WM_APP + 4;
 constexpr UINT kMicSizeMessage = WM_APP + 5;
 constexpr UINT kMicPositionMessage = WM_APP + 6;
+constexpr UINT kCaretReadyMessage = WM_APP + 7;
 constexpr UINT_PTR kHelperWatchdogTimerId = 2;
 constexpr UINT kHelperWatchdogTickMs = 1000;
 constexpr UINT_PTR kHudTimerId = 1;
@@ -85,8 +86,11 @@ constexpr int kHudTitlePx = 14;
 constexpr int kHudSubtitlePx = 12;
 constexpr int kHudBorderWidth = 1;
 constexpr ULONGLONG kErrorDisplayMs = 5000;
-constexpr ULONGLONG kUiaSnapshotMaxAgeMs = 2000;
+// UIA caret snapshots are refreshed proactively while the HUD is visible; freshness never
+// expires a valid same-window snapshot back to the mouse pointer.
 constexpr ULONGLONG kUiaRequestIntervalMs = 200;
+constexpr ULONGLONG kUiaInitialShowWaitMs = 250;
+constexpr ULONGLONG kUiaWindowSwitchGraceMs = 500;
 constexpr size_t kTooltipSummaryChars = 40;
 const wchar_t *kPipeName = L"\\\\.\\pipe\\dsh-speech-ime-control";
 const wchar_t *kHudClass = L"DshSpeechImeHud";
@@ -133,16 +137,45 @@ struct MicPlacement {
     int y = 0;
 };
 
+enum class UiaCaretQuality {
+    None = 0,
+    ElementBox = 1,
+    TextCaret = 2,
+};
+
+enum class CaretSource {
+    Mouse = 0,
+    ElementBox = 1,
+    UiaCaret = 2,
+    Win32Caret = 3,
+};
+
 struct CaretAnchor {
     POINT nextLine{};
     int lineTop = 0;
     bool fromCaret = false;
+    CaretSource source = CaretSource::Mouse;
+    bool deferShow = false;
+    bool holdPrevious = false;
+};
+
+struct UiaTarget {
+    HWND hwnd = nullptr;
+    DWORD pid = 0;
 };
 
 struct UiaSnapshotData {
     RECT rect{};
-    bool valid = false;
+    bool hasRect = false;
+    UiaCaretQuality quality = UiaCaretQuality::None;
+    HWND foregroundHwnd = nullptr;
+    DWORD foregroundPid = 0;
     ULONGLONG stamp = 0;
+    HWND queriedHwnd = nullptr;
+    DWORD queriedPid = 0;
+    bool queryCompleted = false;
+    bool queryFound = false;
+    int consecutiveMisses = 0;
 };
 
 HWND gWindow = nullptr;
@@ -180,6 +213,17 @@ POINT gMicDragWindowStart{};
 std::string gMicRenderKey;
 bool gHudVisible = false;
 std::wstring gHudRenderKey;
+bool gHudLastRenderValid = false;
+int gHudLastX = 0;
+int gHudLastY = 0;
+bool gHudFirstShowWaiting = false;
+ULONGLONG gHudFirstShowAt = 0;
+HWND gHudFirstShowTargetHwnd = nullptr;
+DWORD gHudFirstShowTargetPid = 0;
+bool gHudSwitchGraceActive = false;
+ULONGLONG gHudSwitchGraceAt = 0;
+HWND gHudSwitchTargetHwnd = nullptr;
+DWORD gHudSwitchTargetPid = 0;
 ULONG_PTR gGdiplusToken = 0;
 bool gGdiplusReady = false;
 
@@ -190,6 +234,9 @@ std::condition_variable gUiaRequestReady;
 bool gUiaRequestPending = false;
 bool gUiaStop = false;
 ULONGLONG gUiaLastRequest = 0;
+ULONGLONG gUiaLastCompleted = 0;
+UiaTarget gUiaRequestTarget{};
+UiaTarget gUiaLastTarget{};
 
 std::string currentState() {
     std::lock_guard<std::mutex> lock(gStateMutex);
@@ -1041,7 +1088,8 @@ bool rectFromTextRange(IUIAutomationTextRange *range, RECT &out) {
 
 // Runs on the UIA worker thread only. Tries the classic text pattern, then the v2 caret range,
 // then the focused element's own rectangle so terminals and custom controls still anchor the HUD.
-bool caretRectFromPatterns(IUIAutomationElement *element, RECT &out) {
+bool caretRectFromPatterns(IUIAutomationElement *element, RECT &out, UiaCaretQuality &quality) {
+    quality = UiaCaretQuality::None;
     if (element == nullptr) return false;
     IUIAutomationTextPattern *textPattern = nullptr;
     if (SUCCEEDED(element->GetCurrentPatternAs(UIA_TextPatternId, IID_IUIAutomationTextPattern,
@@ -1061,7 +1109,10 @@ bool caretRectFromPatterns(IUIAutomationElement *element, RECT &out) {
             selection->Release();
         }
         textPattern->Release();
-        if (found) return true;
+        if (found) {
+            quality = UiaCaretQuality::TextCaret;
+            return true;
+        }
     }
     IUIAutomationTextPattern2 *textPattern2 = nullptr;
     if (SUCCEEDED(element->GetCurrentPatternAs(UIA_TextPattern2Id, IID_IUIAutomationTextPattern2,
@@ -1074,12 +1125,46 @@ bool caretRectFromPatterns(IUIAutomationElement *element, RECT &out) {
             caret->Release();
         }
         textPattern2->Release();
-        if (found) return true;
+        if (found) {
+            quality = UiaCaretQuality::TextCaret;
+            return true;
+        }
     }
     RECT bounds{};
-    if (SUCCEEDED(element->get_CurrentBoundingRectangle(&bounds)) && bounds.bottom > bounds.top) {
+    if (SUCCEEDED(element->get_CurrentBoundingRectangle(&bounds)) && bounds.right > bounds.left
+        && bounds.bottom > bounds.top && std::abs(bounds.left) < 100000 && std::abs(bounds.top) < 100000
+        && std::abs(bounds.right) < 100000 && std::abs(bounds.bottom) < 100000) {
         out = bounds;
+        quality = UiaCaretQuality::ElementBox;
         return true;
+    }
+    return false;
+}
+
+bool uiaElementMatchesTarget(IUIAutomationElement *element, HWND targetHwnd, DWORD targetPid) {
+    if (element == nullptr || targetHwnd == nullptr) return false;
+    int elementPid = 0;
+    if (SUCCEEDED(element->get_CurrentProcessId(&elementPid)) && elementPid > 0
+        && static_cast<DWORD>(elementPid) == targetPid) {
+        return true;
+    }
+    UIA_HWND rawHandle = nullptr;
+    if (SUCCEEDED(element->get_CurrentNativeWindowHandle(&rawHandle)) && rawHandle != nullptr) {
+        const HWND elementHwnd = reinterpret_cast<HWND>(reinterpret_cast<INT_PTR>(rawHandle));
+        if (elementHwnd == targetHwnd || IsChild(targetHwnd, elementHwnd) != FALSE) return true;
+        const HWND root = GetAncestor(elementHwnd, GA_ROOT);
+        if (root != nullptr && root == targetHwnd) return true;
+    }
+    // UWP / ApplicationFrameHost elements live in a different process from the top-level frame.
+    RECT targetRect{};
+    if (IsWindow(targetHwnd) && GetWindowRect(targetHwnd, &targetRect) != FALSE
+        && targetRect.right > targetRect.left && targetRect.bottom > targetRect.top) {
+        RECT elementRect{};
+        if (SUCCEEDED(element->get_CurrentBoundingRectangle(&elementRect))
+            && elementRect.right > elementRect.left && elementRect.bottom > elementRect.top) {
+            RECT intersection{};
+            if (IntersectRect(&intersection, &targetRect, &elementRect) != FALSE) return true;
+        }
     }
     return false;
 }
@@ -1093,50 +1178,109 @@ void uiaWorker() {
     CoCreateInstance(CLSID_CUIAutomation, nullptr, CLSCTX_INPROC_SERVER, IID_IUIAutomation,
                      reinterpret_cast<void **>(&automation));
     for (;;) {
+        UiaTarget target{};
         {
             std::unique_lock<std::mutex> lock(gUiaRequestMutex);
             gUiaRequestReady.wait(lock, [] { return gUiaRequestPending || gUiaStop; });
             if (gUiaStop) break;
+            target = gUiaRequestTarget;
             gUiaRequestPending = false;
         }
         RECT rect{};
+        UiaCaretQuality quality = UiaCaretQuality::None;
         bool found = false;
-        if (automation != nullptr) {
-            IUIAutomationElement *focused = nullptr;
-            if (SUCCEEDED(automation->GetFocusedElement(&focused)) && focused != nullptr) {
-                found = caretRectFromPatterns(focused, rect);
-                focused->Release();
+        bool stillForeground = false;
+        if (target.hwnd != nullptr && GetForegroundWindow() == target.hwnd) {
+            if (automation != nullptr) {
+                IUIAutomationElement *focused = nullptr;
+                if (SUCCEEDED(automation->GetFocusedElement(&focused)) && focused != nullptr) {
+                    if (GetForegroundWindow() == target.hwnd
+                        && uiaElementMatchesTarget(focused, target.hwnd, target.pid)) {
+                        found = caretRectFromPatterns(focused, rect, quality);
+                    }
+                    focused->Release();
+                }
+            }
+            stillForeground = GetForegroundWindow() == target.hwnd;
+        }
+        if (stillForeground) {
+            const ULONGLONG now = GetTickCount64();
+            std::lock_guard<std::mutex> lock(gUiaMutex);
+            const bool sameWindow = gUiaSnapshot.foregroundHwnd == target.hwnd
+                && gUiaSnapshot.foregroundPid == target.pid;
+            if (found && (quality == UiaCaretQuality::TextCaret || !sameWindow || !gUiaSnapshot.hasRect
+                          || gUiaSnapshot.quality != UiaCaretQuality::TextCaret)) {
+                gUiaSnapshot.rect = rect;
+                gUiaSnapshot.hasRect = true;
+                gUiaSnapshot.quality = quality;
+                gUiaSnapshot.foregroundHwnd = target.hwnd;
+                gUiaSnapshot.foregroundPid = target.pid;
+                gUiaSnapshot.stamp = now;
+            } else if (found && sameWindow && gUiaSnapshot.hasRect
+                       && gUiaSnapshot.quality == UiaCaretQuality::TextCaret) {
+                // Keep the trusted text caret instead of downgrading to a whole-element box.
+                gUiaSnapshot.stamp = now;
+            }
+            gUiaSnapshot.queriedHwnd = target.hwnd;
+            gUiaSnapshot.queriedPid = target.pid;
+            gUiaSnapshot.queryCompleted = true;
+            gUiaSnapshot.queryFound = found;
+            if (found) {
+                gUiaSnapshot.consecutiveMisses = 0;
+            } else if (sameWindow) {
+                ++gUiaSnapshot.consecutiveMisses;
+            } else {
+                gUiaSnapshot.consecutiveMisses = 1;
             }
         }
+        bool stopping = false;
         {
-            std::lock_guard<std::mutex> lock(gUiaMutex);
-            gUiaSnapshot.rect = rect;
-            gUiaSnapshot.valid = found;
-            gUiaSnapshot.stamp = GetTickCount64();
+            std::lock_guard<std::mutex> lock(gUiaRequestMutex);
+            gUiaLastCompleted = GetTickCount64();
+            stopping = gUiaStop;
+        }
+        if (!stopping && stillForeground && gWindow != nullptr) {
+            PostMessageW(gWindow, kCaretReadyMessage, 0, 0);
         }
     }
     if (automation != nullptr) automation->Release();
     if (SUCCEEDED(initialized)) CoUninitialize();
 }
 
-void requestCaretUpdate() {
+void requestCaretUpdate(HWND foreground, DWORD pid) {
     {
         std::lock_guard<std::mutex> lock(gUiaRequestMutex);
-        if (gUiaStop || gUiaRequestPending) return;
+        if (gUiaStop) return;
+        const bool sameAsLast = gUiaLastTarget.hwnd == foreground && gUiaLastTarget.pid == pid;
+        if (gUiaRequestPending && gUiaRequestTarget.hwnd == foreground && gUiaRequestTarget.pid == pid) return;
         const ULONGLONG now = GetTickCount64();
-        if (now - gUiaLastRequest < kUiaRequestIntervalMs) return;
+        const ULONGLONG lastActivity = std::max(gUiaLastRequest, gUiaLastCompleted);
+        if (!gUiaRequestPending && sameAsLast && now - lastActivity < kUiaRequestIntervalMs) return;
         gUiaLastRequest = now;
+        gUiaLastTarget = UiaTarget{foreground, pid};
+        gUiaRequestTarget = UiaTarget{foreground, pid};
         gUiaRequestPending = true;
     }
     gUiaRequestReady.notify_one();
 }
 
-bool uiaSnapshot(RECT &out) {
+bool uiaSnapshotForWindow(HWND foreground, DWORD pid, ULONGLONG now, RECT &out, UiaCaretQuality &quality,
+                          ULONGLONG &ageMs) {
     std::lock_guard<std::mutex> lock(gUiaMutex);
-    if (!gUiaSnapshot.valid) return false;
-    if (GetTickCount64() - gUiaSnapshot.stamp > kUiaSnapshotMaxAgeMs) return false;
+    if (!gUiaSnapshot.hasRect) return false;
+    if (gUiaSnapshot.foregroundHwnd != foreground || gUiaSnapshot.foregroundPid != pid) return false;
     out = gUiaSnapshot.rect;
-    return true;
+    quality = gUiaSnapshot.quality;
+    ageMs = now >= gUiaSnapshot.stamp ? now - gUiaSnapshot.stamp : 0;
+    return out.bottom > out.top && out.right >= out.left;
+}
+
+bool snapshotIntersectsWindow(HWND foreground, const RECT &snapshot) {
+    RECT windowRect{};
+    if (foreground == nullptr || GetWindowRect(foreground, &windowRect) == FALSE) return true;
+    if (windowRect.right <= windowRect.left || windowRect.bottom <= windowRect.top) return false;
+    RECT intersection{};
+    return IntersectRect(&intersection, &windowRect, &snapshot) != FALSE;
 }
 
 std::wstring compactWindowTitle(const std::wstring &value) {
@@ -1168,35 +1312,131 @@ std::wstring foregroundTargetTitle() {
     return compactWindowTitle(std::wstring(buffer, static_cast<size_t>(length)));
 }
 
+void resetHudAnchorWaitState() {
+    gHudFirstShowWaiting = false;
+    gHudFirstShowAt = 0;
+    gHudFirstShowTargetHwnd = nullptr;
+    gHudFirstShowTargetPid = 0;
+    gHudSwitchGraceActive = false;
+    gHudSwitchGraceAt = 0;
+    gHudSwitchTargetHwnd = nullptr;
+    gHudSwitchTargetPid = 0;
+}
+
+const wchar_t *caretSourceName(CaretSource source) {
+    switch (source) {
+        case CaretSource::Win32Caret: return L"win32";
+        case CaretSource::UiaCaret: return L"uia";
+        case CaretSource::ElementBox: return L"element";
+        default: return L"mouse";
+    }
+}
+
+void debugLogCaret(const CaretAnchor &anchor) {
+    static const bool enabled = [] {
+        wchar_t value[16]{};
+        const DWORD length = GetEnvironmentVariableW(L"DSH_SPEECH_IME_DEBUG_CARET", value, 16);
+        return length > 0 && value[0] == L'1';
+    }();
+    if (!enabled) return;
+    static std::wstring lastLine;
+    const wchar_t *tag = anchor.deferShow ? L"defer" : (anchor.holdPrevious ? L"hold" : caretSourceName(anchor.source));
+    wchar_t buffer[160]{};
+    std::swprintf(buffer, 160, L"DSH Speech IME HUD anchor=%s next=(%ld,%ld) top=%d fromCaret=%d",
+                  tag, anchor.nextLine.x, anchor.nextLine.y, anchor.lineTop, anchor.fromCaret ? 1 : 0);
+    std::wstring line(buffer);
+    if (line == lastLine) return;
+    lastLine = line;
+    OutputDebugStringW(line.c_str());
+    OutputDebugStringW(L"\n");
+}
+
 CaretAnchor caretAnchorPoint() {
+    const ULONGLONG now = GetTickCount64();
     const HWND foreground = GetForegroundWindow();
     if (foreground != nullptr && foreground != gHudWindow && foreground != gMicWindow) {
         DWORD processId = 0;
         const DWORD threadId = GetWindowThreadProcessId(foreground, &processId);
         GUITHREADINFO info{};
         info.cbSize = sizeof(info);
-        if (threadId != 0 && GetGUIThreadInfo(threadId, &info) && info.hwndCaret != nullptr
+        bool hasGuiThreadInfo = threadId != 0 && GetGUIThreadInfo(threadId, &info) != FALSE;
+        if (hasGuiThreadInfo && info.hwndCaret == nullptr && info.hwndFocus != nullptr) {
+            const DWORD focusThread = GetWindowThreadProcessId(info.hwndFocus, nullptr);
+            if (focusThread != 0 && focusThread != threadId) {
+                GUITHREADINFO focusInfo{};
+                focusInfo.cbSize = sizeof(focusInfo);
+                if (GetGUIThreadInfo(focusThread, &focusInfo) != FALSE && focusInfo.hwndCaret != nullptr) {
+                    info = focusInfo;
+                    hasGuiThreadInfo = true;
+                }
+            }
+        }
+        if (hasGuiThreadInfo && info.hwndCaret != nullptr
             && (info.rcCaret.right > info.rcCaret.left || info.rcCaret.bottom > info.rcCaret.top)) {
             POINT bottom{info.rcCaret.left, info.rcCaret.bottom};
             POINT top{info.rcCaret.left, info.rcCaret.top};
             if (ClientToScreen(info.hwndCaret, &bottom)) {
                 if (!ClientToScreen(info.hwndCaret, &top)) top.y = bottom.y;
+                resetHudAnchorWaitState();
                 CaretAnchor anchor;
                 anchor.nextLine = bottom;
                 anchor.lineTop = top.y;
                 anchor.fromCaret = true;
+                anchor.source = CaretSource::Win32Caret;
                 return anchor;
             }
         }
         RECT snapshot{};
-        if (uiaSnapshot(snapshot) && snapshot.bottom > snapshot.top) {
+        UiaCaretQuality quality = UiaCaretQuality::None;
+        ULONGLONG snapshotAgeMs = 0;
+        if (uiaSnapshotForWindow(foreground, processId, now, snapshot, quality, snapshotAgeMs)
+            && snapshotIntersectsWindow(foreground, snapshot)) {
+            // Freshness only decides whether to refresh; a valid same-window rect never falls
+            // back to the mouse pointer just because it aged out.
+            if (snapshotAgeMs >= kUiaRequestIntervalMs) {
+                requestCaretUpdate(foreground, processId);
+            }
+            resetHudAnchorWaitState();
             CaretAnchor anchor;
             anchor.nextLine = POINT{snapshot.left, snapshot.bottom};
             anchor.lineTop = snapshot.top;
             anchor.fromCaret = true;
+            anchor.source = quality == UiaCaretQuality::TextCaret ? CaretSource::UiaCaret : CaretSource::ElementBox;
             return anchor;
         }
-        requestCaretUpdate();
+        requestCaretUpdate(foreground, processId);
+        if (gHudVisible && gHudLastRenderValid) {
+            if (!gHudSwitchGraceActive || gHudSwitchTargetHwnd != foreground || gHudSwitchTargetPid != processId) {
+                gHudSwitchGraceActive = true;
+                gHudSwitchGraceAt = now;
+                gHudSwitchTargetHwnd = foreground;
+                gHudSwitchTargetPid = processId;
+            }
+            if (now - gHudSwitchGraceAt < kUiaWindowSwitchGraceMs) {
+                CaretAnchor anchor;
+                anchor.holdPrevious = true;
+                anchor.fromCaret = false;
+                anchor.source = CaretSource::Mouse;
+                return anchor;
+            }
+        } else if (!gHudVisible) {
+            if (!gHudFirstShowWaiting || gHudFirstShowTargetHwnd != foreground
+                || gHudFirstShowTargetPid != processId) {
+                gHudFirstShowWaiting = true;
+                gHudFirstShowAt = now;
+                gHudFirstShowTargetHwnd = foreground;
+                gHudFirstShowTargetPid = processId;
+            }
+            if (now - gHudFirstShowAt < kUiaInitialShowWaitMs) {
+                CaretAnchor anchor;
+                anchor.deferShow = true;
+                anchor.fromCaret = false;
+                anchor.source = CaretSource::Mouse;
+                return anchor;
+            }
+        }
+    } else {
+        resetHudAnchorWaitState();
     }
     POINT cursor{};
     GetCursorPos(&cursor);
@@ -1204,6 +1444,7 @@ CaretAnchor caretAnchorPoint() {
     anchor.nextLine = cursor;
     anchor.lineTop = cursor.y;
     anchor.fromCaret = false;
+    anchor.source = CaretSource::Mouse;
     return anchor;
 }
 
@@ -1385,6 +1626,8 @@ void updatePreviewWindow() {
         if (IsWindowVisible(gHudWindow)) ShowWindow(gHudWindow, SW_HIDE);
         gHudVisible = false;
         gHudRenderKey.clear();
+        gHudLastRenderValid = false;
+        resetHudAnchorWaitState();
         return;
     }
     const UINT dpi = windowDpi(gHudWindow);
@@ -1392,19 +1635,34 @@ void updatePreviewWindow() {
     int height = 0;
     if (!measureHud(content, dpi, width, height)) return;
     const CaretAnchor anchor = caretAnchorPoint();
-    int x = anchor.fromCaret ? anchor.nextLine.x : anchor.nextLine.x + 16;
-    int y = anchor.fromCaret ? anchor.nextLine.y : anchor.nextLine.y + 20;
-    RECT candidate{x, y, x + width, y + height};
-    const RECT work = monitorWorkAreaForRect(candidate);
-    if (x + width > work.right - 8) x = work.right - width - 8;
-    if (x < work.left + 8) x = work.left + 8;
-    if (anchor.fromCaret) {
-        if (y + height > work.bottom - 8) y = anchor.lineTop - height - 4;
-    } else if (y + height > work.bottom - 8) {
-        y = anchor.nextLine.y - height - 14;
+    debugLogCaret(anchor);
+    if (anchor.deferShow) return;
+    int x = 0;
+    int y = 0;
+    if (anchor.holdPrevious && gHudLastRenderValid) {
+        // Foreground changed while the HUD is visible: stay at the previous position for the
+        // short UIA refresh grace period instead of flashing old-window coordinates or the mouse.
+        x = gHudLastX;
+        y = gHudLastY;
+        RECT candidate{x, y, x + width, y + height};
+        const RECT work = monitorWorkAreaForRect(candidate);
+        x = clampToRange(x, static_cast<int>(work.left) + 8, static_cast<int>(work.right) - width - 8);
+        y = clampToRange(y, static_cast<int>(work.top) + 8, static_cast<int>(work.bottom) - height - 8);
+    } else {
+        x = anchor.fromCaret ? anchor.nextLine.x : anchor.nextLine.x + 16;
+        y = anchor.fromCaret ? anchor.nextLine.y : anchor.nextLine.y + 20;
+        RECT candidate{x, y, x + width, y + height};
+        const RECT work = monitorWorkAreaForRect(candidate);
+        if (x + width > work.right - 8) x = work.right - width - 8;
+        if (x < work.left + 8) x = work.left + 8;
+        if (anchor.fromCaret) {
+            if (y + height > work.bottom - 8) y = anchor.lineTop - height - 4;
+        } else if (y + height > work.bottom - 8) {
+            y = anchor.nextLine.y - height - 14;
+        }
+        if (y < work.top + 8) y = work.top + 8;
+        if (y + height > work.bottom - 8) y = work.bottom - height - 8;
     }
-    if (y < work.top + 8) y = work.top + 8;
-    if (y + height > work.bottom - 8) y = work.bottom - height - 8;
     // Re-render only when the visible text, geometry or DPI actually changed. The HUD timer ticks
     // every 300 ms so the card can follow the caret; a full GDI+ rebuild was wasted work.
     const std::wstring renderKey = content.title + L'\x1f' + content.body + L'\x1f'
@@ -1414,12 +1672,15 @@ void updatePreviewWindow() {
     LayeredSurface surface;
     if (!surface.create(width, height)) return;
     if (!drawHud(surface, content, dpi, width, height)) return;
+    if (!presentLayeredWindow(gHudWindow, surface.dc, x, y, width, height)) return;
     if (!gHudVisible) {
         ShowWindow(gHudWindow, SW_SHOWNOACTIVATE);
         gHudVisible = true;
     }
-    presentLayeredWindow(gHudWindow, surface.dc, x, y, width, height);
     gHudRenderKey = renderKey;
+    gHudLastX = x;
+    gHudLastY = y;
+    gHudLastRenderValid = true;
 }
 
 std::wstring executableDirectory() {
@@ -1850,6 +2111,10 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
             applyMicPosition(placement->hasValue, placement->x, placement->y);
             delete placement;
         }
+        return 0;
+    }
+    if (message == kCaretReadyMessage) {
+        updatePreviewWindow();
         return 0;
     }
     if (message == kStateMessage || message == kPreviewMessage) {
