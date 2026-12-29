@@ -262,7 +262,7 @@ export const Config: z<Partial<Config>, Config> = z.object({
   maxRecordingSeconds: z.union([z.natural().min(10), z.const(undefined)]),
   maxAudioBytes: z.natural().min(46).default(16 * 1024 * 1024),
   prepareTimeoutMs: z.natural().min(1).max(MAX_TIMER_DELAY_MS).default(3_600_000),
-  inferenceTimeoutMs: z.natural().min(1).max(MAX_TIMER_DELAY_MS).default(600_000),
+  inferenceTimeoutMs: z.natural().min(1).max(MAX_TIMER_DELAY_MS).default(120_000),
   idleTimeoutMs: z.natural().max(MAX_TIMER_DELAY_MS).default(7_200_000),
   maxPending: z.natural().min(1).default(2),
   graceMs: z.natural().min(1).max(MAX_TIMER_DELAY_MS).default(1000),

@@ -213,6 +213,7 @@ fn lock_inner(inner: &Mutex<Inner>) -> MutexGuard<'_, Inner> {
 struct Inner {
     child: Option<Child>,
     death_guard: Option<ParentDeathGuard>,
+    log_tasks: Vec<tokio::task::JoinHandle<()>>,
     port: Option<u16>,
     marker: Option<String>,
     attached: bool,
@@ -235,6 +236,7 @@ impl LlamaServer {
             inner: Mutex::new(Inner {
                 child: None,
                 death_guard: None,
+                log_tasks: Vec::new(),
                 port: None,
                 marker: None,
                 attached: false,
@@ -271,6 +273,7 @@ impl LlamaServer {
             inner: Mutex::new(Inner {
                 child: None,
                 death_guard: None,
+                log_tasks: Vec::new(),
                 port: Some(port),
                 marker: marker.map(str::to_string),
                 attached: true,
@@ -296,6 +299,36 @@ impl LlamaServer {
     #[must_use]
     pub fn pid(&self) -> Option<u32> {
         lock_inner(&self.inner).child.as_ref().and_then(Child::id)
+    }
+
+    /// Recent non-empty log lines from stdout/stderr, joined for diagnostics.
+    #[must_use]
+    pub fn log_tail(&self, max_lines: usize) -> String {
+        let joined = self
+            .tail
+            .lock()
+            .map(|tail| {
+                tail.trim()
+                    .lines()
+                    .map(str::trim)
+                    .filter(|line| !line.is_empty())
+                    .rev()
+                    .take(max_lines)
+                    .collect::<Vec<_>>()
+                    .into_iter()
+                    .rev()
+                    .collect::<Vec<_>>()
+                    .join(" | ")
+            })
+            .unwrap_or_default();
+        joined
+            .chars()
+            .rev()
+            .take(400)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect()
     }
 
     /// Whether the server is alive and serving.
@@ -368,8 +401,14 @@ impl LlamaServer {
             }
             inner.child = None;
             inner.death_guard = None;
+            for task in inner.log_tasks.drain(..) {
+                task.abort();
+            }
             inner.port = None;
             inner.marker = None;
+        }
+        if let Ok(mut guard) = self.tail.lock() {
+            guard.clear();
         }
         let port = free_port().await?;
         let args = self.server_arguments(port);
@@ -391,22 +430,26 @@ impl LlamaServer {
         let death_guard = attach_child_to_parent_death(&child);
         let stdout = child.stdout.take();
         let stderr = child.stderr.take();
-        let tail = Arc::clone(&self.tail);
-        let on_log = self.options.on_log.clone();
-        let log_task = tokio::spawn(async move {
-            let mut tail_text = String::new();
-            if let Some(output) = stdout {
-                tail_text.push_str(&drain_log(output, &tail, &on_log).await);
-            }
-            if let Some(error) = stderr {
-                tail_text.push_str(&drain_log(error, &tail, &on_log).await);
-            }
-            tail_text
-        });
+        let mut log_tasks = Vec::new();
+        if let Some(output) = stdout {
+            let tail = Arc::clone(&self.tail);
+            let on_log = self.options.on_log.clone();
+            log_tasks.push(tokio::spawn(async move {
+                drain_log(output, &tail, &on_log).await;
+            }));
+        }
+        if let Some(error) = stderr {
+            let tail = Arc::clone(&self.tail);
+            let on_log = self.options.on_log.clone();
+            log_tasks.push(tokio::spawn(async move {
+                drain_log(error, &tail, &on_log).await;
+            }));
+        }
         {
             let mut inner = lock_inner(&self.inner);
             inner.child = Some(child);
             inner.death_guard = death_guard;
+            inner.log_tasks = log_tasks;
         }
         let deadline = now_millis() + START_TIMEOUT_MS;
         let client = match reqwest::Client::builder()
@@ -416,7 +459,6 @@ impl LlamaServer {
             Ok(client) => client,
             Err(error) => {
                 self.stop().await;
-                log_task.abort();
                 return Err(error.to_string());
             }
         };
@@ -450,34 +492,11 @@ impl LlamaServer {
             }
         }
         if !ready {
-            let reason = self
-                .tail
-                .lock()
-                .map(|tail| {
-                    tail.trim()
-                        .lines()
-                        .rev()
-                        .take(3)
-                        .collect::<Vec<_>>()
-                        .into_iter()
-                        .rev()
-                        .collect::<Vec<_>>()
-                        .join(" | ")
-                })
-                .unwrap_or_default();
+            let suffix = self.log_tail(3);
             self.stop().await;
-            log_task.abort();
             if cancel.is_cancelled() {
                 return Err(String::from("speech-multi llama-server startup cancelled"));
             }
-            let suffix: String = reason
-                .chars()
-                .rev()
-                .take(400)
-                .collect::<Vec<_>>()
-                .into_iter()
-                .rev()
-                .collect();
             return Err(format!(
                 "speech-multi llama-server did not become ready: {suffix}"
             ));
@@ -509,7 +528,6 @@ impl LlamaServer {
             .map(str::to_string);
         let Some(marker) = marker else {
             self.stop().await;
-            log_task.abort();
             return Err(String::from(
                 "speech-multi llama-server did not report a media marker",
             ));
@@ -660,15 +678,28 @@ impl LlamaServer {
                 .timeout(Duration::from_secs(10))
                 .build()
                 .map_err(|error| error.to_string())?;
-            let future = client.get(format!("http://127.0.0.1:{port}/health")).send();
-            let response = tokio::select! {
+            let health_future = client.get(format!("http://127.0.0.1:{port}/health")).send();
+            let health = tokio::select! {
                 _ = cancel.cancelled() => return Err(String::from("speech-multi keepalive cancelled")),
-                result = future => result.map_err(|error| error.to_string())?,
+                result = health_future => result.map_err(|error| error.to_string())?,
             };
-            if !response.status().is_success() {
+            if !health.status().is_success() {
                 return Err(format!(
                     "speech-multi llama-server answered {} to a keepalive",
-                    response.status().as_u16()
+                    health.status().as_u16()
+                ));
+            }
+            // `/health` bypasses llama-server's task queue; probe `/slots` when supported so a
+            // wedged queue fails keepalive instead of looking healthy.
+            let slots_future = client.get(format!("http://127.0.0.1:{port}/slots")).send();
+            let slots = tokio::select! {
+                _ = cancel.cancelled() => return Err(String::from("speech-multi keepalive cancelled")),
+                result = slots_future => result.map_err(|error| error.to_string())?,
+            };
+            let code = slots.status().as_u16();
+            if !(slots.status().is_success() || matches!(code, 404 | 405 | 501)) {
+                return Err(format!(
+                    "speech-multi llama-server /slots answered {code} to a keepalive"
                 ));
             }
             return Ok(());
@@ -686,15 +717,22 @@ impl LlamaServer {
 
     /// Stop the process and release its memory.
     pub async fn stop(&self) {
-        let (child, death_guard) = {
+        let (child, death_guard, log_tasks) = {
             let mut inner = lock_inner(&self.inner);
             inner.port = None;
             inner.marker = None;
             inner.attached = false;
-            (inner.child.take(), inner.death_guard.take())
+            (
+                inner.child.take(),
+                inner.death_guard.take(),
+                std::mem::take(&mut inner.log_tasks),
+            )
         };
         if let Some(mut child) = child {
             terminate_child(&mut child, STOP_GRACE_MS).await;
+        }
+        for task in log_tasks {
+            task.abort();
         }
         drop(death_guard);
         if let Some(callback) = &self.options.on_stopped {
@@ -707,15 +745,13 @@ async fn drain_log<R: tokio::io::AsyncRead + Unpin>(
     mut reader: R,
     tail: &Arc<Mutex<String>>,
     on_log: &Option<LogCallback>,
-) -> String {
+) {
     let mut buffer = [0u8; 2048];
-    let mut collected = String::new();
     while let Ok(count) = reader.read(&mut buffer).await {
         if count == 0 {
             break;
         }
         let chunk = String::from_utf8_lossy(&buffer[..count]).into_owned();
-        collected.push_str(&chunk);
         if let Ok(mut guard) = tail.lock() {
             guard.push_str(&chunk);
             if guard.len() > 4000 {
@@ -735,7 +771,6 @@ async fn drain_log<R: tokio::io::AsyncRead + Unpin>(
             }
         }
     }
-    collected
 }
 
 /// Encode bytes as standard base64.

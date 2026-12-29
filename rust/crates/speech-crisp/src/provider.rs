@@ -106,6 +106,7 @@ pub struct MimoProviderOptions {
     pub device: Option<GpuDevice>,
     pub system_memory_bytes: u64,
     pub emit: Option<StateEmitter>,
+    pub on_log: Option<crate::server::LogCallback>,
 }
 
 /// Construction inputs for one X-ASR provider.
@@ -118,6 +119,7 @@ pub struct XasrProviderOptions {
     pub device: Option<GpuDevice>,
     pub system_memory_bytes: u64,
     pub emit: Option<StateEmitter>,
+    pub on_log: Option<crate::server::LogCallback>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -172,6 +174,7 @@ struct Inner {
     device_name: Option<String>,
     state: Mutex<Value>,
     emit: Option<StateEmitter>,
+    on_log: Option<crate::server::LogCallback>,
     cancel: Mutex<Option<CancellationToken>>,
     task: tokio::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
     server: tokio::sync::Mutex<Option<Arc<CrispServer>>>,
@@ -205,6 +208,7 @@ struct ProviderCore {
 struct ProviderSettings {
     config: SharedConfig,
     live_config: Arc<Mutex<SharedConfig>>,
+    on_log: Option<crate::server::LogCallback>,
 }
 
 impl ProviderCore {
@@ -220,6 +224,7 @@ impl ProviderCore {
         let ProviderSettings {
             config,
             live_config,
+            on_log,
         } = settings;
         let backend = device
             .as_ref()
@@ -242,6 +247,7 @@ impl ProviderCore {
                 device_name,
                 state: Mutex::new(json!({ "phase": "unprepared" })),
                 emit,
+                on_log,
                 cancel: Mutex::new(None),
                 task: tokio::sync::Mutex::new(None),
                 server: tokio::sync::Mutex::new(None),
@@ -646,7 +652,7 @@ impl ProviderCore {
             binary: paths.binary.clone(),
             threads,
             environment: library_environment_for(&self.inner.config, &paths.binary),
-            on_log: None,
+            on_log: self.inner.on_log.clone(),
             arguments,
             chunk_seconds,
             chunk_overlap: Some(0),
@@ -757,7 +763,14 @@ impl ProviderCore {
                 .transcribe_with_timeout(audio, signal, &language, self.inference_timeout_ms())
                 .await;
             guard.disarm();
-            let raw = raw_result.map_err(CrispProviderError::new)?;
+            let raw = raw_result.map_err(|error| {
+                let tail = server.log_tail(4);
+                if tail.is_empty() {
+                    CrispProviderError::new(error)
+                } else {
+                    CrispProviderError::new(format!("{error} [server log: {tail}]"))
+                }
+            })?;
             Ok(speech_audio::health::sanitize(&raw))
         }
         .await;
@@ -935,6 +948,7 @@ impl MimoProvider {
                 ProviderSettings {
                     config: options.config,
                     live_config: options.live_config,
+                    on_log: options.on_log,
                 },
                 CrispSpec::Mimo(options.spec),
                 options.max_recording_seconds,
@@ -1001,6 +1015,7 @@ impl XasrProvider {
                 ProviderSettings {
                     config: options.config,
                     live_config: options.live_config,
+                    on_log: options.on_log,
                 },
                 CrispSpec::Xasr(options.spec),
                 options.max_recording_seconds,

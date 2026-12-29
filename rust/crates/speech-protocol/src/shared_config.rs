@@ -239,7 +239,7 @@ pub fn default_shared_config(data_root: &str, host_facts: &HostFacts) -> SharedC
         max_recording_seconds: None,
         max_audio_bytes: 16 * 1024 * 1024,
         prepare_timeout_ms: 3_600_000,
-        inference_timeout_ms: 600_000,
+        inference_timeout_ms: 120_000,
         idle_timeout_ms: 7_200_000,
         max_pending: 2,
         grace_ms: 1000,

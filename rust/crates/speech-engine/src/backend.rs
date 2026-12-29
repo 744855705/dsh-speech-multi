@@ -17,7 +17,7 @@ use speech_protocol::{
     TranscribeResult, ENGINE_PROTOCOL_VERSION,
 };
 use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader, WriteHalf};
-use tokio::sync::{broadcast, Mutex as AsyncMutex};
+use tokio::sync::{broadcast, mpsc, Mutex as AsyncMutex};
 
 use crate::backend_log::append_backend_log;
 use crate::catalog::{resolve_backend_provider, ProviderDescriptor};
@@ -93,6 +93,31 @@ fn fields_requiring_restart(old: &SharedConfig, next: &SharedConfig) -> bool {
     left != right
 }
 
+fn is_important_child_log(line: &str) -> bool {
+    let lower = line.to_ascii_lowercase();
+    const KEYWORDS: &[&str] = &[
+        "error",
+        "warn",
+        "fail",
+        "fatal",
+        "panic",
+        "oom",
+        "out of memory",
+        "timeout",
+        "timed out",
+        "deadlock",
+        "listening",
+        "ggml_",
+        "vulkan",
+        "cuda",
+        "hip",
+        "metal",
+        "opencl",
+        "slot",
+    ];
+    KEYWORDS.iter().any(|keyword| lower.contains(keyword))
+}
+
 fn now_millis() -> u64 {
     use std::time::{SystemTime, UNIX_EPOCH};
     SystemTime::now()
@@ -117,6 +142,7 @@ struct BackendShared {
     shutdown: CancellationToken,
     events: broadcast::Sender<Value>,
     log_path: PathBuf,
+    child_log_tx: mpsc::Sender<String>,
     restart_pending: AtomicBool,
     shutdown_started: AtomicBool,
     restart_lock: tokio::sync::Mutex<()>,
@@ -142,6 +168,36 @@ impl BackendShared {
         let sender = self.events.clone();
         Arc::new(move |state: Value| {
             let _ = sender.send(state);
+        })
+    }
+
+    fn child_logger(&self) -> Arc<dyn Fn(&str) + Send + Sync> {
+        let sender = self.child_log_tx.clone();
+        let rate_state = Mutex::new((Instant::now(), 0_u32));
+        Arc::new(move |line: &str| {
+            let trimmed = line.trim();
+            if trimmed.is_empty() || !is_important_child_log(trimmed) {
+                return;
+            }
+            let allowed = {
+                let mut guard = rate_state
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner());
+                if guard.0.elapsed() >= Duration::from_secs(10) {
+                    *guard = (Instant::now(), 0);
+                }
+                if guard.1 < 20 {
+                    guard.1 += 1;
+                    true
+                } else {
+                    false
+                }
+            };
+            if !allowed {
+                return;
+            }
+            let excerpt: String = trimmed.chars().take(300).collect();
+            let _ = sender.try_send(excerpt);
         })
     }
 
@@ -227,6 +283,7 @@ impl BackendShared {
             host_facts: self.host_facts.clone(),
             worker_binary: self.worker_binary.clone(),
             emit: self.emitter(),
+            on_log: Some(self.child_logger()),
         }) {
             Ok(provider) => provider,
             Err(error) => {
@@ -427,6 +484,7 @@ async fn start_backend_inner(
         let started_at = now_millis();
         let log_path = endpoint.log_path.clone();
         let events = broadcast::channel::<Value>(64).0;
+        let (child_log_tx, mut child_log_rx) = mpsc::channel::<String>(64);
         let worker_binary = std::env::var_os("DSH_SPEECH_ENGINE_BIN")
             .map(PathBuf::from)
             .or_else(|| std::env::current_exe().ok())
@@ -446,10 +504,26 @@ async fn start_backend_inner(
             shutdown: CancellationToken::new(),
             events,
             log_path: log_path.clone(),
+            child_log_tx,
             restart_pending: AtomicBool::new(false),
             shutdown_started: AtomicBool::new(false),
             restart_lock: tokio::sync::Mutex::new(()),
         });
+        {
+            let shared_for_logs = Arc::clone(&shared);
+            let shutdown_for_logs = shared.shutdown.clone();
+            tokio::spawn(async move {
+                loop {
+                    tokio::select! {
+                        () = shutdown_for_logs.cancelled() => break,
+                        item = child_log_rx.recv() => match item {
+                            Some(line) => shared_for_logs.log(&format!("child: {line}")).await,
+                            None => break,
+                        },
+                    }
+                }
+            });
+        }
         shared
             .log(&format!(
                 "starting backend for {provider_id} pid={} host={}",
@@ -484,6 +558,7 @@ async fn start_backend_inner(
                 host_facts,
                 worker_binary,
                 emit: shared.emitter(),
+                on_log: Some(shared.child_logger()),
             })
             .map_err(|error| error.to_string())?,
         };
@@ -1189,6 +1264,11 @@ async fn handle_request(
                         .await;
                     }
                     Err(error) => {
+                        if error.code.as_deref() != Some("cancelled") {
+                            shared
+                                .log(&format!("transcribe failed: {}", error.message))
+                                .await;
+                        }
                         send_response(
                             &state,
                             &write,
@@ -1376,6 +1456,7 @@ mod tests {
             shutdown: CancellationToken::new(),
             events: broadcast::channel(8).0,
             log_path: root.join("logs").join(format!("engine-{provider_id}.log")),
+            child_log_tx: mpsc::channel(8).0,
             restart_pending: AtomicBool::new(false),
             shutdown_started: AtomicBool::new(false),
             restart_lock: tokio::sync::Mutex::new(()),

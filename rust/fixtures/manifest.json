@@ -20,7 +20,7 @@
     },
     "protocol_and_state.json": {
       "path": "rust/fixtures/protocol_and_state.json",
-      "sha256": "60b6192a6a5827b6c8c23d1c1dc9e4afc3264050e714b35b2ab091c837237046",
+      "sha256": "b7c41ab656beea4b2797d1c046124fb697d7e44e93808f438319f3050a545c6c",
       "bytes": 22070
     },
     "remote_adpcm_and_frames.json": {

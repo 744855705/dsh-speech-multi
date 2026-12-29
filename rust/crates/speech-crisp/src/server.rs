@@ -60,6 +60,7 @@ fn lock_inner(inner: &Mutex<Inner>) -> MutexGuard<'_, Inner> {
 struct Inner {
     child: Option<Child>,
     death_guard: Option<ParentDeathGuard>,
+    log_tasks: Vec<tokio::task::JoinHandle<()>>,
     port: Option<u16>,
     attached: bool,
 }
@@ -126,6 +127,7 @@ impl CrispServer {
             inner: Mutex::new(Inner {
                 child: None,
                 death_guard: None,
+                log_tasks: Vec::new(),
                 port: None,
                 attached: false,
             }),
@@ -156,6 +158,7 @@ impl CrispServer {
             inner: Mutex::new(Inner {
                 child: None,
                 death_guard: None,
+                log_tasks: Vec::new(),
                 port: Some(port),
                 attached: true,
             }),
@@ -172,6 +175,37 @@ impl CrispServer {
     #[must_use]
     pub fn pid(&self) -> Option<u32> {
         lock_inner(&self.inner).child.as_ref().and_then(Child::id)
+    }
+
+    /// Recent non-empty log lines from stdout/stderr, joined for diagnostics.
+    #[must_use]
+    pub fn log_tail(&self, max_lines: usize) -> String {
+        let joined = self
+            .tail
+            .lock()
+            .map(|guard| {
+                guard
+                    .trim()
+                    .lines()
+                    .map(str::trim)
+                    .filter(|line| !line.is_empty())
+                    .rev()
+                    .take(max_lines)
+                    .collect::<Vec<_>>()
+                    .into_iter()
+                    .rev()
+                    .collect::<Vec<_>>()
+                    .join(" | ")
+            })
+            .unwrap_or_default();
+        joined
+            .chars()
+            .rev()
+            .take(400)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect()
     }
 
     #[must_use]
@@ -223,7 +257,13 @@ impl CrispServer {
             }
             inner.child = None;
             inner.death_guard = None;
+            for task in inner.log_tasks.drain(..) {
+                task.abort();
+            }
             inner.port = None;
+        }
+        if let Ok(mut guard) = self.tail.lock() {
+            guard.clear();
         }
         let port = free_port().await?;
         let args = (self.options.arguments)(port);
@@ -247,20 +287,26 @@ impl CrispServer {
         let death_guard = attach_child_to_parent_death(&child);
         let stdout = child.stdout.take();
         let stderr = child.stderr.take();
-        let tail = Arc::clone(&self.tail);
-        let on_log = self.options.on_log.clone();
-        let log_task = tokio::spawn(async move {
-            if let Some(reader) = stdout {
+        let mut log_tasks = Vec::new();
+        if let Some(reader) = stdout {
+            let tail = Arc::clone(&self.tail);
+            let on_log = self.options.on_log.clone();
+            log_tasks.push(tokio::spawn(async move {
                 drain_log(reader, &tail, &on_log).await;
-            }
-            if let Some(reader) = stderr {
+            }));
+        }
+        if let Some(reader) = stderr {
+            let tail = Arc::clone(&self.tail);
+            let on_log = self.options.on_log.clone();
+            log_tasks.push(tokio::spawn(async move {
                 drain_log(reader, &tail, &on_log).await;
-            }
-        });
+            }));
+        }
         {
             let mut inner = lock_inner(&self.inner);
             inner.child = Some(child);
             inner.death_guard = death_guard;
+            inner.log_tasks = log_tasks;
         }
         let deadline = now_millis() + START_TIMEOUT_MS;
         let url = format!("http://127.0.0.1:{port}/health");
@@ -287,37 +333,13 @@ impl CrispServer {
             }
         }
         if !ready {
-            let reason = self
-                .tail
-                .lock()
-                .map(|guard| {
-                    guard
-                        .trim()
-                        .lines()
-                        .rev()
-                        .take(4)
-                        .collect::<Vec<_>>()
-                        .into_iter()
-                        .rev()
-                        .collect::<Vec<_>>()
-                        .join(" | ")
-                })
-                .unwrap_or_default();
+            let suffix = self.log_tail(4);
             self.stop().await;
-            log_task.abort();
             if cancel.is_cancelled() {
                 return Err(String::from(
                     "speech-multi CrispASR server startup cancelled",
                 ));
             }
-            let suffix: String = reason
-                .chars()
-                .rev()
-                .take(400)
-                .collect::<Vec<_>>()
-                .into_iter()
-                .rev()
-                .collect();
             return Err(format!(
                 "speech-multi CrispASR server did not become ready: {suffix}"
             ));
@@ -424,14 +446,21 @@ impl CrispServer {
 
     /// Stop the process and release its memory.
     pub async fn stop(&self) {
-        let (child, death_guard) = {
+        let (child, death_guard, log_tasks) = {
             let mut inner = lock_inner(&self.inner);
             inner.port = None;
             inner.attached = false;
-            (inner.child.take(), inner.death_guard.take())
+            (
+                inner.child.take(),
+                inner.death_guard.take(),
+                std::mem::take(&mut inner.log_tasks),
+            )
         };
         if let Some(mut child) = child {
             terminate_child(&mut child, STOP_GRACE_MS).await;
+        }
+        for task in log_tasks {
+            task.abort();
         }
         drop(death_guard);
         if let Some(callback) = &self.options.on_stopped {

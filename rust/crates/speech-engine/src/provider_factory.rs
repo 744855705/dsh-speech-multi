@@ -42,6 +42,7 @@ pub struct ProviderFactoryInput {
     pub host_facts: HostFacts,
     pub worker_binary: PathBuf,
     pub emit: StateEmitter,
+    pub on_log: Option<Arc<dyn Fn(&str) + Send + Sync>>,
 }
 
 /// One provider implementation owned by a backend process.
@@ -223,6 +224,7 @@ pub fn create_provider(input: ProviderFactoryInput) -> Result<Provider, Provider
                 device: input.resolved.device.clone(),
                 system_memory_bytes: input.host_facts.total_mem_bytes,
                 emit: Some(input.emit),
+                on_log: input.on_log,
             })))
         }
         "mimo" => {
@@ -244,6 +246,7 @@ pub fn create_provider(input: ProviderFactoryInput) -> Result<Provider, Provider
                 device: input.resolved.device.clone(),
                 system_memory_bytes: input.host_facts.total_mem_bytes,
                 emit: Some(input.emit),
+                on_log: input.on_log,
             })))
         }
         "xasr" => {
@@ -265,6 +268,7 @@ pub fn create_provider(input: ProviderFactoryInput) -> Result<Provider, Provider
                 device: input.resolved.device.clone(),
                 system_memory_bytes: input.host_facts.total_mem_bytes,
                 emit: Some(input.emit),
+                on_log: input.on_log,
             })))
         }
         other => Err(ProviderFailure::new(format!(

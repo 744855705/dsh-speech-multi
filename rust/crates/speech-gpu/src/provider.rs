@@ -108,6 +108,7 @@ pub struct GpuProviderOptions {
     pub device: Option<GpuDevice>,
     pub system_memory_bytes: u64,
     pub emit: Option<StateEmitter>,
+    pub on_log: Option<crate::server::LogCallback>,
 }
 
 struct Inner {
@@ -121,6 +122,7 @@ struct Inner {
     system_memory_bytes: u64,
     state: Mutex<Value>,
     emit: Option<StateEmitter>,
+    on_log: Option<crate::server::LogCallback>,
     cancel: Mutex<Option<CancellationToken>>,
     task: tokio::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
     server: tokio::sync::Mutex<Option<Arc<LlamaServer>>>,
@@ -239,6 +241,7 @@ impl GpuProvider {
                 system_memory_bytes: options.system_memory_bytes,
                 state: Mutex::new(initial_state()),
                 emit: options.emit,
+                on_log: options.on_log,
                 cancel: Mutex::new(None),
                 task: tokio::sync::Mutex::new(None),
                 server: tokio::sync::Mutex::new(None),
@@ -555,7 +558,7 @@ impl GpuProvider {
             protocol: self.inner.spec.protocol,
             threads: self.inner.config.threads,
             environment: library_environment_for(&self.inner.config, binary),
-            on_log: None,
+            on_log: self.inner.on_log.clone(),
             hotwords: Vec::new(),
             tuning: profile.server_tuning(),
             on_stopped: None,
@@ -842,7 +845,14 @@ impl GpuProvider {
                 )
                 .await;
             guard.disarm();
-            let raw = raw_result.map_err(ProviderError::new)?;
+            let raw = raw_result.map_err(|error| {
+                let tail = server.log_tail(4);
+                if tail.is_empty() {
+                    ProviderError::new(error)
+                } else {
+                    ProviderError::new(format!("{error} [server log: {tail}]"))
+                }
+            })?;
             Ok(speech_audio::health::sanitize(&raw))
         }
         .await;
